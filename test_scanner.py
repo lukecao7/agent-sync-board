@@ -21,7 +21,7 @@ class TestAgentSyncBoard(unittest.TestCase):
         state = scanner.collect_board_state(check_remote=False, include_demo=False)
         self.assertTrue(state["read_only"])
         self.assertFalse(state["demo_mode"])
-        self.assertEqual(len(state["devices"]), 1)
+        self.assertGreaterEqual(len(state["devices"]), 1)
 
         local = state["local_device"]
         # Real repo has core shared skills
@@ -115,10 +115,9 @@ class TestAgentSyncBoard(unittest.TestCase):
             self.assertEqual(len(local["retired_skills_present"]), 1)
 
     def test_cross_device_diff_classifies_tasks(self) -> None:
-        state = scanner.collect_board_state(check_remote=False, include_demo=True)
-        self.assertTrue(state["demo_mode"])
-        self.assertEqual(len(state["devices"]), 2)
-        diff = state["cross_device_diff"]
+        local = scanner.collect_board_state(check_remote=False, include_demo=False)["local_device"]
+        demo_company = scanner.build_demo_company_device(local)
+        diff = scanner.compute_cross_device_diff([local, demo_company])
         self.assertEqual(diff["compared_count"], 2)
         self.assertFalse(diff["rules_consistent"])
         kinds = {item["diff_kind"] for item in diff["automation_diffs"]}
@@ -222,6 +221,94 @@ class TestAgentSyncBoard(unittest.TestCase):
             r_tree = subprocess.run(["git", "ls-tree", "-r", "--name-only", "origin/main"], cwd=repo, capture_output=True, text=True)
             self.assertIn("skills/new-skill/SKILL.md", r_tree.stdout)
             self.assertNotIn("unrelated.txt", r_tree.stdout)
+
+    def test_origin_main_baseline_and_work_only_partition(self) -> None:
+        home_dev = {
+            "device": {"id": "home-mac", "display_name": "Home Mac"},
+            "rules": {"canonical_source": {"sha256_short": "oldrules0001", "mtime": "2026-12-08T10:00:00+08:00", "in_git_repo": True}},
+            "skills": [
+                {
+                    "name": "mckinsey-design",
+                    "description": "麦肯锡规范",
+                    "category": "visual",
+                    "category_label": "视觉与图表",
+                    "scope": "shared",
+                    "content_sha_short": "oldsha0001",
+                    "mtime": "2026-12-08T23:32:00+08:00",
+                    "github_synced": True,
+                    "mounts": {"codex": "symlink_ok", "antigravity": "symlink_ok"},
+                }
+            ],
+            "automations": [],
+        }
+        work_raw = {
+            "device": {"id": "lukes-work-mac", "display_name": "Work Mac"},
+            "clients": [
+                {"id": "codex", "name": "Codex", "installed": True, "rules_status": "synced"},
+                {"id": "antigravity", "name": "Antigravity", "installed": True, "rules_status": "synced"},
+            ],
+            "rules": {"source_sha256_short": "newrules9999", "source_mtime": "2026-12-09T11:14:00+08:00", "source_in_git_repo": True},
+            "skills": [
+                {
+                    "name": "mckinsey-design",
+                    "description": "麦肯锡规范",
+                    "category": "visual",
+                    "category_label": "视觉与图表",
+                    "scope": "shared",
+                    "content_sha_short": "newsha9999",
+                    "mtime": "2026-12-09T11:14:29+08:00",
+                    "github_synced": True,
+                    "apps": ["codex", "antigravity"],
+                },
+                {
+                    "name": "video-ingest",
+                    "description": "视频素材导入",
+                    "category": "workflow",
+                    "category_label": "工作流与效率",
+                    "scope": "shared",
+                    "content_sha_short": "vidsha1111",
+                    "mtime": "2026-12-08T23:25:29+08:00",
+                    "github_synced": True,
+                    "apps": [],
+                },
+                {
+                    "name": "antlog-skill",
+                    "description": "埋点研发助手",
+                    "category": "ant_work",
+                    "category_label": "蚂蚁专属",
+                    "scope": "work_only",
+                    "content_sha_short": "antsha0001",
+                    "mtime": "2026-07-20T10:36:15+08:00",
+                    "github_synced": False,
+                    "apps": ["codex", "antigravity"],
+                },
+            ],
+            "automations": [],
+        }
+        work_dev = scanner.normalize_remote_snapshot(work_raw)
+        # Empty apps list must explicitly mark installed clients as missing
+        vid = next(s for s in work_dev["skills"] if s["name"] == "video-ingest")
+        self.assertEqual(vid["mounts"].get("codex"), "missing")
+        self.assertEqual(vid["mounts"].get("antigravity"), "missing")
+
+        origin_baselines = {
+            "ref": "origin/main",
+            "skills": {
+                "mckinsey-design": {"sha_short": "newsha9999", "commit_at": "2026-12-09T11:14:29+08:00"},
+            },
+            "rules": {"sha_short": "newrules9999", "commit_at": "2026-12-09T11:14:00+08:00"},
+        }
+        diff = scanner.compute_cross_device_diff([home_dev, work_dev], origin_baselines=origin_baselines)
+        md = next(u for u in diff["unified_skills"] if u["name"] == "mckinsey-design")
+        # Work Mac pushed newer commit to origin/main -> baseline MUST be origin/main (newsha9999), NOT stale home-mac
+        self.assertEqual(md["canonical_sha_short"], "newsha9999")
+        self.assertEqual(md["canonical_source"], "origin/main")
+        self.assertEqual(diff["rules_baseline"]["canonical_sha_short"], "newrules9999")
+
+        ant = next(u for u in diff["unified_skills"] if u["name"] == "antlog-skill")
+        self.assertEqual(ant["scope"], "work_only")
+        self.assertEqual(ant["category"], "ant_work")
+        self.assertEqual(ant["category_label"], "蚂蚁专属")
 
     def test_http_server_is_strictly_read_only_and_serves_state(self) -> None:
         httpd = create_server("127.0.0.1", 0)

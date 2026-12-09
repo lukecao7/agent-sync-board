@@ -194,21 +194,80 @@
     }
   }
 
+  function isWorkOnlySkill(u) {
+    return (
+      u?.scope === "work_only" ||
+      u?.category === "ant_work" ||
+      u?.category_label === "蚂蚁专属"
+    );
+  }
+
+  function isoMs(iso) {
+    if (!iso) return 0;
+    const ms = Date.parse(String(iso));
+    return Number.isNaN(ms) ? 0 : ms;
+  }
+
+  function getSkillBaseline(u) {
+    if (u.canonical_sha_short || u.canonical_at) {
+      return {
+        sha: u.canonical_sha_short || null,
+        at: u.canonical_at || null,
+        source: u.canonical_source || "origin/main",
+      };
+    }
+    const devEntries = Object.values(u.by_device || {});
+    const latestDev = [...devEntries].sort((a, b) => isoMs(b?.mtime) - isoMs(a?.mtime))[0];
+    return {
+      sha: u.origin_sha_short || latestDev?.content_sha_short || u.local?.content_sha_short || null,
+      at: pickLatestIso([u.origin_at, u.github_synced ? u.github_at : null, latestDev?.mtime]),
+      source: u.origin_sha_short ? "origin/main" : "latest_device",
+    };
+  }
+
+  function isDeviceSkillAligned(devSkill, baseline) {
+    if (!devSkill) return false;
+    if (baseline.sha && devSkill.content_sha_short) {
+      return devSkill.content_sha_short === baseline.sha;
+    }
+    if (baseline.at && devSkill.mtime) {
+      return isoMs(devSkill.mtime) >= isoMs(baseline.at);
+    }
+    return true;
+  }
+
+  function getRulesBaseline(data) {
+    const rb = data.cross_device_diff?.rules_baseline;
+    if (rb && (rb.canonical_sha_short || rb.canonical_at)) {
+      return rb;
+    }
+    const devs = data.devices || [data.local_device];
+    const latest = [...devs]
+      .map((d) => d?.rules?.canonical_source || {})
+      .sort((a, b) => isoMs(b.mtime) - isoMs(a.mtime))[0] || {};
+    return {
+      canonical_sha_short: latest.sha256_short || null,
+      canonical_at: latest.mtime || null,
+      canonical_source: "latest_device",
+      in_origin_main: Boolean(latest.in_git_repo),
+    };
+  }
+
   function renderNav(data) {
-    const local = data.local_device;
-    const remoteDevs = getRemoteDevices(data);
-    const recurringActiveTasks = (local.automations || []).filter((a) => a.status === "ACTIVE" && !a.one_time).length;
-    const totalTasks = (local.automations || []).length;
-    const activeDiffTasks = (data.cross_device_diff.automation_diffs || []).filter(
-      (row) => !row.one_time && Object.values(row.presence || {}).some((p) => p && p.status === "ACTIVE")
-    ).length;
-    const taskCount = remoteDevs.length ? activeDiffTasks : recurringActiveTasks;
-    const skillsCount = (data.cross_device_diff.unified_skills || local.skills || []).length;
+    const devices = data.devices?.length ? data.devices : [data.local_device];
+    const totalActiveTasks = devices.reduce(
+      (sum, d) => sum + (d.automations || []).filter((a) => a.status === "ACTIVE" && !a.one_time).length,
+      0
+    );
+    const totalAllTasks = devices.reduce((sum, d) => sum + (d.automations || []).length, 0);
+    const allUnified = data.cross_device_diff.unified_skills || data.local_device.skills || [];
+    const sharedSkillsCount = allUnified.filter((u) => !isWorkOnlySkill(u)).length;
+    const skillsCount = sharedSkillsCount || allUnified.length;
 
     const tabs = [
       { id: "skills", label: "Skills", count: skillsCount },
       { id: "rules", label: "全局规则", count: null },
-      { id: "tasks", label: "定时任务", count: taskCount },
+      { id: "tasks", label: "定时任务", count: totalActiveTasks },
     ];
 
     elNavTabs.innerHTML = tabs
@@ -228,8 +287,8 @@
       `;
     } else if (ui.activeTab === "tasks") {
       elNavExtra.innerHTML = `
-        <button class="scope-btn ${!ui.showAllTasks ? "active" : ""}" type="button" data-scope="active">周期运行 (${recurringActiveTasks})</button>
-        <button class="scope-btn ${ui.showAllTasks ? "active" : ""}" type="button" data-scope="all">全部 (${totalTasks})</button>
+        <button class="scope-btn ${!ui.showAllTasks ? "active" : ""}" type="button" data-scope="active">运行中 (${totalActiveTasks})</button>
+        <button class="scope-btn ${ui.showAllTasks ? "active" : ""}" type="button" data-scope="all">全部 (${totalAllTasks})</button>
       `;
     } else {
       elNavExtra.innerHTML = "";
@@ -342,44 +401,66 @@
 
   function renderSkillsExhibit(data) {
     const unified = data.cross_device_diff.unified_skills || [];
+    const sharedUnified = unified.filter((u) => !isWorkOnlySkill(u));
+    const workOnlyUnified = unified.filter((u) => isWorkOnlySkill(u));
     const groups = buildDeviceGroups(data);
-    const unsyncedCount = unified.filter((s) => !s.github_synced).length;
+    const connectedGroups = groups.filter((g) => g.connected);
+    const unsyncedCount = sharedUnified.filter((s) => !s.github_synced).length;
     const totalCols = 3 + groups.reduce((acc, g) => acc + g.apps.length, 0);
 
-    const headline =
-      unsyncedCount > 0
-        ? `共 ${unified.length} 项 Skills 已在本机全部对齐，其中 ${unsyncedCount} 项尚未上传至 GitHub`
-        : `${unified.length} 项 Skills 已在所有已接入终端对齐`;
-
-    const enriched = unified.map((u) => {
-      const localSkill = u.local;
-      const localEffectiveAt = localSkill
-        ? localSkill.github_synced && localSkill.github_at
-          ? localSkill.github_at
-          : localSkill.mtime
-        : null;
-      const remoteTimes = Object.entries(u.by_device || {})
-        .filter(([did]) => !localSkill || did !== data.local_device.device.id)
-        .map(([, d]) => d.mtime);
-      const latestAt = pickLatestIso([u.github_synced ? u.github_at : null, localEffectiveAt, ...remoteTimes]);
-      return { u, latestAt: latestAt || "" };
+    const enriched = sharedUnified.map((u) => {
+      const baseline = getSkillBaseline(u);
+      const latestAt = baseline.at || pickLatestIso([
+        u.github_synced ? u.github_at : null,
+        ...Object.values(u.by_device || {}).map((d) => d?.mtime),
+      ]);
+      // Evaluate whether every app across all connected devices matches the authoritative baseline
+      let allConnectedAligned = Boolean(u.github_synced);
+      for (const g of connectedGroups) {
+        const devSkill = g.isLocal
+          ? u.local || (u.by_device || {})[g.id]
+          : (u.by_device || {})[g.id];
+        if (!devSkill || devSkill.installed === false || !isDeviceSkillAligned(devSkill, baseline)) {
+          allConnectedAligned = false;
+          break;
+        }
+        const mounts = devSkill.mounts || {};
+        for (const aid of g.apps) {
+          const m = mounts[aid];
+          if (m !== "symlink_ok" && m !== "config_dir_mount" && m !== "local_only_ok") {
+            allConnectedAligned = false;
+            break;
+          }
+        }
+      }
+      return { u, baseline, latestAt: latestAt || "", allConnectedAligned };
     });
+
+    const fullyAlignedCount = enriched.filter((e) => e.allConnectedAligned).length;
+    let headline;
+    if (unsyncedCount > 0) {
+      headline = `共 ${sharedUnified.length} 项共享 Skills，其中 ${unsyncedCount} 项尚未上传至 GitHub`;
+    } else if (fullyAlignedCount === sharedUnified.length) {
+      headline = `${sharedUnified.length} 项共享 Skills 已在所有已接入终端对齐`;
+    } else {
+      headline = `共 ${sharedUnified.length} 项共享 Skills 已同步至 GitHub（${fullyAlignedCount} 项全端对齐）`;
+    }
 
     const catOrder = { visual: 0, writing: 1, workflow: 2 };
     if (ui.skillSort === "latest") {
-      enriched.sort((a, b) => (b.latestAt || "").localeCompare(a.latestAt || "") || a.u.name.localeCompare(b.u.name));
+      enriched.sort((a, b) => isoMs(b.latestAt) - isoMs(a.latestAt) || a.u.name.localeCompare(b.u.name));
     } else {
       enriched.sort(
         (a, b) =>
           (catOrder[a.u.category] ?? 9) - (catOrder[b.u.category] ?? 9) ||
-          (b.latestAt || "").localeCompare(a.latestAt || "") ||
+          isoMs(b.latestAt) - isoMs(a.latestAt) ||
           a.u.name.localeCompare(b.u.name)
       );
     }
 
     const rowParts = [];
     let lastCat = null;
-    for (const { u, latestAt } of enriched) {
+    for (const { u, baseline, latestAt } of enriched) {
       if (ui.skillSort === "category" && u.category_label !== lastCat) {
         lastCat = u.category_label;
         rowParts.push(`<tr class="cat-row"><td colspan="${totalCols}">${esc(u.category_label || "其他")}</td></tr>`);
@@ -391,27 +472,23 @@
             .map((aid, aIdx) => {
               const sepCls = gIdx > 0 && aIdx === 0 ? "group-sep" : "";
               if (!g.connected) return `<td class="td-center ${sepCls}">${dashMark()}</td>`;
-              if (g.isLocal) {
-                if (!localSkill) return `<td class="td-center ${sepCls}">${errMark("未装")}</td>`;
-                const m = localSkill.mounts[aid];
-                if (m === "symlink_ok" || m === "config_dir_mount" || m === "local_only_ok") {
-                  return `<td class="td-center ${sepCls}">${checkMark()}</td>`;
-                }
-                if (m === "not_installed") return `<td class="td-center ${sepCls}">${dashMark()}</td>`;
+              const devSkill = g.isLocal
+                ? localSkill || (u.by_device || {})[g.id]
+                : (u.by_device || {})[g.id];
+              if (!devSkill || devSkill.installed === false) {
                 return `<td class="td-center ${sepCls}">${errMark("未装")}</td>`;
               }
-              const rs = (u.by_device || {})[g.id];
-              if (!rs || rs.installed === false || !rs.content_sha_short) {
+              const mountState = (devSkill.mounts || {})[aid];
+              if (mountState === "not_installed") {
+                return `<td class="td-center ${sepCls}">${dashMark()}</td>`;
+              }
+              if (mountState !== "symlink_ok" && mountState !== "config_dir_mount" && mountState !== "local_only_ok") {
                 return `<td class="td-center ${sepCls}">${errMark("未装")}</td>`;
               }
-              const mountState = (rs.mounts || {})[aid];
-              if (mountState === "missing" || mountState === "not_installed") {
-                return `<td class="td-center ${sepCls}">${errMark("未装")}</td>`;
-              }
-              if (!localSkill || rs.content_sha_short === localSkill.content_sha_short) {
+              if (isDeviceSkillAligned(devSkill, baseline)) {
                 return `<td class="td-center ${sepCls}">${checkMark()}</td>`;
               }
-              return `<td class="td-center ${sepCls}">${errMark(fmtShortDay(rs.mtime) || "旧版")}</td>`;
+              return `<td class="td-center ${sepCls}">${errMark(fmtShortDay(devSkill.mtime) || "旧版")}</td>`;
             })
             .join("")
         )
@@ -441,6 +518,76 @@
         ? `<button class="btn-outline" type="button" data-sync-kind="bundle" data-sync-id="all-local">全部上传至 GitHub</button>`
         : "";
 
+    // Standalone bottom section: Work Mac internal exclusive skills (ant_work / work_only / 蚂蚁专属)
+    let workOnlyHtml = "";
+    if (workOnlyUnified.length > 0) {
+      const workGroup =
+        groups.find((g) => g.connected && !g.isLocal) ||
+        { id: "lukes-work-mac", label: "Work Mac", connected: true, apps: ["codex", "antigravity"] };
+      const workApps = workGroup.apps.length ? workGroup.apps : ["codex", "antigravity"];
+
+      const workEnriched = workOnlyUnified.map((u) => {
+        const ws = (u.by_device || {})[workGroup.id] || Object.values(u.by_device || {})[0] || {};
+        return { u, ws, mtime: ws.mtime || u.canonical_at || "" };
+      });
+      if (ui.skillSort === "latest") {
+        workEnriched.sort((a, b) => isoMs(b.mtime) - isoMs(a.mtime) || a.u.name.localeCompare(b.u.name));
+      } else {
+        workEnriched.sort((a, b) => a.u.name.localeCompare(b.u.name));
+      }
+
+      const workRows = workEnriched
+        .map(({ u, ws, mtime }) => {
+          const appCells = workApps
+            .map((aid) => {
+              const m = (ws.mounts || {})[aid];
+              if (m === "symlink_ok" || m === "config_dir_mount" || m === "local_only_ok") {
+                return `<td class="td-center">${checkMark()}</td>`;
+              }
+              return `<td class="td-center">${errMark("未装")}</td>`;
+            })
+            .join("");
+          return `
+            <tr class="is-clickable" data-detail-kind="skill" data-detail-id="${esc(u.name)}">
+              <td class="td-item">
+                <div class="item-title">${esc(u.name)}</div>
+                <div class="item-desc">${esc(u.description || "公司内部专用技能")}</div>
+              </td>
+              <td class="td-ver">${fmtDateHtml(mtime)}</td>
+              ${appCells}
+            </tr>
+          `;
+        })
+        .join("");
+
+      const workHeaderApps = workApps.map((aid) => `<th>${esc(APP_DISPLAY[aid] || aid)}</th>`).join("");
+      workOnlyHtml = `
+        <div class="sub-section" id="section-ant-work">
+          <div class="sub-section-head">
+            <h2 class="sub-section-title">蚂蚁专属（仅 Work Mac）</h2>
+            <span class="sub-section-meta">共 ${workOnlyUnified.length} 项 · 公司内部专用，不同步至 Home Mac 与共享库</span>
+          </div>
+          <div class="table-wrap">
+            <table class="c-table">
+              <thead>
+                <tr class="tier-1">
+                  <th class="th-left" rowspan="2">Skill</th>
+                  <th class="th-standalone" rowspan="2">最新版本</th>
+                  <th class="th-group" colspan="${workApps.length}">
+                    <span class="spanner">${esc(workGroup.label)}</span>
+                  </th>
+                </tr>
+                <tr class="tier-2">
+                  ${workHeaderApps}
+                </tr>
+              </thead>
+              <tbody>${workRows}</tbody>
+            </table>
+          </div>
+        </div>
+      `;
+    }
+
     return `
       <section>
         <div class="exhibit-head">
@@ -456,6 +603,7 @@
             <tbody>${rowParts.join("")}</tbody>
           </table>
         </div>
+        ${workOnlyHtml}
       </section>
     `;
   }
@@ -466,42 +614,63 @@
     const src = rules.canonical_source;
     const helper = rules.sync_helper || {};
     const groups = buildDeviceGroups(data);
+    const rulesBaseline = getRulesBaseline(data);
+    const baselineSha = rulesBaseline.canonical_sha_short;
+    const baselineAt = rulesBaseline.canonical_at || src.mtime;
+    const inOriginMain = Boolean(rulesBaseline.in_origin_main || src.in_git_repo);
 
     const targetsByClient = {};
     for (const t of rules.targets || []) {
       (targetsByClient[t.client_id] ||= []).push(t);
     }
 
-    const headline = !src.in_git_repo
-      ? "本机 3 款软件的全局规则已对齐，但尚未上传至 GitHub 供其他电脑同步"
-      : isCloudMode(data)
-      ? "已接入终端与 GitHub 的全局规则均已对齐"
-      : "本机与远端的全局规则均已对齐";
-
+    let allDevicesAligned = inOriginMain;
     const ruleRowCells = groups
       .map((g, gIdx) =>
         g.apps
           .map((aid, aIdx) => {
             const sepCls = gIdx > 0 && aIdx === 0 ? "group-sep" : "";
             if (!g.connected) return `<td class="td-center ${sepCls}">${dashMark()}</td>`;
+            const devSrc = g.device?.rules?.canonical_source || {};
+            const devMatchesBaseline =
+              !baselineSha || !devSrc.sha256_short
+                ? true
+                : devSrc.sha256_short === baselineSha;
+
+            if (!devMatchesBaseline) {
+              allDevicesAligned = false;
+              return `<td class="td-center ${sepCls}">${errMark(fmtShortDay(devSrc.mtime) || "旧版")}</td>`;
+            }
+
             if (g.isLocal) {
               if (aid === "codex") return `<td class="td-center ${sepCls}">${checkMark()}</td>`;
               const list = targetsByClient[aid] || [];
               if (!list.length) return `<td class="td-center ${sepCls}">${dashMark()}</td>`;
               const allOk = list.every((t) => t.synced);
+              if (!allOk) allDevicesAligned = false;
               return allOk
                 ? `<td class="td-center ${sepCls}">${checkMark()}</td>`
                 : `<td class="td-center ${sepCls}">${errMark("有差异")}</td>`;
             }
-            const rSrc = g.device.rules.canonical_source;
-            if (rSrc.sha256_short && rSrc.sha256_short === src.sha256_short) {
-              return `<td class="td-center ${sepCls}">${checkMark()}</td>`;
+
+            const remoteClient = (g.device?.clients || []).find((c) => c.id === aid);
+            if (remoteClient && remoteClient.rules_status === "drifted") {
+              allDevicesAligned = false;
+              return `<td class="td-center ${sepCls}">${errMark("有差异")}</td>`;
             }
-            return `<td class="td-center ${sepCls}">${errMark(fmtShortDay(rSrc.mtime) || "旧版")}</td>`;
+            return `<td class="td-center ${sepCls}">${checkMark()}</td>`;
           })
           .join("")
       )
       .join("");
+
+    const headline = !inOriginMain
+      ? "本机软件的全局规则已对齐，但尚未上传至 GitHub 供其他电脑同步"
+      : allDevicesAligned
+      ? isCloudMode(data)
+        ? "已接入终端与 GitHub 的全局规则均已对齐"
+        : "本机与远端的全局规则均已对齐"
+      : "全局规则以 GitHub 远端为基准，部分终端待拉取最新规则";
 
     const extras = rules.app_extras || [];
     const extrasLine = extras.length
@@ -546,9 +715,9 @@
                   <div class="item-title">全局协作规则</div>
                   <div class="item-desc">跨软件同步公共规则段落，保留各软件自己的独有内容</div>
                 </td>
-                <td class="td-ver">${fmtDateHtml(src.mtime)}</td>
+                <td class="td-ver">${fmtDateHtml(baselineAt)}</td>
                 ${ruleRowCells}
-                <td class="td-center group-sep">${src.in_git_repo ? checkMark() : isCloudMode(data) ? errMark("未上传") : actionErrBtn("rule", "global-rules", "未上传")}</td>
+                <td class="td-center group-sep">${inOriginMain && rulesBaseline.canonical_source !== "device_ahead" ? checkMark() : isCloudMode(data) ? errMark("未上传") : actionErrBtn("rule", "global-rules", "未上传")}</td>
               </tr>
             </tbody>
           </table>
@@ -566,101 +735,115 @@
     `;
   }
 
-  function renderTasksExhibit(data) {
-    const local = data.local_device;
-    const remoteDevs = getRemoteDevices(data);
-    const primaryLabel = isCloudMode(data) ? local.device.short_label || "Home Mac" : "本机 Mac";
-    const workLabel = remoteDevs.length ? remoteDevs[0].device.display_name.replace("（示例预览）", "") : "Work Mac";
+  function renderDeviceTaskBlock(dev, idx, isCloud) {
+    const devId = dev.device?.id || "";
+    const devLabel =
+      idx === 0
+        ? isCloud
+          ? dev.device?.short_label || "Home Mac"
+          : "Home Mac"
+        : (dev.device?.display_name || devId || "Work Mac").replace("（示例预览）", "");
 
-    const allAutos = local.automations || [];
-    const recurringActive = allAutos.filter((a) => a.status === "ACTIVE" && !a.one_time);
-    const activeCodex = recurringActive.filter((a) => a.agent === "codex").length;
-    const activeAgy = recurringActive.filter((a) => a.agent === "antigravity").length;
-    const activeWb = recurringActive.filter((a) => a.agent === "workbuddy").length;
-    const activeMac = recurringActive.filter((a) => a.agent === "macos").length;
-    const parts = [];
-    if (activeCodex) parts.push(`Codex ${activeCodex} 项`);
-    if (activeAgy) parts.push(`Antigravity ${activeAgy} 项`);
-    if (activeWb) parts.push(`WorkBuddy ${activeWb} 项`);
-    if (activeMac) parts.push(`macOS 后台 ${activeMac} 项`);
-    const headline = `${primaryLabel} 共有 ${recurringActive.length} 项周期定时任务运行中（${parts.join("、")}）`;
+    const allAutos = dev.automations || [];
+    const activeAutos = allAutos.filter((a) => a.status === "ACTIVE" && !a.one_time);
+    const list = ui.showAllTasks ? allAutos : activeAutos;
 
     const agentOrder = { codex: 0, antigravity: 1, workbuddy: 2, macos: 3 };
-    let rowsHtml = "";
-    if (remoteDevs.length) {
-      const rawDiffs = data.cross_device_diff.automation_diffs || [];
-      const filteredDiffs = ui.showAllTasks
-        ? rawDiffs
-        : rawDiffs.filter(
-            (row) => !row.one_time && Object.values(row.presence || {}).some((p) => p && p.status === "ACTIVE")
-          );
-      const diffs = [...filteredDiffs].sort(
-        (a, b) => (agentOrder[a.agent] ?? 9) - (agentOrder[b.agent] ?? 9) || (a.short_name || "").localeCompare(b.short_name || "")
-      );
-      const rowParts = [];
-      let lastAgent = null;
-      for (const row of diffs) {
-        const aLabel = row.agent_label || "Codex";
-        if (aLabel !== lastAgent) {
-          lastAgent = aLabel;
-          rowParts.push(`<tr class="cat-row"><td colspan="5">${esc(aLabel)}</td></tr>`);
-        }
-        const lp = row.presence[local.device.id];
-        const rp = row.presence[remoteDevs[0].device.id];
-        const localStatus = !lp ? errMark("未配") : lp.status === "ACTIVE" ? checkMark() : errMark("暂停");
-        const localTimeHtml = lp && lp.last_run_at ? fmtDateHtml(lp.last_run_at) : dashMark();
-        const remoteCell = !rp
-          ? errMark("未配")
-          : rp.status === "ACTIVE"
-          ? checkMark(fmtShortDay(rp.last_run_at))
-          : errMark("暂停");
+    const sorted = [...list].sort(
+      (a, b) =>
+        (agentOrder[a.agent] ?? 9) - (agentOrder[b.agent] ?? 9) ||
+        (a.status === "ACTIVE" ? 0 : 1) - (b.status === "ACTIVE" ? 0 : 1) ||
+        (a.one_time ? 1 : 0) - (b.one_time ? 1 : 0) ||
+        (a.short_name || a.name || "").localeCompare(b.short_name || b.name || "")
+    );
 
-        rowParts.push(`
-          <tr class="is-clickable" data-detail-kind="task" data-detail-id="${esc(row.id)}">
-            <td class="td-item">
-              <div class="item-title">${esc(row.short_name || row.name)}</div>
-              <div class="item-desc">${esc(row.short_desc || row.category_label)}</div>
-            </td>
-            <td class="td-ver tnum">${esc(row.schedule_human || "—")}</td>
-            <td class="td-center">${localStatus}</td>
-            <td class="td-center">${localTimeHtml}</td>
-            <td class="td-center group-sep">${remoteCell}</td>
-          </tr>
-        `);
+    const rowParts = [];
+    let lastAgent = null;
+    for (const a of sorted) {
+      const aLabel = a.agent_label || "Codex";
+      if (aLabel !== lastAgent) {
+        lastAgent = aLabel;
+        rowParts.push(`<tr class="cat-row"><td colspan="5">${esc(aLabel)}</td></tr>`);
       }
-      rowsHtml = rowParts.join("");
-    } else {
-      const list = ui.showAllTasks ? allAutos : recurringActive;
-      const sorted = [...list].sort(
-        (a, b) =>
-          (agentOrder[a.agent] ?? 9) - (agentOrder[b.agent] ?? 9) ||
-          (a.status === "ACTIVE" ? 0 : 1) - (b.status === "ACTIVE" ? 0 : 1)
-      );
-      const rowParts = [];
-      let lastAgent = null;
-      for (const a of sorted) {
-        const aLabel = a.agent_label || "Codex";
-        if (aLabel !== lastAgent) {
-          lastAgent = aLabel;
-          rowParts.push(`<tr class="cat-row"><td colspan="5">${esc(aLabel)}</td></tr>`);
-        }
-        const localStatus = a.status === "ACTIVE" ? checkMark() : errMark("暂停");
-        const localTimeHtml = a.last_run_at ? fmtDateHtml(a.last_run_at) : dashMark();
-        rowParts.push(`
-          <tr class="is-clickable" data-detail-kind="task" data-detail-id="${esc(a.id)}">
-            <td class="td-item">
-              <div class="item-title">${esc(a.short_name || a.name)}</div>
-              <div class="item-desc">${esc(a.short_desc || a.category_label)}</div>
-            </td>
-            <td class="td-ver tnum">${esc(a.schedule_human)}</td>
-            <td class="td-center">${localStatus}</td>
-            <td class="td-center">${localTimeHtml}</td>
-            <td class="td-center group-sep">${dashMark()}</td>
-          </tr>
-        `);
-      }
-      rowsHtml = rowParts.join("");
+      const statusCell = a.status === "ACTIVE" ? checkMark() : errMark("暂停");
+      const timeCell = a.last_run_at ? fmtDateHtml(a.last_run_at) : dashMark();
+      const ghCell = a.syncs_github ? checkMark() : dashMark();
+      const onceTag = ui.showAllTasks && a.one_time ? '<span class="tag-once">一次性</span>' : "";
+      rowParts.push(`
+        <tr class="is-clickable" data-detail-kind="task" data-detail-id="${esc(a.id)}">
+          <td class="td-item">
+            <div class="item-title">${esc(a.short_name || a.name)}${onceTag}</div>
+            <div class="item-desc">${esc(a.short_desc || a.category_label || "")}</div>
+          </td>
+          <td class="td-center">${statusCell}</td>
+          <td class="td-sched">${esc(a.schedule_human || "—")}</td>
+          <td class="td-ver">${timeCell}</td>
+          <td class="td-center">${ghCell}</td>
+        </tr>
+      `);
     }
+
+    const pausedOrOnceCount = allAutos.length - activeAutos.length;
+    const metaText = ui.showAllTasks
+      ? `共 ${allAutos.length} 项（运行中 ${activeAutos.length} · 已暂停或一次性 ${pausedOrOnceCount}）`
+      : pausedOrOnceCount > 0
+      ? `${activeAutos.length} 项运行中（另 ${pausedOrOnceCount} 项已暂停或一次性收进「全部」）`
+      : `${activeAutos.length} 项运行中`;
+
+    return `
+      <div class="sub-section ${idx === 0 ? "is-first" : ""}" data-task-device="${esc(devId)}">
+        <div class="sub-section-head">
+          <h2 class="sub-section-title">${esc(devLabel)}</h2>
+          <span class="sub-section-meta">${esc(metaText)}</span>
+        </div>
+        <div class="table-wrap">
+          <table class="c-table task-table">
+            <colgroup>
+              <col>
+              <col style="width: 82px;">
+              <col style="width: 196px;">
+              <col style="width: 112px;">
+              <col style="width: 116px;">
+            </colgroup>
+            <thead>
+              <tr>
+                <th class="th-left">任务名与说明</th>
+                <th>状态</th>
+                <th class="th-left" style="padding-left: 8px;">周期</th>
+                <th>上次运行</th>
+                <th>是否推送 GitHub</th>
+              </tr>
+            </thead>
+            <tbody>${rowParts.join("") || '<tr><td colspan="5" class="loading">暂无运行中的周期任务</td></tr>'}</tbody>
+          </table>
+        </div>
+      </div>
+    `;
+  }
+
+  function renderTasksExhibit(data) {
+    const devices = data.devices?.length ? data.devices : [data.local_device];
+    const isCloud = isCloudMode(data);
+
+    const summaryParts = [];
+    let totalActive = 0;
+    for (let i = 0; i < devices.length; i += 1) {
+      const d = devices[i];
+      const count = (d.automations || []).filter((a) => a.status === "ACTIVE" && !a.one_time).length;
+      totalActive += count;
+      const lbl =
+        i === 0
+          ? "Home Mac"
+          : (d.device?.display_name || d.device?.id || "Work Mac").replace("（示例预览）", "");
+      summaryParts.push(`${lbl} ${count} 项`);
+    }
+
+    const headline =
+      devices.length > 1
+        ? `共 ${totalActive} 项定时任务运行中（${summaryParts.join("、")}）`
+        : `Home Mac 共有 ${totalActive} 项定时任务运行中`;
+
+    const blocksHtml = devices.map((dev, idx) => renderDeviceTaskBlock(dev, idx, isCloud)).join("");
 
     return `
       <section>
@@ -668,30 +851,13 @@
           <div>
             <h1 class="action-title">${esc(headline)}</h1>
             <div class="legend">
-              <span class="legend-item"><span class="mark mark-ok">${SVG_CHECK}</span>运行中</span>
-              <span class="legend-item"><span class="mark mark-err">${SVG_CROSS}</span>已暂停或未配置</span>
-              <span class="legend-item"><span class="mark-dash">—</span>未接入</span>
+              <span class="legend-item"><span class="mark mark-ok">${SVG_CHECK}</span>运行中 / 推送 GitHub</span>
+              <span class="legend-item"><span class="mark mark-err">${SVG_CROSS}</span>已暂停</span>
+              <span class="legend-item"><span class="mark-dash">—</span>仅本地运行或暂无记录</span>
             </div>
           </div>
         </div>
-        <div class="table-wrap">
-          <table class="c-table">
-            <thead>
-              <tr class="tier-1">
-                <th class="th-left" rowspan="2">定时任务</th>
-                <th class="th-left" rowspan="2">周期</th>
-                <th class="th-group" colspan="2"><span class="spanner">${esc(primaryLabel)}</span></th>
-                <th class="th-group group-sep"><span class="spanner ${remoteDevs.length ? "" : "is-inactive"}">${esc(workLabel)}</span></th>
-              </tr>
-              <tr class="tier-2">
-                <th>状态</th>
-                <th>上次运行</th>
-                <th class="group-sep">状态</th>
-              </tr>
-            </thead>
-            <tbody>${rowsHtml || '<tr><td colspan="5" class="loading">暂无任务</td></tr>'}</tbody>
-          </table>
-        </div>
+        ${blocksHtml}
       </section>
     `;
   }

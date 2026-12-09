@@ -70,11 +70,14 @@ def build_cloud_bundle(*, home: Path | None = None, repo_dir: Path | None = None
     if rule_detail:
         details["rule:global-rules"] = rule_detail
 
-    for a in cloud_state["local_device"].get("automations", []):
-        aid = a["id"]
-        d = scanner.get_item_detail("task", aid, home=home_path, repo_dir=skills_repo)
-        if d:
-            details[f"task:{aid}"] = d
+    for dev in cloud_state.get("devices", []):
+        for a in dev.get("automations", []):
+            aid = a["id"]
+            if f"task:{aid}" in details:
+                continue
+            d = scanner.get_item_detail("task", aid, home=home_path, repo_dir=skills_repo)
+            if d:
+                details[f"task:{aid}"] = d
 
     bundle = scrub_obj({"state": cloud_state, "details": details}, home_path)
 

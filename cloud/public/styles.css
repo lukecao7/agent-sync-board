@@ -801,6 +801,73 @@ table.c-table tbody tr.cat-row:hover td {
   white-space: pre;
 }
 
+/* Consulting Subsection Blocks (Work-Only Skills & Stacked Device Task Lists) */
+.sub-section {
+  margin-top: 38px;
+}
+
+.sub-section.is-first {
+  margin-top: 22px;
+}
+
+.sub-section-head {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+  margin-bottom: 12px;
+}
+
+.sub-section-title {
+  margin: 0;
+  font-size: 15px;
+  font-weight: 600;
+  color: var(--navy);
+  letter-spacing: -0.01em;
+}
+
+.sub-section-meta {
+  font-size: 12px;
+  color: var(--muted);
+}
+
+table.c-table.task-table thead tr th {
+  padding: 6px 8px 10px;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--navy);
+  border-bottom: 1.5px solid var(--navy);
+  text-align: center;
+  white-space: nowrap;
+}
+
+table.c-table.task-table thead tr th.th-left {
+  text-align: left;
+  padding-left: 0;
+}
+
+.td-sched {
+  padding: 11px 8px;
+  font-size: 12.5px;
+  color: var(--slate);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+.tag-once {
+  display: inline-block;
+  margin-left: 6px;
+  padding: 0 5px;
+  font-size: 10.5px;
+  font-weight: 400;
+  color: var(--muted);
+  background: var(--subtle-bg);
+  border: 1px solid var(--line);
+  border-radius: 3px;
+  vertical-align: 1px;
+}
+
 /* Minimalist Passcode Gate (Cloud Read-Only Mode) */
 .auth-gate {
   max-width: 380px;

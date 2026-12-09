@@ -112,9 +112,48 @@ async function ghJson(url, token) {
   return res.json();
 }
 
+function isWorkOnlySkill(s) {
+  return (
+    s?.scope === "work_only" ||
+    s?.category === "ant_work" ||
+    s?.category_label === "蚂蚁专属"
+  );
+}
+
+function isoSortKey(iso) {
+  if (!iso) return 0;
+  const ms = Date.parse(String(iso));
+  return Number.isNaN(ms) ? 0 : ms;
+}
+
+function decodeBase64Buffer(obj) {
+  if (!obj || !obj.content) return Buffer.alloc(0);
+  return Buffer.from(String(obj.content).replace(/\n/g, ""), "base64");
+}
+
+const LOCAL_ONLY_PARTS = new Set(["node_modules", "__pycache__", ".git", ".venv", "venv", ".DS_Store"]);
+
+function isIgnoredSkillRel(relPath) {
+  const parts = String(relPath || "").split("/");
+  if (parts.some((p) => LOCAL_ONLY_PARTS.has(p))) return true;
+  return /\.(pyc|pyo|bak)$/i.test(relPath);
+}
+
+function computeSkillDirHash(fileBuffers) {
+  const sorted = [...fileBuffers].sort((a, b) => a.rel.localeCompare(b.rel));
+  const hasher = crypto.createHash("sha256");
+  for (const { rel, buf } of sorted) {
+    hasher.update(Buffer.from(rel, "utf8"));
+    hasher.update(Buffer.from([0]));
+    hasher.update(buf);
+    hasher.update(Buffer.from([0]));
+  }
+  return hasher.digest("hex").slice(0, 10);
+}
+
 function decodeBase64Content(obj) {
   if (!obj || !obj.content) return "";
-  return Buffer.from(String(obj.content).replace(/\n/g, ""), "base64").toString("utf8");
+  return decodeBase64Buffer(obj).toString("utf8");
 }
 
 function normalizeDeviceLabel(dev, isPrimary) {
@@ -192,11 +231,13 @@ export function buildMergedCloudState({
       const [cat, catLabel] = s.category && s.category_label
         ? [s.category, s.category_label]
         : classifySkillCategory(s.name, s.description || mainRef?.description || "");
+      const scope = s.scope || (cat === "ant_work" || catLabel === "蚂蚁专属" ? "work_only" : "shared");
       return {
         name: s.name,
         description: s.description || mainRef?.description || "共享技能",
         category: cat,
         category_label: catLabel,
+        scope,
         content_sha_short: s.content_sha_short || mainRef?.content_sha_short || "",
         mtime: toShanghaiIso(s.mtime) || mainRef?.github_at || null,
         github_synced: mainRef ? true : Boolean(s.github_synced),
@@ -277,6 +318,44 @@ export function buildMergedCloudState({
   const remoteDevices = rawRemotes.map((r) => hydrateDevice(r, false));
   const allDevices = [localDevice, ...remoteDevices];
 
+  // Authoritative Global Rules baseline: prefer origin/main unless a device has a strictly newer unpushed edit
+  const rulesVersions = allDevices.map((d) => ({
+    device_id: d.device.id,
+    device_name: d.device.display_name,
+    sha_short: d.rules?.canonical_source?.sha256_short || null,
+    mtime: d.rules?.canonical_source?.mtime || null,
+    in_git_repo: Boolean(d.rules?.canonical_source?.in_git_repo),
+  }));
+  let rulesCanonSha = rulesSha || null;
+  let rulesCanonAt = mainRulesAt || null;
+  let rulesCanonSource = rulesSha ? "origin/main" : "latest_device";
+  if (rulesCanonSha) {
+    for (const rv of rulesVersions) {
+      if (
+        rv.sha_short &&
+        rv.sha_short !== rulesCanonSha &&
+        !rv.in_git_repo &&
+        isoSortKey(rv.mtime) > isoSortKey(rulesCanonAt)
+      ) {
+        rulesCanonSha = rv.sha_short;
+        rulesCanonAt = rv.mtime;
+        rulesCanonSource = "device_ahead";
+      }
+    }
+  } else {
+    const latestRv = [...rulesVersions].sort((a, b) => isoSortKey(b.mtime) - isoSortKey(a.mtime))[0];
+    rulesCanonSha = latestRv?.sha_short || null;
+    rulesCanonAt = latestRv?.mtime || null;
+  }
+  const rulesBaseline = {
+    canonical_sha_short: rulesCanonSha,
+    canonical_at: rulesCanonAt,
+    canonical_source: rulesCanonSource,
+    origin_sha_short: rulesSha || null,
+    origin_at: mainRulesAt || null,
+    in_origin_main: Boolean(rulesSha),
+  };
+
   // Unified skills across GitHub main + every connected device
   const skillNames = new Set();
   for (const name of mainSkills.keys()) skillNames.add(name);
@@ -291,32 +370,71 @@ export function buildMergedCloudState({
     let desc = localSkill?.description || mainRef?.description || "";
     let cat = localSkill?.category || mainRef?.category;
     let catLabel = localSkill?.category_label || mainRef?.category_label;
+    let scope = localSkill?.scope || "shared";
 
     for (const dev of allDevices) {
       const ds = (dev.skills || []).find((s) => s.name === name);
       if (ds) {
         if (!desc) desc = ds.description || "";
-        if (!cat) {
-          [cat, catLabel] = classifySkillCategory(name, desc);
+        if (isWorkOnlySkill(ds)) {
+          scope = "work_only";
+          cat = "ant_work";
+          catLabel = "蚂蚁专属";
+        } else if (!cat) {
+          [cat, catLabel] = ds.category && ds.category_label
+            ? [ds.category, ds.category_label]
+            : classifySkillCategory(name, desc);
         }
         byDevice[dev.device.id] = {
           installed: true,
           content_sha_short: ds.content_sha_short,
           mtime: ds.mtime,
-          github_synced: ds.github_synced,
+          github_synced: Boolean(ds.github_synced),
           mounts: ds.mounts,
         };
       }
     }
     if (!cat) [cat, catLabel] = classifySkillCategory(name, desc);
+    if (cat === "ant_work" || catLabel === "蚂蚁专属") scope = "work_only";
+
+    // Authoritative baseline: origin/main unless a device has a strictly newer unpushed change
+    let canonicalSha = mainRef?.content_sha_short || null;
+    let canonicalAt = mainRef?.github_at || null;
+    let canonicalSource = mainRef ? "origin/main" : "latest_device";
+    let githubSynced = Boolean(mainRef);
+    if (mainRef) {
+      for (const dInfo of Object.values(byDevice)) {
+        if (
+          dInfo.content_sha_short &&
+          dInfo.content_sha_short !== canonicalSha &&
+          !dInfo.github_synced &&
+          isoSortKey(dInfo.mtime) > isoSortKey(canonicalAt)
+        ) {
+          canonicalSha = dInfo.content_sha_short;
+          canonicalAt = dInfo.mtime;
+          canonicalSource = "device_ahead";
+          githubSynced = false;
+        }
+      }
+    } else {
+      const latestDev = Object.values(byDevice).sort((a, b) => isoSortKey(b.mtime) - isoSortKey(a.mtime))[0];
+      canonicalSha = latestDev?.content_sha_short || null;
+      canonicalAt = latestDev?.mtime || null;
+    }
 
     return {
       name,
       description: desc || "共享技能",
       category: cat,
       category_label: catLabel,
-      github_synced: Boolean(mainRef) || Boolean(localSkill?.github_synced),
+      scope,
+      github_synced: githubSynced,
       github_at: mainRef?.github_at || localSkill?.github_at || null,
+      origin_sha_short: mainRef?.content_sha_short || null,
+      origin_at: mainRef?.github_at || null,
+      canonical_sha_short: canonicalSha,
+      canonical_at: canonicalAt,
+      canonical_source: canonicalSource,
       local: localSkill,
       by_device: byDevice,
     };
@@ -365,6 +483,8 @@ export function buildMergedCloudState({
     local_device: localDevice,
     devices: allDevices,
     cross_device_diff: {
+      rules_baseline: rulesBaseline,
+      rules_versions: rulesVersions,
       unified_skills: unifiedSkills,
       automation_diffs: [...autoMap.values()],
     },
@@ -376,8 +496,9 @@ async function fetchLiveFromGitHub(token, fallbackBundle) {
   const repoName = (process.env.GITHUB_REPO || "lukecao7/codex-workbuddy-skills").trim();
   const base = `https://api.github.com/repos/${repoName}`;
 
-  const [mainCommitRaw, skillsDirRaw, rulesFileRaw, rulesCommitsRaw, devicesDirRaw] = await Promise.all([
+  const [mainCommitRaw, mainTreeRaw, skillsDirRaw, rulesFileRaw, rulesCommitsRaw, devicesDirRaw] = await Promise.all([
     ghJson(`${base}/commits/main`, token),
+    ghJson(`${base}/git/trees/main?recursive=1`, token).catch(() => null),
     ghJson(`${base}/contents/skills?ref=main`, token).catch(() => []),
     ghJson(`${base}/contents/rules/AGENTS.global.md?ref=main`, token).catch(() => null),
     ghJson(`${base}/commits?path=rules/AGENTS.global.md&sha=main&per_page=1`, token).catch(() => []),
@@ -394,6 +515,20 @@ async function fetchLiveFromGitHub(token, fallbackBundle) {
     rulesCommitsRaw?.[0]?.commit?.committer?.date || rulesCommitsRaw?.[0]?.commit?.author?.date
   );
 
+  // Group all non-ignored blob entries under skills/<name>/* so we compute exact directory SHA matching scanner.py
+  const treeBlobsBySkill = new Map();
+  for (const node of mainTreeRaw?.tree || []) {
+    if (!node || node.type !== "blob" || typeof node.path !== "string") continue;
+    if (!node.path.startsWith("skills/")) continue;
+    const parts = node.path.split("/");
+    if (parts.length < 3) continue;
+    const sname = parts[1];
+    const rel = parts.slice(2).join("/");
+    if (isIgnoredSkillRel(rel)) continue;
+    if (!treeBlobsBySkill.has(sname)) treeBlobsBySkill.set(sname, []);
+    treeBlobsBySkill.get(sname).push({ rel, sha: node.sha });
+  }
+
   const skillEntries = Array.isArray(skillsDirRaw)
     ? skillsDirRaw.filter((e) => e && e.type === "dir" && !e.name.startsWith("."))
     : [];
@@ -403,20 +538,34 @@ async function fetchLiveFromGitHub(token, fallbackBundle) {
 
   await Promise.all(
     skillEntries.map(async (entry) => {
-      const [mdRaw, commitsRaw] = await Promise.all([
-        ghJson(`${base}/contents/skills/${encodeURIComponent(entry.name)}/SKILL.md?ref=main`, token).catch(() => null),
+      const blobs = treeBlobsBySkill.get(entry.name) || [];
+      const [commitsRaw, blobDataList] = await Promise.all([
         ghJson(
           `${base}/commits?path=skills/${encodeURIComponent(entry.name)}&sha=main&per_page=1`,
           token
         ).catch(() => []),
+        blobs.length && blobs.length <= 25
+          ? Promise.all(
+              blobs.map(async (b) => {
+                const raw = await ghJson(`${base}/git/blobs/${b.sha}`, token).catch(() => null);
+                return { rel: b.rel, buf: decodeBase64Buffer(raw) };
+              })
+            )
+          : ghJson(`${base}/contents/skills/${encodeURIComponent(entry.name)}/SKILL.md?ref=main`, token)
+              .then((raw) => [{ rel: "SKILL.md", buf: decodeBase64Buffer(raw) }])
+              .catch(() => []),
       ]);
-      const md = decodeBase64Content(mdRaw);
+      const skillMdItem = blobDataList.find((x) => x.rel === "SKILL.md");
+      const md = skillMdItem ? skillMdItem.buf.toString("utf8") : "";
       const desc = extractFrontmatterDescription(md);
       const [category, categoryLabel] = classifySkillCategory(entry.name, desc);
       const githubAt = toShanghaiIso(
         commitsRaw?.[0]?.commit?.committer?.date || commitsRaw?.[0]?.commit?.author?.date
       );
-      const shaShort = crypto.createHash("sha256").update(md, "utf8").digest("hex").slice(0, 10);
+      const shaShort = blobDataList.length
+        ? computeSkillDirHash(blobDataList)
+        : crypto.createHash("sha256").update(md, "utf8").digest("hex").slice(0, 10);
+      const fileNames = blobDataList.map((x) => x.rel).sort();
       mainSkills.set(entry.name, {
         name: entry.name,
         description: desc,
@@ -430,8 +579,8 @@ async function fetchLiveFromGitHub(token, fallbackBundle) {
         subtitle: desc,
         updated_at: githubAt,
         markdown: md || "暂无详细内容",
-        files: ["SKILL.md"],
-        file_count: 1,
+        files: fileNames.length ? fileNames : ["SKILL.md"],
+        file_count: fileNames.length || 1,
       };
     })
   );
@@ -482,11 +631,16 @@ async function fetchLiveFromGitHub(token, fallbackBundle) {
   for (const u of state.cross_device_diff.unified_skills) {
     const key = `skill:${u.name}`;
     if (!details[key]) {
+      const workOnly = isWorkOnlySkill(u);
       details[key] = {
         title: u.name,
-        subtitle: `${u.description || "终端独有技能"}（尚未上传至 GitHub 私有库）`,
-        updated_at: u.github_at || null,
-        markdown: `### ${u.name}\n\n${u.description || "该技能目前仅存在于部分已接入终端，尚未上传到 GitHub 私有库。"}\n\n- 状态：待从所在电脑推送至 \`main\` 分支。`,
+        subtitle: workOnly
+          ? `蚂蚁专属（仅 Work Mac）· ${u.description || "公司内部专用技能"}`
+          : `${u.description || "终端独有技能"}（尚未上传至 GitHub 私有库）`,
+        updated_at: u.canonical_at || u.github_at || null,
+        markdown: workOnly
+          ? `### ${u.name}\n\n${u.description || "公司内部专用技能"}\n\n- **适用范围**：仅 Work Mac 内部使用，不同步至 Home Mac 与共享私有库。`
+          : `### ${u.name}\n\n${u.description || "该技能目前仅存在于部分已接入终端，尚未上传到 GitHub 私有库。"}\n\n- 状态：待从所在电脑推送至 \`main\` 分支。`,
         files: [],
         file_count: 0,
       };

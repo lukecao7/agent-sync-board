@@ -89,7 +89,10 @@ test("passcode auth blocks unauthenticated API calls and accepts valid session c
     assert.equal(payload.runtime_mode, "cloud");
     assert.equal(payload.auth_enabled, true);
     assert.ok(Array.isArray(payload.cross_device_diff.unified_skills));
-    assert.equal(payload.cross_device_diff.unified_skills.length, 5);
+    const sharedSkills = payload.cross_device_diff.unified_skills.filter(
+      (s) => s.scope !== "work_only" && s.category !== "ant_work" && s.category_label !== "蚂蚁专属"
+    );
+    assert.equal(sharedSkills.length, 5);
 
     const rDetail = mockRes();
     await detailHandler(
@@ -197,6 +200,79 @@ test("buildMergedCloudState merges Home Mac + Work Mac exclusive skills and Shan
   assert.equal(chartSkill.by_device["work-mac"].mtime, "2026-12-09T00:00:00+08:00");
   // Automation diff uses `presence` map expected by app.js
   assert.equal(merged.cross_device_diff.automation_diffs[0].presence["work-mac"].status, "ACTIVE");
+
+  // Also test origin/main baseline wins over stale Home Mac & work_only skills stay tagged
+  const staleHomeMerged = buildMergedCloudState({
+    repoName: "example/repo",
+    mainCommit: { sha: "8716c2f", at: "2026-12-09T11:14:29+08:00" },
+    mainSkills: new Map([
+      [
+        "mckinsey-design",
+        {
+          name: "mckinsey-design",
+          description: "麦肯锡规范",
+          category: "visual",
+          category_label: "视觉与图表",
+          github_at: "2026-12-09T11:14:29+08:00",
+          content_sha_short: "97dde2a8de",
+        },
+      ],
+    ]),
+    mainRulesMd: "- 最新远端规则\n",
+    mainRulesAt: "2026-12-09T11:14:00+08:00",
+    ledgerDevices: [
+      {
+        device: { id: "lukedemacbook-air", display_name: "Home Mac", platform: "macOS" },
+        clients: [{ id: "codex", name: "Codex", installed: true, rules_status: "synced" }],
+        rules: { source_sha256_short: "oldrules1234", source_mtime: "2026-12-08T20:00:00+08:00", source_in_git_repo: true },
+        skills: [
+          {
+            name: "mckinsey-design",
+            content_sha_short: "oldsha0000",
+            mtime: "2026-12-08T23:32:00+08:00",
+            github_synced: true,
+            apps: ["codex"],
+          },
+        ],
+        automations: [],
+      },
+      {
+        device: { id: "lukes-work-mac", display_name: "Work Mac", platform: "macOS" },
+        clients: [{ id: "codex", name: "Codex", installed: true, rules_status: "synced" }],
+        rules: { source_sha256_short: "newrules5678", source_mtime: "2026-12-09T11:14:00+08:00", source_in_git_repo: true },
+        skills: [
+          {
+            name: "mckinsey-design",
+            content_sha_short: "97dde2a8de",
+            mtime: "2026-12-09T11:14:29+08:00",
+            github_synced: true,
+            apps: ["codex"],
+          },
+          {
+            name: "antlog-skill",
+            description: "埋点助手",
+            category: "ant_work",
+            category_label: "蚂蚁专属",
+            scope: "work_only",
+            content_sha_short: "e5ecefa6f2",
+            mtime: "2026-07-20T10:36:15+08:00",
+            github_synced: false,
+            apps: ["codex"],
+          },
+        ],
+        automations: [],
+      },
+    ],
+    fallbackBundle: null,
+  });
+
+  const mdBaseline = staleHomeMerged.cross_device_diff.unified_skills.find((s) => s.name === "mckinsey-design");
+  assert.equal(mdBaseline.canonical_sha_short, "97dde2a8de");
+  assert.equal(mdBaseline.canonical_source, "origin/main");
+  const antOnly = staleHomeMerged.cross_device_diff.unified_skills.find((s) => s.name === "antlog-skill");
+  assert.equal(antOnly.scope, "work_only");
+  assert.equal(antOnly.category, "ant_work");
+  assert.equal(antOnly.category_label, "蚂蚁专属");
 
   // Also test fallback snapshot loader cleanly
   delete process.env.GITHUB_READ_TOKEN;

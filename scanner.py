@@ -482,6 +482,12 @@ def scan_repo(repo_dir: Path, home: Path, check_remote: bool = True) -> dict[str
                         remote_sha = full_sha[:7]
                     elif ref == "refs/heads/sync-ledger":
                         ledger_branch_exists = True
+            if remote_sha and remote_sha != local_remote_sha:
+                run_cmd(
+                    ["git", "fetch", "--no-tags", "origin", "refs/heads/main:refs/remotes/origin/main"],
+                    cwd=repo_dir,
+                    timeout=5.0,
+                )
         else:
             live_remote_error = ls_err or "无法连接远端（离线或超时）"
 
@@ -1596,33 +1602,12 @@ def normalize_remote_snapshot(snap: dict[str, Any]) -> dict[str, Any]:
         }
     rules.setdefault("sync_helper", {"exists": bool(rules.get("sync_helper_installed", False)), "mtime": rules.get("sync_helper_mtime")})
 
-    norm_skills = []
-    for s in snap.get("skills", []):
-        if isinstance(s, dict) and s.get("name"):
-            raw_mounts = s.get("mounts")
-            if not isinstance(raw_mounts, dict):
-                apps_list = s.get("apps") or []
-                raw_mounts = {str(a).lower(): "symlink_ok" for a in apps_list}
-            norm_skills.append(
-                {
-                    "name": s["name"],
-                    "description": s.get("description", ""),
-                    "content_sha_short": s.get("content_sha_short") or s.get("sha"),
-                    "mtime": s.get("mtime"),
-                    "github_synced": bool(s.get("github_synced", False)),
-                    "github_at": s.get("github_at"),
-                    "installed": s.get("installed", True),
-                    "mounts": raw_mounts,
-                }
-            )
-    snap["skills"] = norm_skills
-
-    # Normalize installed client apps list for remote sub-columns (e.g. Codex, Antigravity)
+    # Normalize installed client apps list FIRST so skill mount inference knows installed clients
     if "clients" not in snap or not isinstance(snap.get("clients"), list):
         app_ids = rules.get("apps")
         if isinstance(app_ids, dict):
             snap["clients"] = [
-                {"id": k, "name": k, "installed": True, "rules_status": "synced" if v else "drifted"}
+                {"id": k, "name": k, "installed": bool(v), "rules_status": "synced" if v else "not_installed"}
                 for k, v in app_ids.items()
             ]
         elif isinstance(app_ids, list):
@@ -1632,6 +1617,50 @@ def normalize_remote_snapshot(snap: dict[str, Any]) -> dict[str, Any]:
                 {"id": "codex", "name": "Codex", "installed": True, "rules_status": "synced"},
                 {"id": "antigravity", "name": "Antigravity", "installed": True, "rules_status": "synced"},
             ]
+
+    installed_client_ids = [
+        str(c["id"]).lower()
+        for c in snap["clients"]
+        if isinstance(c, dict) and c.get("installed") and c.get("id")
+    ]
+
+    norm_skills = []
+    for s in snap.get("skills", []):
+        if isinstance(s, dict) and s.get("name"):
+            raw_mounts = s.get("mounts")
+            if not isinstance(raw_mounts, dict):
+                if isinstance(s.get("apps"), list):
+                    apps_set = {str(a).lower() for a in s["apps"]}
+                    raw_mounts = {
+                        cid: ("symlink_ok" if cid in apps_set else "missing")
+                        for cid in installed_client_ids
+                    }
+                    for a in apps_set:
+                        raw_mounts.setdefault(a, "symlink_ok")
+                else:
+                    raw_mounts = {}
+            cat = s.get("category")
+            cat_label = s.get("category_label")
+            scope = s.get("scope")
+            if not scope:
+                scope = "work_only" if (cat == "ant_work" or cat_label == "蚂蚁专属") else "shared"
+            norm_skills.append(
+                {
+                    "name": s["name"],
+                    "description": s.get("description", ""),
+                    "category": cat,
+                    "category_label": cat_label,
+                    "scope": scope,
+                    "origin": s.get("origin"),
+                    "content_sha_short": s.get("content_sha_short") or s.get("sha"),
+                    "mtime": s.get("mtime"),
+                    "github_synced": bool(s.get("github_synced", False)),
+                    "github_at": s.get("github_at"),
+                    "installed": s.get("installed", True),
+                    "mounts": raw_mounts,
+                }
+            )
+    snap["skills"] = norm_skills
 
     norm_autos = []
     for a in snap.get("automations", []):
@@ -1955,47 +1984,243 @@ def build_demo_company_device(local_snap: dict[str, Any]) -> dict[str, Any]:
     }
 
 
-def compute_cross_device_diff(devices: list[dict[str, Any]]) -> dict[str, Any]:
-    if len(devices) < 2:
-        single_skills = [
-            {
-                "name": s["name"],
-                "description": s.get("description") or "共享技能",
-                "category": s.get("category") or classify_skill_category(s["name"], s.get("description") or "")[0],
-                "category_label": s.get("category_label") or classify_skill_category(s["name"], s.get("description") or "")[1],
-                "github_synced": bool(s.get("github_synced", False)),
-                "github_at": s.get("github_at"),
-                "local": s,
-                "by_device": {
-                    devices[0]["device"]["id"]: {
-                        "installed": True,
-                        "content_sha_short": s.get("content_sha_short"),
-                        "mtime": s.get("mtime"),
-                        "mounts": s.get("mounts", {}),
-                    }
-                },
+def read_origin_main_baselines(repo_dir: Path) -> dict[str, Any]:
+    """Compute authoritative content hashes and commit timestamps from origin/main (fallback HEAD)."""
+    result: dict[str, Any] = {"ref": None, "skills": {}, "rules": None}
+    if not (repo_dir / ".git").exists():
+        return result
+    ref = None
+    for candidate in ("origin/main", "HEAD"):
+        rc, _, _ = run_cmd(["git", "rev-parse", "--verify", candidate], cwd=repo_dir)
+        if rc == 0:
+            ref = candidate
+            break
+    if not ref:
+        return result
+    result["ref"] = ref
+
+    # Authoritative skills hashes & commit dates from origin/main:skills/<name>
+    rc_ls, ls_out, _ = run_cmd(["git", "ls-tree", "-r", ref, "skills"], cwd=repo_dir)
+    if rc_ls == 0 and ls_out:
+        by_skill: dict[str, list[tuple[str, str]]] = {}
+        for line in ls_out.splitlines():
+            if "\t" not in line:
+                continue
+            meta, path_str = line.split("\t", 1)
+            parts = meta.split()
+            if len(parts) < 3 or parts[1] != "blob":
+                continue
+            oid = parts[2]
+            rel_parts = Path(path_str).parts
+            if len(rel_parts) < 3 or rel_parts[0] != "skills":
+                continue
+            sname = rel_parts[1]
+            if sname in RETIRED_SKILLS or sname.startswith("."):
+                continue
+            inner_rel = Path(*rel_parts[2:])
+            if any(p in LOCAL_ONLY_DIRS for p in inner_rel.parts) or inner_rel.suffix in (".pyc", ".pyo", ".bak"):
+                continue
+            by_skill.setdefault(sname, []).append((str(inner_rel).replace("\\", "/"), oid))
+
+        for sname, entries in sorted(by_skill.items()):
+            entries.sort(key=lambda x: x[0])
+            hasher = hashlib.sha256()
+            for rel_str, oid in entries:
+                proc = subprocess.run(
+                    ["git", "cat-file", "blob", oid],
+                    cwd=str(repo_dir),
+                    capture_output=True,
+                    timeout=5.0,
+                )
+                if proc.returncode != 0:
+                    continue
+                hasher.update(rel_str.encode("utf-8"))
+                hasher.update(b"\x00")
+                hasher.update(proc.stdout)
+                hasher.update(b"\x00")
+            _, commit_at, _ = run_cmd(
+                ["git", "log", "-1", "--format=%cI", ref, "--", f"skills/{sname}"],
+                cwd=repo_dir,
+            )
+            result["skills"][sname] = {
+                "sha_short": hasher.hexdigest()[:10],
+                "commit_at": commit_at or None,
             }
-            for s in (devices[0].get("skills", []) if devices else [])
-        ]
+
+    # Authoritative global rules hash & commit date from origin/main:rules/AGENTS.global.md
+    proc_r = subprocess.run(
+        ["git", "show", f"{ref}:rules/AGENTS.global.md"],
+        cwd=str(repo_dir),
+        capture_output=True,
+        timeout=5.0,
+    )
+    if proc_r.returncode == 0 and proc_r.stdout:
+        _, rules_at, _ = run_cmd(
+            ["git", "log", "-1", "--format=%cI", ref, "--", "rules/AGENTS.global.md"],
+            cwd=repo_dir,
+        )
+        result["rules"] = {
+            "sha_short": hashlib.sha256(proc_r.stdout).hexdigest()[:12],
+            "commit_at": rules_at or None,
+        }
+    return result
+
+
+def _iso_key(iso_str: str | None) -> str:
+    if not iso_str:
+        return ""
+    try:
+        return datetime.fromisoformat(str(iso_str).replace("Z", "+00:00")).astimezone().isoformat()
+    except ValueError:
+        return str(iso_str)
+
+
+def compute_cross_device_diff(
+    devices: list[dict[str, Any]],
+    origin_baselines: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    origin_skills = (origin_baselines or {}).get("skills") or {}
+    origin_rules = (origin_baselines or {}).get("rules") or None
+
+    # Determine authoritative global rules baseline: prefer origin/main unless a device has a strictly newer unpushed edit
+    rules_versions = [
+        {
+            "device_id": d["device"]["id"],
+            "device_name": d["device"]["display_name"],
+            "sha_short": d["rules"]["canonical_source"].get("sha256_short"),
+            "mtime": d["rules"]["canonical_source"].get("mtime"),
+            "in_git_repo": bool(d["rules"]["canonical_source"].get("in_git_repo", False)),
+        }
+        for d in devices
+    ]
+    if origin_rules and origin_rules.get("sha_short"):
+        r_sha = origin_rules["sha_short"]
+        r_at = origin_rules.get("commit_at")
+        r_src = "origin/main"
+        for rv in rules_versions:
+            if (
+                rv.get("sha_short")
+                and rv["sha_short"] != r_sha
+                and not rv.get("in_git_repo")
+                and _iso_key(rv.get("mtime")) > _iso_key(r_at)
+            ):
+                r_sha = rv["sha_short"]
+                r_at = rv.get("mtime")
+                r_src = "device_ahead"
+    else:
+        latest_rv = max(rules_versions, key=lambda x: _iso_key(x.get("mtime")), default={})
+        r_sha = latest_rv.get("sha_short")
+        r_at = latest_rv.get("mtime")
+        r_src = "latest_device"
+
+    rules_baseline = {
+        "canonical_sha_short": r_sha,
+        "canonical_at": r_at,
+        "canonical_source": r_src,
+        "origin_sha_short": origin_rules.get("sha_short") if origin_rules else None,
+        "origin_at": origin_rules.get("commit_at") if origin_rules else None,
+        "in_origin_main": bool(origin_rules and origin_rules.get("sha_short")),
+    }
+
+    # Build unified Skills list across ALL devices + origin/main
+    skills_union_map: dict[str, dict[str, Any]] = {}
+    for idx, dev in enumerate(devices):
+        did = dev["device"]["id"]
+        for s in dev.get("skills", []):
+            sname = s.get("name")
+            if not sname:
+                continue
+            sdesc = s.get("description") or "共享技能"
+            cat_id, cat_label = (
+                (s["category"], s["category_label"])
+                if s.get("category") and s.get("category_label")
+                else classify_skill_category(sname, sdesc)
+            )
+            scope = s.get("scope") or ("work_only" if (cat_id == "ant_work" or cat_label == "蚂蚁专属") else "shared")
+            item = skills_union_map.setdefault(
+                sname,
+                {
+                    "name": sname,
+                    "description": sdesc,
+                    "category": cat_id,
+                    "category_label": cat_label,
+                    "scope": scope,
+                    "github_synced": bool(s.get("github_synced", False)),
+                    "github_at": s.get("github_at"),
+                    "local": None,
+                    "by_device": {},
+                },
+            )
+            if scope == "work_only" or cat_id == "ant_work" or cat_label == "蚂蚁专属":
+                item["scope"] = "work_only"
+                item["category"] = "ant_work"
+                item["category_label"] = "蚂蚁专属"
+            if not item["description"] or item["description"] == "共享技能":
+                if s.get("description"):
+                    item["description"] = s["description"]
+            if s.get("github_synced"):
+                item["github_synced"] = True
+                if _iso_key(s.get("github_at")) > _iso_key(item.get("github_at")):
+                    item["github_at"] = s.get("github_at")
+            if idx == 0:
+                item["local"] = s
+            item["by_device"][did] = {
+                "installed": s.get("installed", True),
+                "content_sha_short": s.get("content_sha_short"),
+                "mtime": s.get("mtime"),
+                "github_synced": bool(s.get("github_synced", False)),
+                "mounts": s.get("mounts", {}),
+            }
+
+    # Apply authoritative origin/main (or latest commit/mtime) baseline to every unified skill
+    unified_skills: list[dict[str, Any]] = []
+    for sname, item in skills_union_map.items():
+        orig = origin_skills.get(sname)
+        if orig and orig.get("sha_short"):
+            c_sha = orig["sha_short"]
+            c_at = orig.get("commit_at") or item.get("github_at")
+            c_src = "origin/main"
+            gh_synced = True
+            for d_info in item["by_device"].values():
+                d_sha = d_info.get("content_sha_short")
+                d_mt = d_info.get("mtime")
+                if d_sha and d_sha != c_sha and not d_info.get("github_synced") and _iso_key(d_mt) > _iso_key(c_at):
+                    c_sha = d_sha
+                    c_at = d_mt
+                    c_src = "device_ahead"
+                    gh_synced = False
+            item["github_synced"] = gh_synced
+            item["github_at"] = orig.get("commit_at") or item.get("github_at")
+            item["origin_sha_short"] = orig["sha_short"]
+            item["origin_at"] = orig.get("commit_at")
+            item["canonical_sha_short"] = c_sha
+            item["canonical_at"] = c_at
+            item["canonical_source"] = c_src
+        else:
+            dev_entries = list(item["by_device"].values())
+            latest_dev = max(dev_entries, key=lambda x: _iso_key(x.get("mtime")), default={})
+            item["origin_sha_short"] = None
+            item["origin_at"] = None
+            item["canonical_sha_short"] = latest_dev.get("content_sha_short")
+            item["canonical_at"] = latest_dev.get("mtime")
+            item["canonical_source"] = "latest_device"
+        unified_skills.append(item)
+
+    if len(devices) < 2:
         return {
             "compared_count": len(devices),
             "rules_consistent": True,
-            "rules_versions": [
-                {
-                    "device_id": d["device"]["id"],
-                    "device_name": d["device"]["display_name"],
-                    "sha_short": d["rules"]["canonical_source"].get("sha256_short"),
-                    "mtime": d["rules"]["canonical_source"].get("mtime"),
-                }
-                for d in devices
-            ],
+            "rules_baseline": rules_baseline,
+            "rules_versions": rules_versions,
             "automation_diffs": [],
-            "unified_skills": single_skills,
+            "unified_skills": unified_skills,
         }
 
     base = devices[0]
     rule_shas = {d["rules"]["canonical_source"].get("sha256_short") for d in devices}
-    rules_consistent = len(rule_shas) <= 1
+    rules_consistent = len(rule_shas) <= 1 and (
+        not rules_baseline["canonical_sha_short"] or rule_shas == {rules_baseline["canonical_sha_short"]}
+    )
 
     # Compare sync/maintenance + active automations across devices by (id or normalized name)
     by_key: dict[str, dict[str, Any]] = {}
@@ -2058,63 +2283,11 @@ def compute_cross_device_diff(devices: list[dict[str, Any]]) -> dict[str, Any]:
     order = {"remote_only": 0, "config_mismatch": 1, "local_only": 2, "aligned": 3}
     auto_diffs.sort(key=lambda x: (order.get(x["diff_kind"], 9), 0 if x["category"] == "sync" else 1, x["name"]))
 
-    # Build unified Skills list across ALL devices so a skill added on Work Mac (e.g. mckinsey-chart)
-    # automatically appears as a row in the Skills table with identical format!
-    skills_union_map: dict[str, dict[str, Any]] = {}
-    for idx, dev in enumerate(devices):
-        did = dev["device"]["id"]
-        for s in dev.get("skills", []):
-            sname = s.get("name")
-            if not sname:
-                continue
-            sdesc = s.get("description") or "共享技能"
-            cat_id, cat_label = (
-                (s["category"], s["category_label"])
-                if s.get("category") and s.get("category_label")
-                else classify_skill_category(sname, sdesc)
-            )
-            item = skills_union_map.setdefault(
-                sname,
-                {
-                    "name": sname,
-                    "description": sdesc,
-                    "category": cat_id,
-                    "category_label": cat_label,
-                    "github_synced": bool(s.get("github_synced", False)),
-                    "github_at": s.get("github_at"),
-                    "local": None,
-                    "by_device": {},
-                },
-            )
-            if not item["description"] or item["description"] == "共享技能":
-                if s.get("description"):
-                    item["description"] = s["description"]
-            if s.get("github_synced"):
-                item["github_synced"] = True
-                item["github_at"] = s.get("github_at") or item["github_at"]
-            if idx == 0:
-                item["local"] = s
-            item["by_device"][did] = {
-                "installed": s.get("installed", True),
-                "content_sha_short": s.get("content_sha_short"),
-                "mtime": s.get("mtime"),
-                "mounts": s.get("mounts", {}),
-            }
-
-    unified_skills = list(skills_union_map.values())
-
     return {
         "compared_count": len(devices),
         "rules_consistent": rules_consistent,
-        "rules_versions": [
-            {
-                "device_id": d["device"]["id"],
-                "device_name": d["device"]["display_name"],
-                "sha_short": d["rules"]["canonical_source"].get("sha256_short"),
-                "mtime": d["rules"]["canonical_source"].get("mtime"),
-            }
-            for d in devices
-        ],
+        "rules_baseline": rules_baseline,
+        "rules_versions": rules_versions,
         "automation_diffs": auto_diffs,
         "unified_skills": unified_skills,
     }
@@ -2339,7 +2512,8 @@ def collect_board_state(
     if include_demo and not remote_devices:
         all_devices.append(build_demo_company_device(local_snap))
 
-    cross_diff = compute_cross_device_diff(all_devices)
+    origin_baselines = read_origin_main_baselines(skills_repo)
+    cross_diff = compute_cross_device_diff(all_devices, origin_baselines=origin_baselines)
 
     high_drifts = sum(1 for d in drifts if d["severity"] == "high")
     med_drifts = sum(1 for d in drifts if d["severity"] == "medium")
@@ -2454,6 +2628,38 @@ def get_item_detail(
         ]
         sdir = next((p for p in candidates if p.is_dir() and (p / "SKILL.md").is_file()), None)
         if not sdir:
+            # Fallback to remote device ledger (e.g. Work Mac exclusive ant_work skills)
+            for rdev in read_remote_ledger_devices(skills_repo, "", fetch_ledger=False):
+                rs = next((s for s in rdev.get("skills", []) if s.get("name") == item_id), None)
+                if rs:
+                    dev_name = rdev.get("device", {}).get("display_name") or "远端电脑"
+                    is_work_only = (
+                        rs.get("scope") == "work_only"
+                        or rs.get("category") == "ant_work"
+                        or rs.get("category_label") == "蚂蚁专属"
+                    )
+                    apps_mounted = [k for k, v in (rs.get("mounts") or {}).items() if v == "symlink_ok"]
+                    note = (
+                        f"公司内部专用技能，仅保留在 {dev_name}，不同步至 Home Mac 与共享私有库。"
+                        if is_work_only
+                        else f"目前记录于 {dev_name}，本机尚未安装。"
+                    )
+                    return {
+                        "kind": "skill",
+                        "id": item_id,
+                        "title": item_id,
+                        "subtitle": f"{rs.get('category_label') or '终端专属'} · {rs.get('description') or ''}",
+                        "updated_at": rs.get("mtime"),
+                        "github_synced": bool(rs.get("github_synced", False)),
+                        "file_count": 0,
+                        "files": [],
+                        "markdown": (
+                            f"### 技能说明\n\n{rs.get('description') or '暂无说明'}\n\n"
+                            f"- **所在终端**：{dev_name}\n"
+                            f"- **已接入软件**：{', '.join(apps_mounted) if apps_mounted else '—'}\n"
+                            f"- **说明**：{note}"
+                        ),
+                    }
             return None
         skill_md = (sdir / "SKILL.md").read_text(encoding="utf-8", errors="replace")
         # Strip YAML frontmatter for clean reading while keeping full body
@@ -2522,16 +2728,29 @@ def get_item_detail(
     if kind == "task":
         autos = scan_automations(home_path, codex_dir)
         match = next((a for a in autos if a["id"] == item_id), None)
+        source_dev_name = None
+        if not match:
+            for rdev in read_remote_ledger_devices(skills_repo, "", fetch_ledger=False):
+                rm = next((a for a in rdev.get("automations", []) if a.get("id") == item_id), None)
+                if rm:
+                    match = rm
+                    source_dev_name = rdev.get("device", {}).get("display_name") or "远端电脑"
+                    break
         if not match:
             return None
-        lines = [
-            f"- **所属软件**：{match.get('agent_label') or match['source_label']}",
-            f"- **执行周期**：{match['schedule_human']}",
-            f"- **当前状态**：{'运行中' if match['status'] == 'ACTIVE' else '已暂停'}",
-            f"- **同步至 GitHub**：{'是' if match['syncs_github'] else '否（仅本机）'}",
-            f"- **上次运行**：{fmt_cn_dt(match.get('last_run_at')) if match.get('last_run_at') else '暂无记录'}",
-            f"- **下次运行**：{fmt_cn_dt(match.get('next_run_at')) if match.get('next_run_at') else '—'}",
-        ]
+        lines = []
+        if source_dev_name:
+            lines.append(f"- **所在终端**：{source_dev_name}")
+        lines.extend(
+            [
+                f"- **所属软件**：{match.get('agent_label') or match.get('source_label') or 'Codex'}",
+                f"- **执行周期**：{match['schedule_human']}",
+                f"- **当前状态**：{'运行中' if match['status'] == 'ACTIVE' else '已暂停'}",
+                f"- **同步至 GitHub**：{'是' if match['syncs_github'] else '否（仅本机）'}",
+                f"- **上次运行**：{fmt_cn_dt(match.get('last_run_at')) if match.get('last_run_at') else '暂无记录'}",
+                f"- **下次运行**：{fmt_cn_dt(match.get('next_run_at')) if match.get('next_run_at') else '—'}",
+            ]
+        )
         if match.get("repos"):
             lines.append(f"- **关联仓库**：{', '.join(match['repos'])}")
         if match.get("targets"):
