@@ -1,0 +1,52 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <meta name="robots" content="noindex, nofollow">
+  <title>Agent Sync</title>
+  <link rel="stylesheet" href="/styles.css">
+</head>
+<body>
+  <header class="topbar">
+    <div class="wrap topbar-inner">
+      <div class="brand">
+        <span class="brand-name">Agent Sync</span>
+      </div>
+      <div class="top-actions">
+        <button id="btn-onboard" class="btn-navy" type="button" hidden>+ 接入新电脑</button>
+      </div>
+    </div>
+  </header>
+
+  <nav id="nav-strip" class="nav-strip" hidden>
+    <div class="wrap nav-inner">
+      <div id="nav-tabs" class="nav-tabs" role="tablist"></div>
+      <div id="nav-extra" class="nav-extra"></div>
+    </div>
+  </nav>
+
+  <main id="app" class="wrap main">
+    <div class="loading">正在加载…</div>
+  </main>
+
+  <footer id="footer" class="footer" hidden>
+    <div class="wrap footer-inner">
+      <span id="footer-source">Agent Sync</span>
+      <button id="btn-logout" class="link-btn" type="button" hidden>锁定页面</button>
+    </div>
+  </footer>
+
+  <div id="modal-backdrop" class="modal-backdrop" hidden role="dialog" aria-modal="true" aria-labelledby="modal-title">
+    <div class="modal-box">
+      <div class="modal-head">
+        <h2 id="modal-title"></h2>
+        <button id="btn-close-modal" class="close-btn" type="button" aria-label="关闭">×</button>
+      </div>
+      <div id="modal-body" class="modal-body"></div>
+    </div>
+  </div>
+
+  <script src="/app.js"></script>
+</body>
+</html>

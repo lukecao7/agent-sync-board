@@ -1,0 +1,20 @@
+# Python caches & logs
+__pycache__/
+*.py[cod]
+.pytest_cache/
+*.log
+*.tmp
+*.bak
+.DS_Store
+
+# Node / Vercel / local secrets
+node_modules/
+.vercel/
+cloud/.vercel/
+.env
+.env.*
+cloud/.env
+cloud/.env.*
+
+# Runtime exported snapshot (generated locally before cloud deploy; never commit)
+cloud/api/_data/bundle.json
