@@ -1,0 +1,26 @@
+cloud/public/app.js
+  h_b7c8ff4913fa1e 33-34,48,53,168-169,236-269,272,277,466-480,487-490,518-519,1065-1070,1072,1119-1122,1143-1144,1150-1152,1160,1168-1192,1206-1210,1505-1515,1524-1525,1557-1564
+cloud/public/index.html
+  h_b7c8ff4913fa1e 11-21,23,25-31
+cloud/public/styles.css
+  h_b7c8ff4913fa1e 57-71,100-158,966,975-1034
+cloud/tests/cloud.test.mjs
+  h_b7c8ff4913fa1e 387,390-393,399,402
+public/app.js
+  h_b7c8ff4913fa1e 33-34,48,53,168-169,236-269,272,277,466-480,487-490,518-519,1065-1070,1072,1119-1122,1143-1144,1150-1152,1160,1168-1192,1206-1210,1505-1515,1524-1525,1557-1564
+public/index.html
+  h_b7c8ff4913fa1e 11-21,23,25-31
+public/styles.css
+  h_b7c8ff4913fa1e 57-71,100-158,966,975-1034
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "449d0bfdbfcfe5f531e0460c3b62ca37aa3f8dce",
+  "prompts": {},
+  "humans": {
+    "h_b7c8ff4913fa1e": {
+      "author": "lukecao7 <lukecao7@users.noreply.github.com>"
+    }
+  }
+}
