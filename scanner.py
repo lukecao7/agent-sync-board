@@ -2023,7 +2023,7 @@ def read_origin_main_baselines(repo_dir: Path) -> dict[str, Any]:
             by_skill.setdefault(sname, []).append((str(inner_rel).replace("\\", "/"), oid))
 
         for sname, entries in sorted(by_skill.items()):
-            entries.sort(key=lambda x: x[0])
+            entries.sort(key=lambda x: Path(x[0]).parts)
             hasher = hashlib.sha256()
             for rel_str, oid in entries:
                 proc = subprocess.run(
@@ -2059,8 +2059,9 @@ def read_origin_main_baselines(repo_dir: Path) -> dict[str, Any]:
             ["git", "log", "-1", "--format=%cI", ref, "--", "rules/AGENTS.global.md"],
             cwd=repo_dir,
         )
+        rules_norm = proc_r.stdout.decode("utf-8", errors="replace").strip().encode("utf-8")
         result["rules"] = {
-            "sha_short": hashlib.sha256(proc_r.stdout).hexdigest()[:12],
+            "sha_short": hashlib.sha256(rules_norm).hexdigest()[:12],
             "commit_at": rules_at or None,
         }
     return result

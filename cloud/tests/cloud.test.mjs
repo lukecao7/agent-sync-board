@@ -13,6 +13,7 @@ import {
 import {
   buildMergedCloudState,
   classifySkillCategory,
+  computeSkillDirHash,
   loadCloudBoard,
   toShanghaiIso,
 } from "../api/_lib/github-live.mjs";
@@ -273,6 +274,32 @@ test("buildMergedCloudState merges Home Mac + Work Mac exclusive skills and Shan
   assert.equal(antOnly.scope, "work_only");
   assert.equal(antOnly.category, "ant_work");
   assert.equal(antOnly.category_label, "蚂蚁专属");
+
+  // Verify multi-file hash matches Python's codepoint Path.parts sort (SKILL.md before assets/template.html)
+  const h1 = computeSkillDirHash([
+    { rel: "assets/template.html", buf: Buffer.from("<html/>") },
+    { rel: "SKILL.md", buf: Buffer.from("# skill") },
+  ]);
+  const h2 = computeSkillDirHash([
+    { rel: "SKILL.md", buf: Buffer.from("# skill") },
+    { rel: "assets/template.html", buf: Buffer.from("<html/>") },
+  ]);
+  assert.equal(h1, h2);
+  // Specifically ensure SKILL.md hashed before assets/template.html (ASCII 'S' < 'a')
+  const cryptoMod = await import("node:crypto");
+  const expectedH = cryptoMod.default
+    .createHash("sha256")
+    .update(Buffer.from("SKILL.md"))
+    .update(Buffer.from([0]))
+    .update(Buffer.from("# skill"))
+    .update(Buffer.from([0]))
+    .update(Buffer.from("assets/template.html"))
+    .update(Buffer.from([0]))
+    .update(Buffer.from("<html/>"))
+    .update(Buffer.from([0]))
+    .digest("hex")
+    .slice(0, 10);
+  assert.equal(h1, expectedH);
 
   // Also test fallback snapshot loader cleanly
   delete process.env.GITHUB_READ_TOKEN;

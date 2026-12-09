@@ -139,8 +139,18 @@ function isIgnoredSkillRel(relPath) {
   return /\.(pyc|pyo|bak)$/i.test(relPath);
 }
 
-function computeSkillDirHash(fileBuffers) {
-  const sorted = [...fileBuffers].sort((a, b) => a.rel.localeCompare(b.rel));
+function comparePathParts(a, b) {
+  const pa = String(a).split("/");
+  const pb = String(b).split("/");
+  const len = Math.min(pa.length, pb.length);
+  for (let i = 0; i < len; i += 1) {
+    if (pa[i] !== pb[i]) return pa[i] < pb[i] ? -1 : 1;
+  }
+  return pa.length - pb.length;
+}
+
+export function computeSkillDirHash(fileBuffers) {
+  const sorted = [...fileBuffers].sort((a, b) => comparePathParts(a.rel, b.rel));
   const hasher = crypto.createHash("sha256");
   for (const { rel, buf } of sorted) {
     hasher.update(Buffer.from(rel, "utf8"));
@@ -204,7 +214,7 @@ export function buildMergedCloudState({
   const rawRemotes = sortedDevices.slice(1);
 
   const rulesSha = mainRulesMd
-    ? crypto.createHash("sha256").update(mainRulesMd, "utf8").digest("hex").slice(0, 12)
+    ? crypto.createHash("sha256").update(mainRulesMd.trim(), "utf8").digest("hex").slice(0, 12)
     : rawPrimary?.rules?.source_sha256_short || "";
 
   function hydrateDevice(raw, isPrimary) {
