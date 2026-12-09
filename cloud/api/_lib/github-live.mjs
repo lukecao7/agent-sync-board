@@ -97,6 +97,7 @@ export function parseGlobalRuleDigest(md) {
 
 async function ghJson(url, token) {
   const res = await fetch(url, {
+    cache: "no-store",
     headers: {
       Authorization: `Bearer ${token}`,
       Accept: "application/vnd.github+json",
@@ -110,6 +111,24 @@ async function ghJson(url, token) {
     throw err;
   }
   return res.json();
+}
+
+function buildOnboardPrompt(repoName) {
+  const repoFull = repoName || "lukecao7/codex-workbuddy-skills";
+  return [
+    `请把这台电脑接入我的 Agent Sync 跨电脑同步看板（私有库 ${repoFull}），直接一步完成：`,
+    "",
+    `1. 同步私有库：若本机没有 ~/.local/share/codex-workbuddy-skills 则用 gh repo clone ${repoFull} ~/.local/share/codex-workbuddy-skills；已有则拉取最新 main（保留本机未提交改动，不强行覆盖）。无需克隆看板网页源码。`,
+    "2. 安装独立轻量本机同步助手并首次上报：运行 `python3 ~/.local/share/codex-workbuddy-skills/helper/install_helper.py`。",
+    "   - 会安装开机自启的本地回环同步服务（仅监听 127.0.0.1:4392，严格校验来源域名与隐私脱敏，不上传提示词正文、密钥、Token 或原始用户名）；",
+    "   - 首次安装会自动扫描本机 Skills、全局规则与定时任务，经脱敏校验后仅写入 `sync-ledger` 分支的 `devices/<本机slug>.json`（不改动 main 工作区或其他电脑文件）；",
+    "   - 以后每次打开云端 Agent Sync 网页，会自动识别当前电脑并高亮整列，同时静默触发本机增量同步与页面刷新。",
+    "3. 如需同时对齐共享 Skills、全局规则和每日定时同步任务，再依次执行：",
+    "   - `python3 ~/.local/share/codex-workbuddy-skills/install.py`（软链共享 Skills，不覆盖未确认差异）",
+    "   - `python3 ~/.local/share/codex-workbuddy-skills/sync_global_rules.py`（对齐已安装 AI 软件全局规则）",
+    "   - 将 `automations/sync-agent-rules.toml` 与 `automations/weekly-mac-cleanup.toml` 展开本机路径后安装为 Codex 定时任务。",
+    "4. 完成后简短告诉我：同步助手健康检查结果、本机上报了哪些独有 Skills / 规则 / 定时任务，以及 `sync-ledger` 提交号。",
+  ].join("\n");
 }
 
 function isWorkOnlySkill(s) {
@@ -498,7 +517,7 @@ export function buildMergedCloudState({
       unified_skills: unifiedSkills,
       automation_diffs: [...autoMap.values()],
     },
-    onboard_prompt: fallbackBundle?.state?.onboard_prompt || "",
+    onboard_prompt: buildOnboardPrompt(repoName) || fallbackBundle?.state?.onboard_prompt || "",
   };
 }
 

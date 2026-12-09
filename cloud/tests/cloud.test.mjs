@@ -301,8 +301,33 @@ test("buildMergedCloudState merges Home Mac + Work Mac exclusive skills and Shan
     .slice(0, 10);
   assert.equal(h1, expectedH);
 
+  // Verify dynamic ToC onboarding prompt uses standalone helper instead of cloning board repo
+  assert.ok(merged.onboard_prompt.includes("helper/install_helper.py"));
+  assert.ok(merged.onboard_prompt.includes("无需克隆看板网页源码"));
+
   // Also test fallback snapshot loader cleanly
   delete process.env.GITHUB_READ_TOKEN;
   const loaded = await loadCloudBoard();
   assert.equal(loaded.state.data_source, "cloud_snapshot");
+});
+
+test("public frontend includes auto-refresh, current-device column highlight, and local helper bridge", async () => {
+  const fs = await import("node:fs");
+  const path = await import("node:path");
+  const cloudPub = path.resolve(process.cwd(), "public");
+  const rootPub = path.resolve(process.cwd(), "../public");
+
+  for (const name of ["app.js", "styles.css", "index.html"]) {
+    const a = fs.readFileSync(path.join(rootPub, name), "utf8");
+    const b = fs.readFileSync(path.join(cloudPub, name), "utf8");
+    assert.equal(a, b, `public/${name} and cloud/public/${name} must stay in sync`);
+  }
+
+  const appJs = fs.readFileSync(path.join(cloudPub, "app.js"), "utf8");
+  const stylesCss = fs.readFileSync(path.join(cloudPub, "styles.css"), "utf8");
+  assert.ok(appJs.includes("visibilitychange"));
+  assert.ok(appJs.includes("127.0.0.1:4392"));
+  assert.ok(appJs.includes("is-current-col"));
+  assert.ok(stylesCss.includes("is-current-col"));
+  assert.ok(!appJs.includes("codex-workbuddy-skills"), "must not leak private repo name in public static JS");
 });

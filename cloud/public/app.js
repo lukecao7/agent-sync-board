@@ -1,12 +1,44 @@
 (() => {
   const params = new URLSearchParams(window.location.search);
   const initTab = params.get("tab");
+  const HELPER_BASE = "http://127.0.0.1:4392";
+  const LS_DEVICE_KEY = "agent_sync_current_device_id";
+  const AUTO_REFRESH_DEBOUNCE_MS = 5000;
+  const TAB_STALE_MS = 15000;
+  const HELPER_COOLDOWN_MS = 12000;
+
+  function readSavedDeviceId() {
+    try {
+      return window.localStorage.getItem(LS_DEVICE_KEY) || null;
+    } catch {
+      return null;
+    }
+  }
+
+  function saveDeviceId(id) {
+    try {
+      if (id) window.localStorage.setItem(LS_DEVICE_KEY, id);
+      else window.localStorage.removeItem(LS_DEVICE_KEY);
+    } catch {
+      // ignore storage restrictions
+    }
+  }
+
   const ui = {
     state: null,
     demoMode: params.get("demo") === "1",
     activeTab: ["skills", "rules", "tasks"].includes(initTab) ? initTab : "skills",
     skillSort: "category", // category | latest
     showAllTasks: false,
+    lastLoadedAt: 0,
+    lastAutoTriggerAt: 0,
+    lastHelperSyncAt: 0,
+    loadingInFlight: false,
+    helperConnected: false,
+    helperSyncing: false,
+    helperDeviceId: null,
+    helperDisplayName: null,
+    pinnedDeviceId: readSavedDeviceId(),
   };
 
   const elApp = document.getElementById("app");
@@ -172,12 +204,120 @@
     });
   }
 
-  async function load() {
+  function getCurrentDeviceId(data) {
+    const state = data || ui.state;
+    if (!state) return ui.helperDeviceId || ui.pinnedDeviceId || null;
+    if (!isCloudMode(state)) {
+      return state.local_device?.device?.id || null;
+    }
+    return ui.helperDeviceId || ui.pinnedDeviceId || null;
+  }
+
+  function updateFooterMeta() {
+    const data = ui.state;
+    if (!data || !elFooterSource) return;
+    const baseText = isCloudMode(data)
+      ? `来源：${data.data_source === "github_live" ? "GitHub 私有库实时同步" : "云端脱敏快照"}（${fmtDate(data.generated_at)}）`
+      : `来源：本机实时只读扫描（${fmtDate(data.generated_at)}）`;
+    let helperBadge = "";
+    if (ui.helperSyncing) {
+      helperBadge = '<span class="sync-pill is-busy">正在同步本机状态…</span>';
+    } else if (ui.helperConnected && ui.helperDisplayName) {
+      helperBadge = `<span class="sync-pill is-live">本机助手已连线（${esc(ui.helperDisplayName)}）</span>`;
+    }
+    elFooterSource.innerHTML = `<span class="footer-meta"><span>${esc(baseText)}</span>${helperBadge}</span>`;
+  }
+
+  async function probeLocalHelper() {
+    if (ui.demoMode) return null;
+    const ctrl = new AbortController();
+    const timer = setTimeout(() => ctrl.abort(), 700);
+    try {
+      const res = await fetch(`${HELPER_BASE}/health`, {
+        method: "GET",
+        cache: "no-store",
+        signal: ctrl.signal,
+      });
+      if (!res.ok) return null;
+      const info = await res.json();
+      if (!info || !info.ok || !info.device_id) return null;
+      const changedId = ui.helperDeviceId !== info.device_id || !ui.helperConnected;
+      ui.helperConnected = true;
+      ui.helperDeviceId = info.device_id;
+      ui.helperDisplayName = info.display_name || info.device_id;
+      ui.pinnedDeviceId = info.device_id;
+      saveDeviceId(info.device_id);
+      if (ui.state) {
+        if (changedId) render();
+        else updateFooterMeta();
+      }
+      return info;
+    } catch {
+      return null;
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
+  async function triggerLocalHelperSync({ force = false } = {}) {
+    if (ui.demoMode || !ui.helperConnected) return { reachable: false };
+    const now = Date.now();
+    if (!force && ui.lastHelperSyncAt && now - ui.lastHelperSyncAt < HELPER_COOLDOWN_MS) {
+      return { reachable: true, skipped: true };
+    }
+    if (ui.helperSyncing) return { reachable: true, skipped: true };
+    ui.helperSyncing = true;
+    ui.lastHelperSyncAt = now;
+    updateFooterMeta();
+
+    const ctrl = new AbortController();
+    const timer = setTimeout(() => ctrl.abort(), 28000);
+    try {
+      const res = await fetch(`${HELPER_BASE}/sync`, {
+        method: "POST",
+        cache: "no-store",
+        headers: {
+          "Content-Type": "application/json",
+          "X-Agent-Sync-Trigger": "web-board",
+        },
+        body: JSON.stringify({ force }),
+        signal: ctrl.signal,
+      });
+      if (!res.ok) return { reachable: true, ok: false };
+      const out = await res.json().catch(() => ({}));
+      if (out.device_id) {
+        ui.helperDeviceId = out.device_id;
+        ui.helperDisplayName = out.display_name || ui.helperDisplayName;
+        ui.pinnedDeviceId = out.device_id;
+        saveDeviceId(out.device_id);
+      }
+      return { reachable: true, ...out };
+    } catch {
+      return { reachable: false };
+    } finally {
+      clearTimeout(timer);
+      ui.helperSyncing = false;
+      updateFooterMeta();
+    }
+  }
+
+  async function syncHelperAndRefresh({ forceHelper = false } = {}) {
+    const info = await probeLocalHelper();
+    if (!info) return;
+    const syncRes = await triggerLocalHelperSync({ force: forceHelper });
+    if (syncRes && (syncRes.pushed || syncRes.changed)) {
+      await load({ silent: true, skipHelper: true });
+    }
+  }
+
+  async function load({ silent = false, skipHelper = false } = {}) {
+    if (ui.loadingInFlight) return;
+    ui.loadingInFlight = true;
     try {
       const qs = new URLSearchParams();
       qs.set("refresh", "1");
       if (ui.demoMode) qs.set("demo", "1");
-      const res = await fetch(`/api/state?${qs.toString()}`);
+      const res = await fetch(`/api/state?${qs.toString()}`, { cache: "no-store" });
       if (res.status === 401) {
         ui.state = null;
         renderLockGate();
@@ -185,13 +325,30 @@
       }
       if (!res.ok) throw new Error(`HTTP ${res.status}`);
       ui.state = await res.json();
+      ui.lastLoadedAt = Date.now();
       if (elBtnOnboard) elBtnOnboard.hidden = false;
       if (elNavStrip) elNavStrip.hidden = false;
       if (elFooter) elFooter.hidden = false;
       render();
+      if (!skipHelper && !ui.demoMode) {
+        syncHelperAndRefresh();
+      }
     } catch (err) {
-      elApp.innerHTML = `<div class="loading">读取失败：${esc(err.message)}</div>`;
+      if (!silent || !ui.state) {
+        elApp.innerHTML = `<div class="loading">读取失败：${esc(err.message)}</div>`;
+      }
+    } finally {
+      ui.loadingInFlight = false;
     }
+  }
+
+  function scheduleAutoRefresh(reason) {
+    if (!ui.state || ui.demoMode) return;
+    const now = Date.now();
+    if (reason === "tab" && now - ui.lastLoadedAt < TAB_STALE_MS) return;
+    if (now - ui.lastAutoTriggerAt < AUTO_REFRESH_DEBOUNCE_MS) return;
+    ui.lastAutoTriggerAt = now;
+    load({ silent: true, skipHelper: false });
   }
 
   function isWorkOnlySkill(u) {
@@ -298,6 +455,7 @@
       btn.addEventListener("click", () => {
         ui.activeTab = btn.getAttribute("data-tab");
         render();
+        scheduleAutoRefresh("tab");
       });
     });
 
@@ -321,6 +479,7 @@
     const remoteDevs = getRemoteDevices(data);
     const localApps = getDeviceApps(local, ["codex", "antigravity", "workbuddy"]);
     const primaryLabel = isCloudMode(data) ? local.device.short_label || "Home Mac" : "本机 Mac";
+    const currentDeviceId = getCurrentDeviceId(data);
 
     const groups = [
       {
@@ -328,6 +487,7 @@
         label: primaryLabel,
         connected: true,
         isLocal: true,
+        isCurrent: Boolean(currentDeviceId && local.device.id === currentDeviceId),
         device: local,
         apps: localApps,
       },
@@ -340,6 +500,7 @@
           label: rd.device.display_name.replace("（示例预览）", ""),
           connected: true,
           isLocal: false,
+          isCurrent: Boolean(currentDeviceId && rd.device.id === currentDeviceId),
           device: rd,
           apps: getDeviceApps(rd, ["codex", "antigravity"]),
         });
@@ -350,6 +511,7 @@
         label: "Work Mac",
         connected: false,
         isLocal: false,
+        isCurrent: false,
         device: null,
         apps: ["codex", "antigravity"],
       });
@@ -358,16 +520,31 @@
     return groups;
   }
 
-  // Two-tier spanner headers: 本机 Mac / Work Mac / GitHub all top-aligned on Tier 1!
-  function renderSpannerHeaders(itemColLabel, secondColLabel, groups, githubSubLabel = "私有库") {
+  function currentColClasses(g, aIdx) {
+    if (!g.isCurrent) return "";
+    const cls = ["is-current-col"];
+    if (aIdx === 0) cls.push("is-current-start");
+    if (aIdx === g.apps.length - 1) cls.push("is-current-end");
+    return cls.join(" ");
+  }
+
+  // Two-tier spanner headers: Home Mac / Work Mac / GitHub all top-aligned on Tier 1!
+  function renderSpannerHeaders(itemColLabel, secondColLabel, groups, githubSubLabel = "私有库", cloudSelectable = false) {
     const tier1Groups = groups
-      .map(
-        (g, idx) => `
-        <th class="th-group ${idx > 0 ? "group-sep" : ""}" colspan="${g.apps.length}">
-          <span class="spanner ${g.connected ? "" : "is-inactive"}">${esc(g.label)}</span>
+      .map((g, idx) => {
+        const curCls = g.isCurrent ? "is-current-col is-current-start is-current-end" : "";
+        const selCls = cloudSelectable && g.connected ? "is-selectable" : "";
+        const selAttrs =
+          cloudSelectable && g.connected
+            ? `data-select-device="${esc(g.id)}" title="${g.isCurrent ? "当前电脑" : "点击设为当前使用的电脑"}"`
+            : "";
+        const tag = g.isCurrent ? '<span class="this-device-tag">本机</span>' : "";
+        return `
+        <th class="th-group ${idx > 0 ? "group-sep" : ""} ${curCls} ${selCls}" colspan="${g.apps.length}" ${selAttrs}>
+          <span class="spanner ${g.connected ? "" : "is-inactive"}">${esc(g.label)}${tag}</span>
         </th>
-      `
-      )
+      `;
+      })
       .join("");
 
     const tier2Apps = groups
@@ -375,7 +552,7 @@
         g.apps
           .map(
             (aid, aIdx) =>
-              `<th class="${gIdx > 0 && aIdx === 0 ? "group-sep" : ""}">${esc(APP_DISPLAY[aid] || aid)}</th>`
+              `<th class="${gIdx > 0 && aIdx === 0 ? "group-sep" : ""} ${currentColClasses(g, aIdx)}">${esc(APP_DISPLAY[aid] || aid)}</th>`
           )
           .join("")
       )
@@ -463,7 +640,17 @@
     for (const { u, baseline, latestAt } of enriched) {
       if (ui.skillSort === "category" && u.category_label !== lastCat) {
         lastCat = u.category_label;
-        rowParts.push(`<tr class="cat-row"><td colspan="${totalCols}">${esc(u.category_label || "其他")}</td></tr>`);
+        const catGroupPads = groups
+          .map(
+            (g, gIdx) =>
+              `<td colspan="${g.apps.length}" class="${gIdx > 0 ? "group-sep" : ""} ${
+                g.isCurrent ? "is-current-col is-current-start is-current-end" : ""
+              }"></td>`
+          )
+          .join("");
+        rowParts.push(
+          `<tr class="cat-row"><td colspan="2">${esc(u.category_label || "其他")}</td>${catGroupPads}<td class="group-sep"></td></tr>`
+        );
       }
       const localSkill = u.local;
       const groupCells = groups
@@ -471,24 +658,25 @@
           g.apps
             .map((aid, aIdx) => {
               const sepCls = gIdx > 0 && aIdx === 0 ? "group-sep" : "";
-              if (!g.connected) return `<td class="td-center ${sepCls}">${dashMark()}</td>`;
+              const curCls = currentColClasses(g, aIdx);
+              if (!g.connected) return `<td class="td-center ${sepCls} ${curCls}">${dashMark()}</td>`;
               const devSkill = g.isLocal
                 ? localSkill || (u.by_device || {})[g.id]
                 : (u.by_device || {})[g.id];
               if (!devSkill || devSkill.installed === false) {
-                return `<td class="td-center ${sepCls}">${errMark("未装")}</td>`;
+                return `<td class="td-center ${sepCls} ${curCls}">${errMark("未装")}</td>`;
               }
               const mountState = (devSkill.mounts || {})[aid];
               if (mountState === "not_installed") {
-                return `<td class="td-center ${sepCls}">${dashMark()}</td>`;
+                return `<td class="td-center ${sepCls} ${curCls}">${dashMark()}</td>`;
               }
               if (mountState !== "symlink_ok" && mountState !== "config_dir_mount" && mountState !== "local_only_ok") {
-                return `<td class="td-center ${sepCls}">${errMark("未装")}</td>`;
+                return `<td class="td-center ${sepCls} ${curCls}">${errMark("未装")}</td>`;
               }
               if (isDeviceSkillAligned(devSkill, baseline)) {
-                return `<td class="td-center ${sepCls}">${checkMark()}</td>`;
+                return `<td class="td-center ${sepCls} ${curCls}">${checkMark()}</td>`;
               }
-              return `<td class="td-center ${sepCls}">${errMark(fmtShortDay(devSkill.mtime) || "旧版")}</td>`;
+              return `<td class="td-center ${sepCls} ${curCls}">${errMark(fmtShortDay(devSkill.mtime) || "旧版")}</td>`;
             })
             .join("")
         )
@@ -539,12 +727,13 @@
       const workRows = workEnriched
         .map(({ u, ws, mtime }) => {
           const appCells = workApps
-            .map((aid) => {
+            .map((aid, aIdx) => {
+              const curCls = workGroup.isCurrent ? currentColClasses({ isCurrent: true, apps: workApps }, aIdx) : "";
               const m = (ws.mounts || {})[aid];
               if (m === "symlink_ok" || m === "config_dir_mount" || m === "local_only_ok") {
-                return `<td class="td-center">${checkMark()}</td>`;
+                return `<td class="td-center ${curCls}">${checkMark()}</td>`;
               }
-              return `<td class="td-center">${errMark("未装")}</td>`;
+              return `<td class="td-center ${curCls}">${errMark("未装")}</td>`;
             })
             .join("");
           return `
@@ -560,7 +749,16 @@
         })
         .join("");
 
-      const workHeaderApps = workApps.map((aid) => `<th>${esc(APP_DISPLAY[aid] || aid)}</th>`).join("");
+      const workHeaderApps = workApps
+        .map(
+          (aid, aIdx) =>
+            `<th class="${workGroup.isCurrent ? currentColClasses({ isCurrent: true, apps: workApps }, aIdx) : ""}">${esc(
+              APP_DISPLAY[aid] || aid
+            )}</th>`
+        )
+        .join("");
+      const workCurThCls = workGroup.isCurrent ? "is-current-col is-current-start is-current-end" : "";
+      const workCurTag = workGroup.isCurrent ? '<span class="this-device-tag">本机</span>' : "";
       workOnlyHtml = `
         <div class="sub-section" id="section-ant-work">
           <div class="sub-section-head">
@@ -573,8 +771,8 @@
                 <tr class="tier-1">
                   <th class="th-left" rowspan="2">Skill</th>
                   <th class="th-standalone" rowspan="2">最新版本</th>
-                  <th class="th-group" colspan="${workApps.length}">
-                    <span class="spanner">${esc(workGroup.label)}</span>
+                  <th class="th-group ${workCurThCls}" colspan="${workApps.length}">
+                    <span class="spanner">${esc(workGroup.label)}${workCurTag}</span>
                   </th>
                 </tr>
                 <tr class="tier-2">
@@ -599,7 +797,7 @@
         </div>
         <div class="table-wrap">
           <table class="c-table">
-            ${renderSpannerHeaders("Skill", "最新版本", groups, "私有库")}
+            ${renderSpannerHeaders("Skill", "最新版本", groups, "私有库", isCloudMode(data))}
             <tbody>${rowParts.join("")}</tbody>
           </table>
         </div>
@@ -630,7 +828,8 @@
         g.apps
           .map((aid, aIdx) => {
             const sepCls = gIdx > 0 && aIdx === 0 ? "group-sep" : "";
-            if (!g.connected) return `<td class="td-center ${sepCls}">${dashMark()}</td>`;
+            const curCls = currentColClasses(g, aIdx);
+            if (!g.connected) return `<td class="td-center ${sepCls} ${curCls}">${dashMark()}</td>`;
             const devSrc = g.device?.rules?.canonical_source || {};
             const devMatchesBaseline =
               !baselineSha || !devSrc.sha256_short
@@ -639,26 +838,26 @@
 
             if (!devMatchesBaseline) {
               allDevicesAligned = false;
-              return `<td class="td-center ${sepCls}">${errMark(fmtShortDay(devSrc.mtime) || "旧版")}</td>`;
+              return `<td class="td-center ${sepCls} ${curCls}">${errMark(fmtShortDay(devSrc.mtime) || "旧版")}</td>`;
             }
 
             if (g.isLocal) {
-              if (aid === "codex") return `<td class="td-center ${sepCls}">${checkMark()}</td>`;
+              if (aid === "codex") return `<td class="td-center ${sepCls} ${curCls}">${checkMark()}</td>`;
               const list = targetsByClient[aid] || [];
-              if (!list.length) return `<td class="td-center ${sepCls}">${dashMark()}</td>`;
+              if (!list.length) return `<td class="td-center ${sepCls} ${curCls}">${dashMark()}</td>`;
               const allOk = list.every((t) => t.synced);
               if (!allOk) allDevicesAligned = false;
               return allOk
-                ? `<td class="td-center ${sepCls}">${checkMark()}</td>`
-                : `<td class="td-center ${sepCls}">${errMark("有差异")}</td>`;
+                ? `<td class="td-center ${sepCls} ${curCls}">${checkMark()}</td>`
+                : `<td class="td-center ${sepCls} ${curCls}">${errMark("有差异")}</td>`;
             }
 
             const remoteClient = (g.device?.clients || []).find((c) => c.id === aid);
             if (remoteClient && remoteClient.rules_status === "drifted") {
               allDevicesAligned = false;
-              return `<td class="td-center ${sepCls}">${errMark("有差异")}</td>`;
+              return `<td class="td-center ${sepCls} ${curCls}">${errMark("有差异")}</td>`;
             }
-            return `<td class="td-center ${sepCls}">${checkMark()}</td>`;
+            return `<td class="td-center ${sepCls} ${curCls}">${checkMark()}</td>`;
           })
           .join("")
       )
@@ -708,7 +907,7 @@
         </div>
         <div class="table-wrap">
           <table class="c-table">
-            ${renderSpannerHeaders("规则文档", "最新版本", groups, "私有库")}
+            ${renderSpannerHeaders("规则文档", "最新版本", groups, "私有库", isCloudMode(data))}
             <tbody>
               <tr class="is-clickable" data-detail-kind="rule" data-detail-id="global-rules">
                 <td class="td-item">
@@ -790,10 +989,13 @@
       ? `${activeAutos.length} 项运行中（另 ${pausedOrOnceCount} 项已暂停或一次性收进「全部」）`
       : `${activeAutos.length} 项运行中`;
 
+    const currentDevId = getCurrentDeviceId();
+    const isCurrentDev = Boolean(currentDevId && devId && devId === currentDevId);
+    const curTag = isCurrentDev ? '<span class="this-device-tag">本机</span>' : "";
     return `
       <div class="sub-section ${idx === 0 ? "is-first" : ""}" data-task-device="${esc(devId)}">
         <div class="sub-section-head">
-          <h2 class="sub-section-title">${esc(devLabel)}</h2>
+          <h2 class="sub-section-title">${esc(devLabel)}${curTag}</h2>
           <span class="sub-section-meta">${esc(metaText)}</span>
         </div>
         <div class="table-wrap">
@@ -1103,12 +1305,7 @@
     const data = ui.state;
     if (!data) return;
 
-    if (isCloudMode(data)) {
-      const srcLabel = data.data_source === "github_live" ? "GitHub 私有库实时同步" : "云端脱敏快照";
-      elFooterSource.textContent = `来源：${srcLabel}（${fmtDate(data.generated_at)}）`;
-    } else {
-      elFooterSource.textContent = `来源：本机实时只读扫描（${fmtDate(data.generated_at)}）`;
-    }
+    updateFooterMeta();
     if (elBtnLogout) {
       elBtnLogout.hidden = !data.auth_enabled;
     }
@@ -1121,6 +1318,23 @@
     else html = renderTasksExhibit(data);
 
     elApp.innerHTML = html;
+
+    // In cloud mode, allow clicking a device column header to switch/pin current computer highlight
+    elApp.querySelectorAll("[data-select-device]").forEach((th) => {
+      th.addEventListener("click", (e) => {
+        e.stopPropagation();
+        const devId = th.getAttribute("data-select-device");
+        if (!devId) return;
+        ui.pinnedDeviceId = devId;
+        if (!ui.helperConnected) {
+          saveDeviceId(devId);
+        } else if (ui.helperDeviceId !== devId) {
+          ui.helperDeviceId = devId;
+          saveDeviceId(devId);
+        }
+        render();
+      });
+    });
 
     // Clicking "× 未上传" / "× 未开启" opens explicit upload confirmation preview (never pushes without click!)
     elApp.querySelectorAll("[data-sync-kind]").forEach((btn) => {
@@ -1154,6 +1368,20 @@
   });
   document.addEventListener("keydown", (e) => {
     if (e.key === "Escape" && !elModal.hidden) closeModal();
+  });
+
+  document.addEventListener("visibilitychange", () => {
+    if (document.visibilityState === "visible") {
+      scheduleAutoRefresh("visibility");
+    }
+  });
+  window.addEventListener("focus", () => {
+    scheduleAutoRefresh("focus");
+  });
+  window.addEventListener("pageshow", (e) => {
+    if (e.persisted) {
+      scheduleAutoRefresh("pageshow");
+    }
   });
 
   load();

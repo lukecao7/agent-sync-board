@@ -224,6 +224,9 @@ def build_short_diff(existing: str, desired: str, label: str, max_lines: int = 3
 
 def classify_skill_category(name: str, description: str) -> tuple[str, str]:
     """Classify any skill into a general MECE category for consulting-style grouping."""
+    lname = name.lower()
+    if any(m in lname for m in ("antlog", "atc", "dataphin", "grow-insight", "local-app-dev", "spm-router", "usr-env-init")):
+        return "ant_work", "蚂蚁专属"
     blob = f"{name} {description}".lower()
     if any(k in blob for k in ("design", "graph", "chart", "html", "ui", "css", "visual", "图", "视觉", "网页", "界面", "排版", "麦肯锡")):
         return "visual", "视觉与图表"
@@ -2563,21 +2566,16 @@ def collect_board_state(
         [
             f"请把这台电脑接入我的 Agent Sync 跨电脑同步看板（私有库 {repo_full_name}），直接一步完成：",
             "",
-            f"1. 同步私有库：若本机没有 ~/.local/share/codex-workbuddy-skills 则用 gh repo clone {repo_full_name} ~/.local/share/codex-workbuddy-skills；已有则拉取最新 main（保留本机未提交改动，不强行覆盖）。",
-            "2. 扫描本机全部项目并写入脱敏状态（严禁上传提示词正文、密钥、Token、账号 ID，路径用户名统一脱敏为 ~）：",
-            "   - 所有 Skills：包含共享库里的，以及这台电脑独有的自定义 Skills（例如麦肯锡图表等），记录名称、一句话中文说明（完整通顺、不截断）、内容哈希、最近修改时间，以及各软件安装情况（apps 数组）；",
-            "   - 全局规则：记录本机规则主文件版本哈希、修改时间，以及各 AI 软件（codex / antigravity / workbuddy / claude_code / cursor）对齐情况；",
-            "   - 定时任务：只记录简短任务名（4–8 字）、一句话说明、周期、运行/暂停状态、是否推送 GitHub、上次运行时间。",
-            "3. 用独立临时 git worktree 检出私有库的 sync-ledger 分支（若远端还没有该分支则新建独立空分支），只写入本机专属文件 devices/<本机英文名>.json，pull --rebase 后推送（不碰其他电脑的文件，不改动 main 工作区）。JSON 严格遵循以下结构：",
-            "{",
-            '  "schema_version": "1.0",',
-            '  "device": { "id": "<本机英文slug>", "display_name": "Work Mac", "platform": "macOS" },',
-            '  "timestamps": { "scanned_at": "<ISO时间>", "last_local_rules_align_at": "<ISO时间>", "last_ledger_report_at": "<ISO时间>" },',
-            '  "rules": { "source_sha256_short": "<12位sha>", "source_mtime": "<ISO时间>", "source_in_git_repo": false, "apps": { "codex": true, "antigravity": true } },',
-            '  "skills": [ { "name": "<skill名>", "description": "<一句话中文说明>", "content_sha_short": "<10位sha>", "mtime": "<ISO时间>", "github_synced": false, "apps": ["codex", "antigravity"] } ],',
-            '  "automations": [ { "id": "<任务id>", "agent": "codex|antigravity|workbuddy", "short_name": "<简短名>", "short_desc": "<一句话说明>", "status": "ACTIVE", "schedule_human": "<如：每周一 9:00>", "category": "sync", "syncs_github": true, "last_run_at": "<ISO时间>" } ]',
-            "}",
-            "4. 完成后简短告诉我：这台电脑上报了哪些独有 Skills、全局规则和定时任务，以及推送后的提交号。",
+            f"1. 同步私有库：若本机没有 ~/.local/share/codex-workbuddy-skills 则用 gh repo clone {repo_full_name} ~/.local/share/codex-workbuddy-skills；已有则拉取最新 main（保留本机未提交改动，不强行覆盖）。无需克隆看板网页源码。",
+            "2. 安装独立轻量本机同步助手并首次上报：运行 `python3 ~/.local/share/codex-workbuddy-skills/helper/install_helper.py`。",
+            "   - 会安装开机自启的本地回环同步服务（仅监听 127.0.0.1:4392，严格校验来源域名与隐私脱敏，不上传提示词正文、密钥、Token 或原始用户名）；",
+            "   - 首次安装会自动扫描本机 Skills、全局规则与定时任务，经脱敏校验后仅写入 `sync-ledger` 分支的 `devices/<本机slug>.json`（不改动 main 工作区或其他电脑文件）；",
+            "   - 以后每次打开云端 Agent Sync 网页，会自动识别当前电脑并高亮整列，同时静默触发本机增量同步与页面刷新。",
+            "3. 如需同时对齐共享 Skills、全局规则和每日定时同步任务，再依次执行：",
+            "   - `python3 ~/.local/share/codex-workbuddy-skills/install.py`（软链共享 Skills，不覆盖未确认差异）",
+            "   - `python3 ~/.local/share/codex-workbuddy-skills/sync_global_rules.py`（对齐已安装 AI 软件全局规则）",
+            "   - 将 `automations/sync-agent-rules.toml` 与 `automations/weekly-mac-cleanup.toml` 展开本机路径后安装为 Codex 定时任务。",
+            "4. 完成后简短告诉我：同步助手健康检查结果、本机上报了哪些独有 Skills / 规则 / 定时任务，以及 `sync-ledger` 提交号。",
         ]
     )
 
