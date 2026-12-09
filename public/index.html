@@ -8,23 +8,27 @@
   <link rel="stylesheet" href="/styles.css">
 </head>
 <body>
-  <header class="topbar">
-    <div class="wrap topbar-inner">
-      <div class="brand">
-        <span class="brand-name">Agent Sync</span>
+  <div id="sticky-chrome" class="sticky-chrome">
+    <header class="topbar">
+      <div class="wrap topbar-inner">
+        <div class="brand">
+          <span class="brand-name">Agent Sync</span>
+        </div>
+        <div class="top-actions">
+          <button id="btn-onboard" class="btn-navy" type="button" hidden>+ 接入新电脑</button>
+          <button id="btn-helper-status" class="status-chip" type="button" hidden title="点击可查看其他电脑接入指引"></button>
+          <button id="btn-logout" class="btn-ghost" type="button" hidden>锁定页面</button>
+        </div>
       </div>
-      <div class="top-actions">
-        <button id="btn-onboard" class="btn-navy" type="button" hidden>+ 接入新电脑</button>
-      </div>
-    </div>
-  </header>
+    </header>
 
-  <nav id="nav-strip" class="nav-strip" hidden>
-    <div class="wrap nav-inner">
-      <div id="nav-tabs" class="nav-tabs" role="tablist"></div>
-      <div id="nav-extra" class="nav-extra"></div>
-    </div>
-  </nav>
+    <nav id="nav-strip" class="nav-strip" hidden>
+      <div class="wrap nav-inner">
+        <div id="nav-tabs" class="nav-tabs" role="tablist"></div>
+        <div id="nav-extra" class="nav-extra"></div>
+      </div>
+    </nav>
+  </div>
 
   <main id="app" class="wrap main">
     <div class="loading">正在加载…</div>
@@ -33,7 +37,6 @@
   <footer id="footer" class="footer" hidden>
     <div class="wrap footer-inner">
       <span id="footer-source">Agent Sync</span>
-      <button id="btn-logout" class="link-btn" type="button" hidden>锁定页面</button>
     </div>
   </footer>
 

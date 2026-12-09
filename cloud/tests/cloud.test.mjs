@@ -384,14 +384,21 @@ test("public frontend includes auto-refresh, current-device column highlight, an
     assert.equal(a, b, `public/${name} and cloud/public/${name} must stay in sync`);
   }
 
+  const indexHtml = fs.readFileSync(path.join(cloudPub, "index.html"), "utf8");
   const appJs = fs.readFileSync(path.join(cloudPub, "app.js"), "utf8");
   const stylesCss = fs.readFileSync(path.join(cloudPub, "styles.css"), "utf8");
+  assert.ok(indexHtml.includes("sticky-chrome"));
+  assert.ok(indexHtml.includes("btn-helper-status"));
+  assert.ok(indexHtml.indexOf("btn-logout") < indexHtml.indexOf("<main"));
+  assert.ok(stylesCss.includes("position: sticky"));
   assert.ok(appJs.includes("visibilitychange"));
   assert.ok(appJs.includes("127.0.0.1:4392"));
   assert.ok(appJs.includes("/action-plan"));
   assert.ok(appJs.includes("/apply-action"));
   assert.ok(appJs.includes("data-sync-action"));
+  assert.ok(appJs.includes("data-task-device-tab"));
   assert.ok(appJs.includes("is-current-col"));
   assert.ok(stylesCss.includes("is-current-col"));
+  assert.ok(stylesCss.includes(".device-tabs"));
   assert.ok(!appJs.includes("codex-workbuddy-skills"), "must not leak private repo name in public static JS");
 });

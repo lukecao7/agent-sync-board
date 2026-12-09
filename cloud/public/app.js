@@ -30,6 +30,8 @@
     activeTab: ["skills", "rules", "tasks"].includes(initTab) ? initTab : "skills",
     skillSort: "category", // category | latest
     showAllTasks: false,
+    activeTaskDeviceId: null,
+    userPickedTaskDevice: false,
     lastLoadedAt: 0,
     lastAutoTriggerAt: 0,
     lastHelperSyncAt: 0,
@@ -43,10 +45,12 @@
   };
 
   const elApp = document.getElementById("app");
+  const elStickyChrome = document.getElementById("sticky-chrome");
   const elNavStrip = document.getElementById("nav-strip");
   const elNavTabs = document.getElementById("nav-tabs");
   const elNavExtra = document.getElementById("nav-extra");
   const elBtnOnboard = document.getElementById("btn-onboard");
+  const elBtnHelperStatus = document.getElementById("btn-helper-status");
   const elFooter = document.getElementById("footer");
   const elFooterSource = document.getElementById("footer-source");
   const elBtnLogout = document.getElementById("btn-logout");
@@ -161,6 +165,8 @@
 
   function renderLockGate(errorMsg = "") {
     if (elBtnOnboard) elBtnOnboard.hidden = true;
+    if (elBtnHelperStatus) elBtnHelperStatus.hidden = true;
+    if (elBtnLogout) elBtnLogout.hidden = true;
     if (elNavStrip) elNavStrip.hidden = true;
     if (elFooter) elFooter.hidden = true;
     elApp.innerHTML = `
@@ -227,19 +233,48 @@
     return ui.helperDeviceId || ui.pinnedDeviceId || null;
   }
 
+  function updateTopActions() {
+    const data = ui.state;
+    if (!data) {
+      if (elBtnOnboard) elBtnOnboard.hidden = true;
+      if (elBtnHelperStatus) elBtnHelperStatus.hidden = true;
+      if (elBtnLogout) elBtnLogout.hidden = true;
+      return;
+    }
+
+    const connectedName = ui.helperConnected
+      ? ui.helperDisplayName || ui.helperDeviceId || "本机"
+      : !isCloudMode(data)
+      ? data.local_device?.device?.display_name || "本机"
+      : null;
+
+    if (connectedName) {
+      if (elBtnOnboard) elBtnOnboard.hidden = true;
+      if (elBtnHelperStatus) {
+        elBtnHelperStatus.hidden = false;
+        elBtnHelperStatus.classList.toggle("is-busy", ui.helperSyncing);
+        elBtnHelperStatus.innerHTML = ui.helperSyncing
+          ? `<span class="status-dot"></span><span>同步中 · ${esc(connectedName)}</span>`
+          : `<span class="status-dot"></span><span>已连接 · ${esc(connectedName)}</span>`;
+      }
+    } else {
+      if (elBtnHelperStatus) elBtnHelperStatus.hidden = true;
+      if (elBtnOnboard) elBtnOnboard.hidden = false;
+    }
+
+    if (elBtnLogout) {
+      elBtnLogout.hidden = !data.auth_enabled;
+    }
+  }
+
   function updateFooterMeta() {
     const data = ui.state;
+    updateTopActions();
     if (!data || !elFooterSource) return;
     const baseText = isCloudMode(data)
       ? `来源：${data.data_source === "github_live" ? "GitHub 私有库实时同步" : "云端脱敏快照"}（${fmtDate(data.generated_at)}）`
       : `来源：本机实时只读扫描（${fmtDate(data.generated_at)}）`;
-    let helperBadge = "";
-    if (ui.helperSyncing) {
-      helperBadge = '<span class="sync-pill is-busy">正在同步本机状态…</span>';
-    } else if (ui.helperConnected && ui.helperDisplayName) {
-      helperBadge = `<span class="sync-pill is-live">本机助手已连线（${esc(ui.helperDisplayName)}）</span>`;
-    }
-    elFooterSource.innerHTML = `<span class="footer-meta"><span>${esc(baseText)}</span>${helperBadge}</span>`;
+    elFooterSource.textContent = baseText;
   }
 
   async function probeLocalHelper() {
@@ -345,7 +380,6 @@
       if (!res.ok) throw new Error(`HTTP ${res.status}`);
       ui.state = await res.json();
       ui.lastLoadedAt = Date.now();
-      if (elBtnOnboard) elBtnOnboard.hidden = false;
       if (elNavStrip) elNavStrip.hidden = false;
       if (elFooter) elFooter.hidden = false;
       render();
@@ -429,13 +463,31 @@
     };
   }
 
+  function getActiveTaskDevice(data) {
+    const devices = data?.devices?.length ? data.devices : data?.local_device ? [data.local_device] : [];
+    if (!devices.length) return null;
+    if (ui.activeTaskDeviceId) {
+      const exact = devices.find((d) => d.device?.id === ui.activeTaskDeviceId);
+      if (exact) return exact;
+    }
+    const curId = getCurrentDeviceId(data);
+    if (!ui.userPickedTaskDevice && curId) {
+      const curDev = devices.find((d) => d.device?.id === curId);
+      if (curDev) return curDev;
+    }
+    return devices[0];
+  }
+
   function renderNav(data) {
     const devices = data.devices?.length ? data.devices : [data.local_device];
     const totalActiveTasks = devices.reduce(
       (sum, d) => sum + (d.automations || []).filter((a) => a.status === "ACTIVE" && !a.one_time).length,
       0
     );
-    const totalAllTasks = devices.reduce((sum, d) => sum + (d.automations || []).length, 0);
+    const activeTaskDev = getActiveTaskDevice(data);
+    const devAutos = activeTaskDev?.automations || [];
+    const devActiveTasks = devAutos.filter((a) => a.status === "ACTIVE" && !a.one_time).length;
+    const devAllTasks = devAutos.length;
     const allUnified = data.cross_device_diff.unified_skills || data.local_device.skills || [];
     const sharedSkillsCount = allUnified.filter((u) => !isWorkOnlySkill(u)).length;
     const skillsCount = sharedSkillsCount || allUnified.length;
@@ -463,8 +515,8 @@
       `;
     } else if (ui.activeTab === "tasks") {
       elNavExtra.innerHTML = `
-        <button class="scope-btn ${!ui.showAllTasks ? "active" : ""}" type="button" data-scope="active">运行中 (${totalActiveTasks})</button>
-        <button class="scope-btn ${ui.showAllTasks ? "active" : ""}" type="button" data-scope="all">全部 (${totalAllTasks})</button>
+        <button class="scope-btn ${!ui.showAllTasks ? "active" : ""}" type="button" data-scope="active">运行中 (${devActiveTasks})</button>
+        <button class="scope-btn ${ui.showAllTasks ? "active" : ""}" type="button" data-scope="all">全部 (${devAllTasks})</button>
       `;
     } else {
       elNavExtra.innerHTML = "";
@@ -1010,15 +1062,14 @@
     `;
   }
 
-  function renderDeviceTaskBlock(dev, idx, isCloud) {
-    const devId = dev.device?.id || "";
-    const devLabel =
-      idx === 0
-        ? isCloud
-          ? dev.device?.short_label || "Home Mac"
-          : "Home Mac"
-        : (dev.device?.display_name || devId || "Work Mac").replace("（示例预览）", "");
+  function getTaskDeviceLabel(dev, idx, isCloud) {
+    if (idx === 0) {
+      return isCloud ? dev.device?.short_label || "Home Mac" : "Home Mac";
+    }
+    return (dev.device?.display_name || dev.device?.id || "Work Mac").replace("（示例预览）", "");
+  }
 
+  function renderDeviceTaskTable(dev) {
     const allAutos = dev.automations || [];
     const activeAutos = allAutos.filter((a) => a.status === "ACTIVE" && !a.one_time);
     const list = ui.showAllTasks ? allAutos : activeAutos;
@@ -1065,16 +1116,10 @@
       ? `${activeAutos.length} 项运行中（另 ${pausedOrOnceCount} 项已暂停或一次性收进「全部」）`
       : `${activeAutos.length} 项运行中`;
 
-    const currentDevId = getCurrentDeviceId();
-    const isCurrentDev = Boolean(currentDevId && devId && devId === currentDevId);
-    const curTag = isCurrentDev ? '<span class="this-device-tag">本机</span>' : "";
-    return `
-      <div class="sub-section ${idx === 0 ? "is-first" : ""}" data-task-device="${esc(devId)}">
-        <div class="sub-section-head">
-          <h2 class="sub-section-title">${esc(devLabel)}${curTag}</h2>
-          <span class="sub-section-meta">${esc(metaText)}</span>
-        </div>
-        <div class="table-wrap">
+    return {
+      metaText,
+      tableHtml: `
+        <div class="table-wrap" data-task-device="${esc(dev.device?.id || "")}">
           <table class="c-table task-table">
             <colgroup>
               <col>
@@ -1095,13 +1140,16 @@
             <tbody>${rowParts.join("") || '<tr><td colspan="5" class="loading">暂无运行中的周期任务</td></tr>'}</tbody>
           </table>
         </div>
-      </div>
-    `;
+      `,
+    };
   }
 
   function renderTasksExhibit(data) {
     const devices = data.devices?.length ? data.devices : [data.local_device];
     const isCloud = isCloudMode(data);
+    const currentDevId = getCurrentDeviceId(data);
+    const activeDev = getActiveTaskDevice(data) || devices[0];
+    const activeDevId = activeDev?.device?.id || "";
 
     const summaryParts = [];
     let totalActive = 0;
@@ -1109,11 +1157,7 @@
       const d = devices[i];
       const count = (d.automations || []).filter((a) => a.status === "ACTIVE" && !a.one_time).length;
       totalActive += count;
-      const lbl =
-        i === 0
-          ? "Home Mac"
-          : (d.device?.display_name || d.device?.id || "Work Mac").replace("（示例预览）", "");
-      summaryParts.push(`${lbl} ${count} 项`);
+      summaryParts.push(`${getTaskDeviceLabel(d, i, isCloud)} ${count} 项`);
     }
 
     const headline =
@@ -1121,7 +1165,31 @@
         ? `共 ${totalActive} 项定时任务运行中（${summaryParts.join("、")}）`
         : `Home Mac 共有 ${totalActive} 项定时任务运行中`;
 
-    const blocksHtml = devices.map((dev, idx) => renderDeviceTaskBlock(dev, idx, isCloud)).join("");
+    const deviceTabsHtml = devices
+      .map((dev, idx) => {
+        const devId = dev.device?.id || `dev-${idx}`;
+        const label = getTaskDeviceLabel(dev, idx, isCloud);
+        const allCount = (dev.automations || []).length;
+        const actCount = (dev.automations || []).filter((a) => a.status === "ACTIVE" && !a.one_time).length;
+        const badgeNum = ui.showAllTasks ? allCount : actCount;
+        const isSelected = devId === activeDevId;
+        const isCurrentDev = Boolean(currentDevId && devId === currentDevId);
+        const curTag = isCurrentDev ? '<span class="this-device-tag">本机</span>' : "";
+        return `
+          <button
+            class="device-tab"
+            type="button"
+            role="tab"
+            aria-selected="${isSelected ? "true" : "false"}"
+            data-task-device-tab="${esc(devId)}"
+          >
+            <span>${esc(label)}</span>${curTag}<span class="device-tab-count">${badgeNum}</span>
+          </button>
+        `;
+      })
+      .join("");
+
+    const { metaText, tableHtml } = renderDeviceTaskTable(activeDev);
 
     return `
       <section>
@@ -1135,7 +1203,11 @@
             </div>
           </div>
         </div>
-        ${blocksHtml}
+        <div class="device-tabs-bar">
+          <div class="device-tabs" role="tablist" aria-label="按电脑切换定时任务">${deviceTabsHtml}</div>
+          <span class="sub-section-meta">${esc(metaText)}</span>
+        </div>
+        ${tableHtml}
       </section>
     `;
   }
@@ -1395,9 +1467,6 @@
     if (!data) return;
 
     updateFooterMeta();
-    if (elBtnLogout) {
-      elBtnLogout.hidden = !data.auth_enabled;
-    }
 
     renderNav(data);
 
@@ -1433,6 +1502,17 @@
       });
     });
 
+    // Switching device tabs in Scheduled Tasks view (Home Mac / Work Mac)
+    elApp.querySelectorAll("[data-task-device-tab]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const devId = btn.getAttribute("data-task-device-tab");
+        if (!devId) return;
+        ui.activeTaskDeviceId = devId;
+        ui.userPickedTaskDevice = true;
+        render();
+      });
+    });
+
     // Clicking any row opens readable Markdown detail view
     elApp.querySelectorAll("[data-detail-kind]").forEach((row) => {
       row.addEventListener("click", () => {
@@ -1441,7 +1521,8 @@
     });
   }
 
-  elBtnOnboard.addEventListener("click", openOnboardModal);
+  elBtnOnboard?.addEventListener("click", openOnboardModal);
+  elBtnHelperStatus?.addEventListener("click", openOnboardModal);
   elBtnLogout?.addEventListener("click", async () => {
     try {
       await fetch("/api/auth", { method: "DELETE" });
@@ -1473,5 +1554,13 @@
     }
   });
 
+  function updateStickyShadow() {
+    if (!elStickyChrome) return;
+    elStickyChrome.classList.toggle("is-scrolled", window.scrollY > 4);
+  }
+  window.addEventListener("scroll", updateStickyShadow, { passive: true });
+  updateStickyShadow();
+
+  probeLocalHelper();
   load();
 })();
