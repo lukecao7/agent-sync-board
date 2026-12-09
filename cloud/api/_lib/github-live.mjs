@@ -122,7 +122,7 @@ function buildOnboardPrompt(repoName) {
     "2. 安装独立轻量本机同步助手并首次上报：运行 `python3 ~/.local/share/codex-workbuddy-skills/helper/install_helper.py`。",
     "   - 会安装开机自启的本地回环同步服务（仅监听 127.0.0.1:4392，严格校验来源域名与隐私脱敏，不上传提示词正文、密钥、Token 或原始用户名）；",
     "   - 首次安装会自动扫描本机 Skills、全局规则与定时任务，经脱敏校验后仅写入 `sync-ledger` 分支的 `devices/<本机slug>.json`（不改动 main 工作区或其他电脑文件）；",
-    "   - 以后每次打开云端 Agent Sync 网页，会自动识别当前电脑并高亮整列，同时静默触发本机增量同步与页面刷新。",
+    "   - 以后每次打开或刷新云端 Agent Sync 网页，仅自动上报本机状态并识别当前电脑高亮整列（不静默覆盖本机文件）；有差异时点击本机红叉即可手动拉取，点击未上传红叉即可推送至 GitHub。",
     "3. 如需同时对齐共享 Skills、全局规则和每日定时同步任务，再依次执行：",
     "   - `python3 ~/.local/share/codex-workbuddy-skills/install.py`（软链共享 Skills，不覆盖未确认差异）",
     "   - `python3 ~/.local/share/codex-workbuddy-skills/sync_global_rules.py`（对齐已安装 AI 软件全局规则）",
@@ -269,7 +269,11 @@ export function buildMergedCloudState({
         scope,
         content_sha_short: s.content_sha_short || mainRef?.content_sha_short || "",
         mtime: toShanghaiIso(s.mtime) || mainRef?.github_at || null,
-        github_synced: mainRef ? true : Boolean(s.github_synced),
+        github_synced: mainRef
+          ? s.content_sha_short && s.content_sha_short === mainRef.content_sha_short
+            ? true
+            : Boolean(s.github_synced)
+          : Boolean(s.github_synced),
         github_at: mainRef?.github_at || toShanghaiIso(s.github_at) || null,
         origin: s.origin || (mainRef ? "shared" : "device_local"),
         mounts: toMountsMap(s, clients),
@@ -328,7 +332,11 @@ export function buildMergedCloudState({
         canonical_source: {
           sha256_short: raw.rules?.source_sha256_short || rulesSha,
           mtime: toShanghaiIso(raw.rules?.source_mtime) || mainRulesAt,
-          in_git_repo: Boolean(mainRulesMd) || Boolean(raw.rules?.source_in_git_repo),
+          in_git_repo: rulesSha
+            ? raw.rules?.source_sha256_short && raw.rules.source_sha256_short === rulesSha
+              ? true
+              : Boolean(raw.rules?.source_in_git_repo)
+            : Boolean(raw.rules?.source_in_git_repo),
         },
         all_installed_targets_synced: rulesSynced,
         targets: ruleTargets,

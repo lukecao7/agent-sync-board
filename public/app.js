@@ -38,6 +38,7 @@
     helperSyncing: false,
     helperDeviceId: null,
     helperDisplayName: null,
+    helperCapabilities: [],
     pinnedDeviceId: readSavedDeviceId(),
   };
 
@@ -105,8 +106,12 @@
     return `<span class="mark mark-err tnum">${SVG_CROSS}${label ? `<span>${esc(label)}</span>` : ""}</span>`;
   }
 
-  function actionErrBtn(kind, id, label) {
-    return `<button class="action-err tnum" type="button" data-sync-kind="${esc(kind)}" data-sync-id="${esc(id)}" title="点击预览并确认上传到 GitHub">${SVG_CROSS}<span>${esc(label)}</span></button>`;
+  function actionErrBtn(kind, id, label, action = "push") {
+    const tip =
+      action === "pull"
+        ? "点击预览并手动从 GitHub 同步到本机"
+        : "点击预览并确认上传到 GitHub";
+    return `<button class="action-err tnum" type="button" data-sync-action="${esc(action)}" data-sync-kind="${esc(kind)}" data-sync-id="${esc(id)}" title="${tip}">${SVG_CROSS}<span>${esc(label)}</span></button>`;
   }
 
   function dashMark() {
@@ -117,10 +122,19 @@
     return (data || ui.state)?.runtime_mode === "cloud";
   }
 
+  function canHelperAct(action) {
+    return Boolean(
+      ui.helperConnected &&
+        Array.isArray(ui.helperCapabilities) &&
+        ui.helperCapabilities.includes(action)
+    );
+  }
+
   function legendHtml(data) {
-    const errText = isCloudMode(data)
-      ? "未同步或旧版本"
-      : "未同步或旧版本（点击未上传可直接预览并上传）";
+    const interactive = !isCloudMode(data) || canHelperAct("pull") || canHelperAct("push");
+    const errText = interactive
+      ? "未同步或旧版本（点击本机或未上传红叉可手动同步）"
+      : "未同步或旧版本";
     return `
       <div class="legend">
         <span class="legend-item"><span class="mark mark-ok">${SVG_CHECK}</span>已同步至最新</span>
@@ -241,14 +255,19 @@
       if (!res.ok) return null;
       const info = await res.json();
       if (!info || !info.ok || !info.device_id) return null;
-      const changedId = ui.helperDeviceId !== info.device_id || !ui.helperConnected;
+      const caps = Array.isArray(info.capabilities) ? info.capabilities : [];
+      const changed =
+        ui.helperDeviceId !== info.device_id ||
+        !ui.helperConnected ||
+        JSON.stringify(ui.helperCapabilities) !== JSON.stringify(caps);
       ui.helperConnected = true;
       ui.helperDeviceId = info.device_id;
       ui.helperDisplayName = info.display_name || info.device_id;
+      ui.helperCapabilities = caps;
       ui.pinnedDeviceId = info.device_id;
       saveDeviceId(info.device_id);
       if (ui.state) {
-        if (changedId) render();
+        if (changed) render();
         else updateFooterMeta();
       }
       return info;
@@ -636,6 +655,8 @@
     }
 
     const rowParts = [];
+    const currentGroup = groups.find((g) => g.isCurrent && g.connected) || null;
+    let currentDeviceHasPushable = false;
     let lastCat = null;
     for (const { u, baseline, latestAt } of enriched) {
       if (ui.skillSort === "category" && u.category_label !== lastCat) {
@@ -653,6 +674,21 @@
         );
       }
       const localSkill = u.local;
+      const curDevSkill = currentGroup
+        ? currentGroup.isLocal
+          ? localSkill || (u.by_device || {})[currentGroup.id]
+          : (u.by_device || {})[currentGroup.id]
+        : null;
+      const currentHoldsLatest = Boolean(
+        curDevSkill &&
+          curDevSkill.installed !== false &&
+          isDeviceSkillAligned(curDevSkill, baseline)
+      );
+      const canPushSkill =
+        !u.github_synced &&
+        ((!isCloudMode(data) && Boolean(localSkill)) || (canHelperAct("push") && currentHoldsLatest));
+      if (canPushSkill) currentDeviceHasPushable = true;
+
       const groupCells = groups
         .map((g, gIdx) =>
           g.apps
@@ -663,20 +699,25 @@
               const devSkill = g.isLocal
                 ? localSkill || (u.by_device || {})[g.id]
                 : (u.by_device || {})[g.id];
+              const canPullHere = Boolean(g.isCurrent && u.github_synced && canHelperAct("pull"));
               if (!devSkill || devSkill.installed === false) {
-                return `<td class="td-center ${sepCls} ${curCls}">${errMark("未装")}</td>`;
+                const cell = canPullHere ? actionErrBtn("skill", u.name, "未装", "pull") : errMark("未装");
+                return `<td class="td-center ${sepCls} ${curCls}">${cell}</td>`;
               }
               const mountState = (devSkill.mounts || {})[aid];
               if (mountState === "not_installed") {
                 return `<td class="td-center ${sepCls} ${curCls}">${dashMark()}</td>`;
               }
               if (mountState !== "symlink_ok" && mountState !== "config_dir_mount" && mountState !== "local_only_ok") {
-                return `<td class="td-center ${sepCls} ${curCls}">${errMark("未装")}</td>`;
+                const cell = canPullHere ? actionErrBtn("skill", u.name, "未装", "pull") : errMark("未装");
+                return `<td class="td-center ${sepCls} ${curCls}">${cell}</td>`;
               }
               if (isDeviceSkillAligned(devSkill, baseline)) {
                 return `<td class="td-center ${sepCls} ${curCls}">${checkMark()}</td>`;
               }
-              return `<td class="td-center ${sepCls} ${curCls}">${errMark(fmtShortDay(devSkill.mtime) || "旧版")}</td>`;
+              const oldLbl = fmtShortDay(devSkill.mtime) || "旧版";
+              const cell = canPullHere ? actionErrBtn("skill", u.name, oldLbl, "pull") : errMark(oldLbl);
+              return `<td class="td-center ${sepCls} ${curCls}">${cell}</td>`;
             })
             .join("")
         )
@@ -684,8 +725,8 @@
 
       const ghCell = u.github_synced
         ? checkMark()
-        : localSkill && !isCloudMode(data)
-        ? actionErrBtn("skill", u.name, "未上传")
+        : canPushSkill
+        ? actionErrBtn("skill", u.name, "未上传", "push")
         : errMark("未上传");
 
       rowParts.push(`
@@ -701,10 +742,25 @@
       `);
     }
 
-    const syncAllBtnHtml =
-      !isCloudMode(data) && (unsyncedCount > 0 || !data.local_device.rules.canonical_source.in_git_repo)
-        ? `<button class="btn-outline" type="button" data-sync-kind="bundle" data-sync-id="all-local">全部上传至 GitHub</button>`
-        : "";
+    const rulesBaselineForBtn = getRulesBaseline(data);
+    const ghRulesSyncedForBtn =
+      Boolean(rulesBaselineForBtn.in_origin_main || data.local_device?.rules?.canonical_source?.in_git_repo) &&
+      rulesBaselineForBtn.canonical_source !== "device_ahead";
+    const curDevRulesForBtn = currentGroup?.device?.rules?.canonical_source || {};
+    const currentHoldsLatestRulesForBtn = Boolean(
+      currentGroup &&
+        (!rulesBaselineForBtn.canonical_sha_short ||
+          !curDevRulesForBtn.sha256_short ||
+          curDevRulesForBtn.sha256_short === rulesBaselineForBtn.canonical_sha_short)
+    );
+    const showSyncAllBtn =
+      (!isCloudMode(data) && (unsyncedCount > 0 || !data.local_device.rules.canonical_source.in_git_repo)) ||
+      (canHelperAct("push") &&
+        (currentDeviceHasPushable || (!ghRulesSyncedForBtn && currentHoldsLatestRulesForBtn)));
+
+    const syncAllBtnHtml = showSyncAllBtn
+      ? `<button class="btn-outline" type="button" data-sync-action="push" data-sync-kind="bundle" data-sync-id="all-local">全部上传至 GitHub</button>`
+      : "";
 
     // Standalone bottom section: Work Mac internal exclusive skills (ant_work / work_only / 蚂蚁专属)
     let workOnlyHtml = "";
@@ -797,7 +853,7 @@
         </div>
         <div class="table-wrap">
           <table class="c-table">
-            ${renderSpannerHeaders("Skill", "最新版本", groups, "私有库", isCloudMode(data))}
+            ${renderSpannerHeaders("Skill", "最新版本", groups, "私有库", isCloudMode(data) && !ui.helperConnected)}
             <tbody>${rowParts.join("")}</tbody>
           </table>
         </div>
@@ -816,13 +872,23 @@
     const baselineSha = rulesBaseline.canonical_sha_short;
     const baselineAt = rulesBaseline.canonical_at || src.mtime;
     const inOriginMain = Boolean(rulesBaseline.in_origin_main || src.in_git_repo);
+    const ghRulesSynced = inOriginMain && rulesBaseline.canonical_source !== "device_ahead";
+    const currentGroup = groups.find((g) => g.isCurrent && g.connected) || null;
+    const curDevRules = currentGroup?.device?.rules?.canonical_source || {};
+    const currentHoldsLatestRules = Boolean(
+      currentGroup &&
+        (!baselineSha || !curDevRules.sha256_short || curDevRules.sha256_short === baselineSha)
+    );
+    const canPushRules =
+      !ghRulesSynced && (!isCloudMode(data) || (canHelperAct("push") && currentHoldsLatestRules));
+    const canPullRules = Boolean(ghRulesSynced && canHelperAct("pull"));
 
     const targetsByClient = {};
     for (const t of rules.targets || []) {
       (targetsByClient[t.client_id] ||= []).push(t);
     }
 
-    let allDevicesAligned = inOriginMain;
+    let allDevicesAligned = ghRulesSynced;
     const ruleRowCells = groups
       .map((g, gIdx) =>
         g.apps
@@ -838,7 +904,9 @@
 
             if (!devMatchesBaseline) {
               allDevicesAligned = false;
-              return `<td class="td-center ${sepCls} ${curCls}">${errMark(fmtShortDay(devSrc.mtime) || "旧版")}</td>`;
+              const oldLbl = fmtShortDay(devSrc.mtime) || "旧版";
+              const cell = g.isCurrent && canPullRules ? actionErrBtn("rule", "global-rules", oldLbl, "pull") : errMark(oldLbl);
+              return `<td class="td-center ${sepCls} ${curCls}">${cell}</td>`;
             }
 
             if (g.isLocal) {
@@ -849,13 +917,21 @@
               if (!allOk) allDevicesAligned = false;
               return allOk
                 ? `<td class="td-center ${sepCls} ${curCls}">${checkMark()}</td>`
-                : `<td class="td-center ${sepCls} ${curCls}">${errMark("有差异")}</td>`;
+                : `<td class="td-center ${sepCls} ${curCls}">${
+                    g.isCurrent && canHelperAct("pull")
+                      ? actionErrBtn("rule", "global-rules", "有差异", "pull")
+                      : errMark("有差异")
+                  }</td>`;
             }
 
             const remoteClient = (g.device?.clients || []).find((c) => c.id === aid);
             if (remoteClient && remoteClient.rules_status === "drifted") {
               allDevicesAligned = false;
-              return `<td class="td-center ${sepCls} ${curCls}">${errMark("有差异")}</td>`;
+              return `<td class="td-center ${sepCls} ${curCls}">${
+                g.isCurrent && canHelperAct("pull")
+                  ? actionErrBtn("rule", "global-rules", "有差异", "pull")
+                  : errMark("有差异")
+              }</td>`;
             }
             return `<td class="td-center ${sepCls} ${curCls}">${checkMark()}</td>`;
           })
@@ -863,8 +939,8 @@
       )
       .join("");
 
-    const headline = !inOriginMain
-      ? "本机软件的全局规则已对齐，但尚未上传至 GitHub 供其他电脑同步"
+    const headline = !ghRulesSynced
+      ? "全局规则有本机更新，尚未上传至 GitHub 供其他电脑同步"
       : allDevicesAligned
       ? isCloudMode(data)
         ? "已接入终端与 GitHub 的全局规则均已对齐"
@@ -903,11 +979,11 @@
             <h1 class="action-title">${esc(headline)}</h1>
             ${legendHtml(data)}
           </div>
-          ${!isCloudMode(data) && !src.in_git_repo ? `<button class="btn-outline" type="button" data-sync-kind="bundle" data-sync-id="all-local">全部上传至 GitHub</button>` : ""}
+          ${canPushRules ? `<button class="btn-outline" type="button" data-sync-action="push" data-sync-kind="bundle" data-sync-id="all-local">全部上传至 GitHub</button>` : ""}
         </div>
         <div class="table-wrap">
           <table class="c-table">
-            ${renderSpannerHeaders("规则文档", "最新版本", groups, "私有库", isCloudMode(data))}
+            ${renderSpannerHeaders("规则文档", "最新版本", groups, "私有库", isCloudMode(data) && !ui.helperConnected)}
             <tbody>
               <tr class="is-clickable" data-detail-kind="rule" data-detail-id="global-rules">
                 <td class="td-item">
@@ -916,7 +992,7 @@
                 </td>
                 <td class="td-ver">${fmtDateHtml(baselineAt)}</td>
                 ${ruleRowCells}
-                <td class="td-center group-sep">${inOriginMain && rulesBaseline.canonical_source !== "device_ahead" ? checkMark() : isCloudMode(data) ? errMark("未上传") : actionErrBtn("rule", "global-rules", "未上传")}</td>
+                <td class="td-center group-sep">${ghRulesSynced ? checkMark() : canPushRules ? actionErrBtn("rule", "global-rules", "未上传", "push") : errMark("未上传")}</td>
               </tr>
             </tbody>
           </table>
@@ -1159,15 +1235,23 @@
     }
   }
 
-  async function openSyncPlanModal(kind, id) {
-    elModalTitle.textContent = "确认上传到 GitHub";
+  async function openSyncPlanModal(kind, id, action = "push") {
+    const isPull = action === "pull";
+    const useHelper = ui.helperConnected && (isCloudMode() || isPull || canHelperAct(action));
+    elModalTitle.textContent = isPull ? "确认同步到本机" : "确认上传到 GitHub";
     elModalBody.innerHTML = '<div class="loading">正在生成改动预览…</div>';
     elModal.hidden = false;
     document.body.classList.add("modal-open");
     try {
-      const res = await fetch(`/api/sync-plan?kind=${encodeURIComponent(kind)}&id=${encodeURIComponent(id)}`);
-      if (!res.ok) throw new Error(`HTTP ${res.status}`);
-      const { plan } = await res.json();
+      const planUrl = useHelper
+        ? `${HELPER_BASE}/action-plan?action=${encodeURIComponent(action)}&kind=${encodeURIComponent(kind)}&id=${encodeURIComponent(id)}`
+        : `/api/sync-plan?kind=${encodeURIComponent(kind)}&id=${encodeURIComponent(id)}`;
+      const res = await fetch(planUrl, { cache: "no-store" });
+      const payload = await res.json().catch(() => ({}));
+      const plan = payload.plan;
+      if (!plan) {
+        throw new Error(payload.error || `HTTP ${res.status}`);
+      }
       elModalTitle.textContent = plan.title;
 
       const diffHtml =
@@ -1181,8 +1265,8 @@
             <span>目标：${esc(plan.target)}</span>
           </div>
           <p>${esc(plan.summary)}</p>
-          <div class="plan-files">${plan.files.map((f) => esc(f)).join("<br>")}</div>
-          <ul>${plan.steps.map((s) => `<li>${esc(s)}</li>`).join("")}</ul>
+          ${plan.files && plan.files.length ? `<div class="plan-files">${plan.files.map((f) => esc(f)).join("<br>")}</div>` : ""}
+          <ul>${(plan.steps || []).map((s) => `<li>${esc(s)}</li>`).join("")}</ul>
           ${diffHtml}
           <div id="plan-msg" class="plan-msg" hidden></div>
           <div class="plan-actions">
@@ -1201,25 +1285,30 @@
       if (btnConfirm) {
         btnConfirm.addEventListener("click", async () => {
           btnConfirm.disabled = true;
-          btnConfirm.textContent = "正在推送…";
+          btnConfirm.textContent = isPull ? "正在同步到本机…" : "正在推送…";
           const elMsg = document.getElementById("plan-msg");
           try {
-            const r = await fetch("/api/sync-action", {
+            const applyUrl = useHelper ? `${HELPER_BASE}/apply-action` : "/api/sync-action";
+            const applyBody = useHelper
+              ? { action, kind, id, confirmed: true }
+              : { kind, id, confirmed: true };
+            const r = await fetch(applyUrl, {
               method: "POST",
+              cache: "no-store",
               headers: {
                 "Content-Type": "application/json",
                 "X-Agent-Sync-Confirm": "1",
               },
-              body: JSON.stringify({ kind, id, confirmed: true }),
+              body: JSON.stringify(applyBody),
             });
-            const out = await r.json();
+            const out = await r.json().catch(() => ({}));
             if (!r.ok || !out.ok) {
               throw new Error(out.error || `HTTP ${r.status}`);
             }
-            elMsg.textContent = out.message || "已推送到 GitHub";
+            elMsg.textContent = out.message || (isPull ? "已同步到本机" : "已推送到 GitHub");
             elMsg.classList.add("is-ok");
             elMsg.hidden = false;
-            await load();
+            await load({ silent: true, skipHelper: useHelper });
             setTimeout(closeModal, 900);
           } catch (err) {
             elMsg.textContent = err.message;
@@ -1319,28 +1408,28 @@
 
     elApp.innerHTML = html;
 
-    // In cloud mode, allow clicking a device column header to switch/pin current computer highlight
+    // In cloud mode without local helper, allow clicking a device column header to pin current computer highlight
     elApp.querySelectorAll("[data-select-device]").forEach((th) => {
       th.addEventListener("click", (e) => {
         e.stopPropagation();
+        if (ui.helperConnected) return;
         const devId = th.getAttribute("data-select-device");
         if (!devId) return;
         ui.pinnedDeviceId = devId;
-        if (!ui.helperConnected) {
-          saveDeviceId(devId);
-        } else if (ui.helperDeviceId !== devId) {
-          ui.helperDeviceId = devId;
-          saveDeviceId(devId);
-        }
+        saveDeviceId(devId);
         render();
       });
     });
 
-    // Clicking "× 未上传" / "× 未开启" opens explicit upload confirmation preview (never pushes without click!)
+    // Clicking clickable red cross buttons opens explicit pull/push confirmation preview (never writes without click!)
     elApp.querySelectorAll("[data-sync-kind]").forEach((btn) => {
       btn.addEventListener("click", (e) => {
         e.stopPropagation();
-        openSyncPlanModal(btn.getAttribute("data-sync-kind"), btn.getAttribute("data-sync-id"));
+        openSyncPlanModal(
+          btn.getAttribute("data-sync-kind"),
+          btn.getAttribute("data-sync-id"),
+          btn.getAttribute("data-sync-action") || "push"
+        );
       });
     });
 

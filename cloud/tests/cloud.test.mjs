@@ -305,6 +305,67 @@ test("buildMergedCloudState merges Home Mac + Work Mac exclusive skills and Shan
   assert.ok(merged.onboard_prompt.includes("helper/install_helper.py"));
   assert.ok(merged.onboard_prompt.includes("无需克隆看板网页源码"));
 
+  // Test device-ahead unpushed edit on existing shared skill & global rules overrides origin/main baseline
+  const aheadMerged = buildMergedCloudState({
+    repoName: "example/repo",
+    mainCommit: { sha: "8716c2f", at: "2026-12-09T11:14:29+08:00" },
+    mainSkills: new Map([
+      [
+        "mckinsey-design",
+        {
+          name: "mckinsey-design",
+          description: "麦肯锡规范",
+          category: "visual",
+          category_label: "视觉与图表",
+          github_at: "2026-12-09T11:14:29+08:00",
+          content_sha_short: "97dde2a8de",
+        },
+      ],
+    ]),
+    mainRulesMd: "- 远端旧版规则\n",
+    mainRulesAt: "2026-12-09T11:14:00+08:00",
+    ledgerDevices: [
+      {
+        device: { id: "lukedemacbook-air", display_name: "Home Mac", platform: "macOS" },
+        clients: [{ id: "codex", name: "Codex", installed: true, rules_status: "synced" }],
+        rules: { source_sha256_short: "oldrules1234", source_mtime: "2026-12-09T11:14:00+08:00", source_in_git_repo: true },
+        skills: [
+          {
+            name: "mckinsey-design",
+            content_sha_short: "97dde2a8de",
+            mtime: "2026-12-09T11:14:29+08:00",
+            github_synced: true,
+            apps: ["codex"],
+          },
+        ],
+        automations: [],
+      },
+      {
+        device: { id: "lukes-work-mac", display_name: "Work Mac", platform: "macOS" },
+        clients: [{ id: "codex", name: "Codex", installed: true, rules_status: "synced" }],
+        rules: { source_sha256_short: "aheadrules99", source_mtime: "2026-12-09T16:30:00+08:00", source_in_git_repo: false },
+        skills: [
+          {
+            name: "mckinsey-design",
+            content_sha_short: "aheadsha99",
+            mtime: "2026-12-09T16:30:00+08:00",
+            github_synced: false,
+            apps: ["codex"],
+          },
+        ],
+        automations: [],
+      },
+    ],
+    fallbackBundle: null,
+  });
+
+  const aheadSkill = aheadMerged.cross_device_diff.unified_skills.find((s) => s.name === "mckinsey-design");
+  assert.equal(aheadSkill.canonical_source, "device_ahead");
+  assert.equal(aheadSkill.canonical_sha_short, "aheadsha99");
+  assert.equal(aheadSkill.github_synced, false);
+  assert.equal(aheadMerged.cross_device_diff.rules_baseline.canonical_source, "device_ahead");
+  assert.equal(aheadMerged.cross_device_diff.rules_baseline.canonical_sha_short, "aheadrules99");
+
   // Also test fallback snapshot loader cleanly
   delete process.env.GITHUB_READ_TOKEN;
   const loaded = await loadCloudBoard();
@@ -327,6 +388,9 @@ test("public frontend includes auto-refresh, current-device column highlight, an
   const stylesCss = fs.readFileSync(path.join(cloudPub, "styles.css"), "utf8");
   assert.ok(appJs.includes("visibilitychange"));
   assert.ok(appJs.includes("127.0.0.1:4392"));
+  assert.ok(appJs.includes("/action-plan"));
+  assert.ok(appJs.includes("/apply-action"));
+  assert.ok(appJs.includes("data-sync-action"));
   assert.ok(appJs.includes("is-current-col"));
   assert.ok(stylesCss.includes("is-current-col"));
   assert.ok(!appJs.includes("codex-workbuddy-skills"), "must not leak private repo name in public static JS");
