@@ -489,8 +489,7 @@
     const devActiveTasks = devAutos.filter((a) => a.status === "ACTIVE" && !a.one_time).length;
     const devAllTasks = devAutos.length;
     const allUnified = data.cross_device_diff.unified_skills || data.local_device.skills || [];
-    const sharedSkillsCount = allUnified.filter((u) => !isWorkOnlySkill(u)).length;
-    const skillsCount = sharedSkillsCount || allUnified.length;
+    const skillsCount = allUnified.length;
 
     const tabs = [
       { id: "skills", label: "Skills", count: skillsCount },
@@ -650,41 +649,48 @@
   function renderSkillsExhibit(data) {
     const unified = data.cross_device_diff.unified_skills || [];
     const sharedUnified = unified.filter((u) => !isWorkOnlySkill(u));
-    const workOnlyUnified = unified.filter((u) => isWorkOnlySkill(u));
     const groups = buildDeviceGroups(data);
     const connectedGroups = groups.filter((g) => g.connected);
     const unsyncedCount = sharedUnified.filter((s) => !s.github_synced).length;
-    const totalCols = 3 + groups.reduce((acc, g) => acc + g.apps.length, 0);
 
-    const enriched = sharedUnified.map((u) => {
+    const enriched = unified.map((u) => {
+      const workOnly = isWorkOnlySkill(u);
       const baseline = getSkillBaseline(u);
-      const latestAt = baseline.at || pickLatestIso([
-        u.github_synced ? u.github_at : null,
-        ...Object.values(u.by_device || {}).map((d) => d?.mtime),
-      ]);
-      // Evaluate whether every app across all connected devices matches the authoritative baseline
-      let allConnectedAligned = Boolean(u.github_synced);
-      for (const g of connectedGroups) {
-        const devSkill = g.isLocal
-          ? u.local || (u.by_device || {})[g.id]
-          : (u.by_device || {})[g.id];
-        if (!devSkill || devSkill.installed === false || !isDeviceSkillAligned(devSkill, baseline)) {
-          allConnectedAligned = false;
-          break;
-        }
-        const mounts = devSkill.mounts || {};
-        for (const aid of g.apps) {
-          const m = mounts[aid];
-          if (m !== "symlink_ok" && m !== "config_dir_mount" && m !== "local_only_ok") {
+      const latestAt = workOnly
+        ? pickLatestIso([u.canonical_at, ...Object.values(u.by_device || {}).map((d) => d?.mtime)])
+        : baseline.at ||
+          pickLatestIso([
+            u.github_synced ? u.github_at : null,
+            ...Object.values(u.by_device || {}).map((d) => d?.mtime),
+          ]);
+      let allConnectedAligned = false;
+      if (!workOnly) {
+        allConnectedAligned = Boolean(u.github_synced);
+        for (const g of connectedGroups) {
+          const devSkill = g.isLocal
+            ? u.local || (u.by_device || {})[g.id]
+            : (u.by_device || {})[g.id];
+          if (!devSkill || devSkill.installed === false || !isDeviceSkillAligned(devSkill, baseline)) {
             allConnectedAligned = false;
             break;
           }
+          const mounts = devSkill.mounts || {};
+          for (const aid of g.apps) {
+            const m = mounts[aid];
+            if (m !== "symlink_ok" && m !== "config_dir_mount" && m !== "local_only_ok") {
+              allConnectedAligned = false;
+              break;
+            }
+          }
         }
       }
-      return { u, baseline, latestAt: latestAt || "", allConnectedAligned };
+      const catKey = workOnly ? "ant_work" : u.category || "workflow";
+      const catLabel = workOnly ? u.category_label || "蚂蚁专属" : u.category_label || "其他";
+      return { u, workOnly, baseline, latestAt: latestAt || "", allConnectedAligned, catKey, catLabel };
     });
 
-    const fullyAlignedCount = enriched.filter((e) => e.allConnectedAligned).length;
+    const sharedEnriched = enriched.filter((e) => !e.workOnly);
+    const fullyAlignedCount = sharedEnriched.filter((e) => e.allConnectedAligned).length;
     let headline;
     if (unsyncedCount > 0) {
       headline = `共 ${sharedUnified.length} 项共享 Skills，其中 ${unsyncedCount} 项尚未上传至 GitHub`;
@@ -694,13 +700,13 @@
       headline = `共 ${sharedUnified.length} 项共享 Skills 已同步至 GitHub（${fullyAlignedCount} 项全端对齐）`;
     }
 
-    const catOrder = { visual: 0, writing: 1, workflow: 2 };
+    const catOrder = { visual: 0, writing: 1, workflow: 2, ant_work: 3 };
     if (ui.skillSort === "latest") {
       enriched.sort((a, b) => isoMs(b.latestAt) - isoMs(a.latestAt) || a.u.name.localeCompare(b.u.name));
     } else {
       enriched.sort(
         (a, b) =>
-          (catOrder[a.u.category] ?? 9) - (catOrder[b.u.category] ?? 9) ||
+          (catOrder[a.catKey] ?? 9) - (catOrder[b.catKey] ?? 9) ||
           isoMs(b.latestAt) - isoMs(a.latestAt) ||
           a.u.name.localeCompare(b.u.name)
       );
@@ -710,9 +716,9 @@
     const currentGroup = groups.find((g) => g.isCurrent && g.connected) || null;
     let currentDeviceHasPushable = false;
     let lastCat = null;
-    for (const { u, baseline, latestAt } of enriched) {
-      if (ui.skillSort === "category" && u.category_label !== lastCat) {
-        lastCat = u.category_label;
+    for (const { u, workOnly, baseline, latestAt, catLabel } of enriched) {
+      if (ui.skillSort === "category" && catLabel !== lastCat) {
+        lastCat = catLabel;
         const catGroupPads = groups
           .map(
             (g, gIdx) =>
@@ -722,7 +728,7 @@
           )
           .join("");
         rowParts.push(
-          `<tr class="cat-row"><td colspan="2">${esc(u.category_label || "其他")}</td>${catGroupPads}<td class="group-sep"></td></tr>`
+          `<tr class="cat-row"><td colspan="2">${esc(catLabel)}</td>${catGroupPads}<td class="group-sep"></td></tr>`
         );
       }
       const localSkill = u.local;
@@ -737,6 +743,7 @@
           isDeviceSkillAligned(curDevSkill, baseline)
       );
       const canPushSkill =
+        !workOnly &&
         !u.github_synced &&
         ((!isCloudMode(data) && Boolean(localSkill)) || (canHelperAct("push") && currentHoldsLatest));
       if (canPushSkill) currentDeviceHasPushable = true;
@@ -751,6 +758,21 @@
               const devSkill = g.isLocal
                 ? localSkill || (u.by_device || {})[g.id]
                 : (u.by_device || {})[g.id];
+
+              if (workOnly) {
+                if (!devSkill || devSkill.installed === false) {
+                  return `<td class="td-center ${sepCls} ${curCls}">${dashMark()}</td>`;
+                }
+                const mountState = (devSkill.mounts || {})[aid];
+                if (mountState === "symlink_ok" || mountState === "config_dir_mount" || mountState === "local_only_ok") {
+                  return `<td class="td-center ${sepCls} ${curCls}">${checkMark()}</td>`;
+                }
+                if (mountState === "not_installed") {
+                  return `<td class="td-center ${sepCls} ${curCls}">${dashMark()}</td>`;
+                }
+                return `<td class="td-center ${sepCls} ${curCls}">${errMark("未装")}</td>`;
+              }
+
               const canPullHere = Boolean(g.isCurrent && u.github_synced && canHelperAct("pull"));
               if (!devSkill || devSkill.installed === false) {
                 const cell = canPullHere ? actionErrBtn("skill", u.name, "未装", "pull") : errMark("未装");
@@ -775,7 +797,9 @@
         )
         .join("");
 
-      const ghCell = u.github_synced
+      const ghCell = workOnly
+        ? dashMark()
+        : u.github_synced
         ? checkMark()
         : canPushSkill
         ? actionErrBtn("skill", u.name, "未上传", "push")
@@ -785,7 +809,7 @@
         <tr class="is-clickable" data-detail-kind="skill" data-detail-id="${esc(u.name)}">
           <td class="td-item">
             <div class="item-title">${esc(u.name)}</div>
-            <div class="item-desc">${esc(u.description || "共享技能")}</div>
+            <div class="item-desc">${esc(u.description || (workOnly ? "公司内部专用技能" : "共享技能"))}</div>
           </td>
           <td class="td-ver">${fmtDateHtml(latestAt)}</td>
           ${groupCells}
@@ -814,86 +838,6 @@
       ? `<button class="btn-outline" type="button" data-sync-action="push" data-sync-kind="bundle" data-sync-id="all-local">全部上传至 GitHub</button>`
       : "";
 
-    // Standalone bottom section: Work Mac internal exclusive skills (ant_work / work_only / 蚂蚁专属)
-    let workOnlyHtml = "";
-    if (workOnlyUnified.length > 0) {
-      const workGroup =
-        groups.find((g) => g.connected && !g.isLocal) ||
-        { id: "lukes-work-mac", label: "Work Mac", connected: true, apps: ["codex", "antigravity"] };
-      const workApps = workGroup.apps.length ? workGroup.apps : ["codex", "antigravity"];
-
-      const workEnriched = workOnlyUnified.map((u) => {
-        const ws = (u.by_device || {})[workGroup.id] || Object.values(u.by_device || {})[0] || {};
-        return { u, ws, mtime: ws.mtime || u.canonical_at || "" };
-      });
-      if (ui.skillSort === "latest") {
-        workEnriched.sort((a, b) => isoMs(b.mtime) - isoMs(a.mtime) || a.u.name.localeCompare(b.u.name));
-      } else {
-        workEnriched.sort((a, b) => a.u.name.localeCompare(b.u.name));
-      }
-
-      const workRows = workEnriched
-        .map(({ u, ws, mtime }) => {
-          const appCells = workApps
-            .map((aid, aIdx) => {
-              const curCls = workGroup.isCurrent ? currentColClasses({ isCurrent: true, apps: workApps }, aIdx) : "";
-              const m = (ws.mounts || {})[aid];
-              if (m === "symlink_ok" || m === "config_dir_mount" || m === "local_only_ok") {
-                return `<td class="td-center ${curCls}">${checkMark()}</td>`;
-              }
-              return `<td class="td-center ${curCls}">${errMark("未装")}</td>`;
-            })
-            .join("");
-          return `
-            <tr class="is-clickable" data-detail-kind="skill" data-detail-id="${esc(u.name)}">
-              <td class="td-item">
-                <div class="item-title">${esc(u.name)}</div>
-                <div class="item-desc">${esc(u.description || "公司内部专用技能")}</div>
-              </td>
-              <td class="td-ver">${fmtDateHtml(mtime)}</td>
-              ${appCells}
-            </tr>
-          `;
-        })
-        .join("");
-
-      const workHeaderApps = workApps
-        .map(
-          (aid, aIdx) =>
-            `<th class="${workGroup.isCurrent ? currentColClasses({ isCurrent: true, apps: workApps }, aIdx) : ""}">${esc(
-              APP_DISPLAY[aid] || aid
-            )}</th>`
-        )
-        .join("");
-      const workCurThCls = workGroup.isCurrent ? "is-current-col is-current-start is-current-end" : "";
-      const workCurTag = workGroup.isCurrent ? '<span class="this-device-tag">本机</span>' : "";
-      workOnlyHtml = `
-        <div class="sub-section" id="section-ant-work">
-          <div class="sub-section-head">
-            <h2 class="sub-section-title">蚂蚁专属（仅 Work Mac）</h2>
-            <span class="sub-section-meta">共 ${workOnlyUnified.length} 项 · 公司内部专用，不同步至 Home Mac 与共享库</span>
-          </div>
-          <div class="table-wrap">
-            <table class="c-table">
-              <thead>
-                <tr class="tier-1">
-                  <th class="th-left" rowspan="2">Skill</th>
-                  <th class="th-standalone" rowspan="2">最新版本</th>
-                  <th class="th-group ${workCurThCls}" colspan="${workApps.length}">
-                    <span class="spanner">${esc(workGroup.label)}${workCurTag}</span>
-                  </th>
-                </tr>
-                <tr class="tier-2">
-                  ${workHeaderApps}
-                </tr>
-              </thead>
-              <tbody>${workRows}</tbody>
-            </table>
-          </div>
-        </div>
-      `;
-    }
-
     return `
       <section>
         <div class="exhibit-head">
@@ -909,7 +853,6 @@
             <tbody>${rowParts.join("")}</tbody>
           </table>
         </div>
-        ${workOnlyHtml}
       </section>
     `;
   }
