@@ -88,7 +88,7 @@ def build_cloud_bundle(*, home: Path | None = None, repo_dir: Path | None = None
 
     # Sync shared frontend assets into cloud/public/ and verify zero personal leaks in public static assets
     CLOUD_PUBLIC.mkdir(parents=True, exist_ok=True)
-    for asset_name in ("index.html", "styles.css", "app.js"):
+    for asset_name in ("index.html", "styles.css", "app.js", "favicon.svg"):
         src = PUBLIC_SRC / asset_name
         dst = CLOUD_PUBLIC / asset_name
         shutil.copy2(src, dst)

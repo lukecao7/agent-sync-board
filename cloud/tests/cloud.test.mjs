@@ -378,7 +378,7 @@ test("public frontend includes auto-refresh, current-device column highlight, an
   const cloudPub = path.resolve(process.cwd(), "public");
   const rootPub = path.resolve(process.cwd(), "../public");
 
-  for (const name of ["app.js", "styles.css", "index.html"]) {
+  for (const name of ["app.js", "styles.css", "index.html", "favicon.svg"]) {
     const a = fs.readFileSync(path.join(rootPub, name), "utf8");
     const b = fs.readFileSync(path.join(cloudPub, name), "utf8");
     assert.equal(a, b, `public/${name} and cloud/public/${name} must stay in sync`);
@@ -388,6 +388,7 @@ test("public frontend includes auto-refresh, current-device column highlight, an
   const appJs = fs.readFileSync(path.join(cloudPub, "app.js"), "utf8");
   const stylesCss = fs.readFileSync(path.join(cloudPub, "styles.css"), "utf8");
   assert.ok(indexHtml.includes("sticky-chrome"));
+  assert.ok(indexHtml.includes('href="/favicon.svg"'));
   assert.ok(indexHtml.includes("btn-helper-status"));
   assert.ok(indexHtml.indexOf("btn-logout") < indexHtml.indexOf("<main"));
   assert.ok(stylesCss.includes("position: sticky"));
