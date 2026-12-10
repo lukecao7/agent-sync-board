@@ -581,7 +581,7 @@ async function fetchLiveFromGitHub(token, fallbackBundle) {
           `${base}/commits?path=skills/${encodeURIComponent(entry.name)}&sha=main&per_page=1`,
           token
         ).catch(() => []),
-        blobs.length && blobs.length <= 25
+        blobs.length && blobs.length <= 100
           ? Promise.all(
               blobs.map(async (b) => {
                 const raw = await ghJson(`${base}/git/blobs/${b.sha}`, token).catch(() => null);

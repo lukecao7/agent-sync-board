@@ -432,6 +432,10 @@ table.c-table tbody td.is-current-col {
   background: #f5f8fd;
 }
 
+table.c-table tbody tr:hover td.is-current-col {
+  background: #edf4fc;
+}
+
 table.c-table tbody tr.is-clickable:hover td.is-current-col {
   background: #e9f1fc;
 }
@@ -565,11 +569,16 @@ table.c-table tbody tr.is-clickable {
   cursor: pointer;
 }
 
-table.c-table tbody tr.is-clickable:hover td {
+table.c-table tbody td.is-clickable-item {
+  cursor: pointer;
+}
+
+table.c-table tbody tr:hover td {
   background: #f8fafc;
 }
 
-table.c-table tbody tr.is-clickable:hover .item-title {
+table.c-table tbody tr.is-clickable:hover .item-title,
+table.c-table tbody td.is-clickable-item:hover .item-title {
   color: #005eb8;
 }
 
@@ -794,7 +803,7 @@ table.c-table tbody tr.cat-row:hover td {
   gap: 4px;
   border: 0;
   background: transparent;
-  padding: 3px 8px;
+  padding: 5px 10px;
   border-radius: 3px;
   color: var(--err);
   font-size: 12px;
@@ -802,10 +811,117 @@ table.c-table tbody tr.cat-row:hover td {
   transition: background 0.12s ease;
 }
 
+table.c-table tbody td.td-action {
+  cursor: pointer;
+}
+
+table.c-table tbody td.td-action:hover .action-err,
 .action-err:hover {
   background: #fef2f2;
   text-decoration: underline;
   text-underline-offset: 3px;
+}
+
+table.c-table tbody td.td-action.is-syncing {
+  cursor: progress;
+}
+
+.sync-inline-busy {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  padding: 4px 8px;
+  border-radius: 3px;
+  background: #eff6ff;
+  color: #1d4ed8;
+  font-size: 12px;
+  font-weight: 500;
+  white-space: nowrap;
+}
+
+.sync-spinner {
+  display: inline-block;
+  width: 12px;
+  height: 12px;
+  border: 1.8px solid #bfdbfe;
+  border-top-color: #1d4ed8;
+  border-radius: 50%;
+  flex-shrink: 0;
+  animation: sync-spin 0.7s linear infinite;
+}
+
+.btn-outline.is-busy {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  border-color: #bfdbfe;
+  background: #eff6ff;
+  color: #1d4ed8;
+  opacity: 1;
+}
+
+@keyframes sync-spin {
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+.sync-toast {
+  position: fixed;
+  left: 50%;
+  bottom: 24px;
+  transform: translateX(-50%);
+  z-index: 90;
+  max-width: min(560px, calc(100vw - 32px));
+  display: inline-flex;
+  align-items: center;
+  gap: 10px;
+  padding: 10px 14px;
+  background: var(--bg);
+  color: var(--ink);
+  border: 1px solid var(--line);
+  border-left: 3px solid var(--navy);
+  border-radius: 4px;
+  box-shadow: 0 10px 30px rgba(12, 35, 64, 0.14);
+  font-size: 12.5px;
+  line-height: 1.45;
+}
+
+.sync-toast.is-ok {
+  border-left-color: var(--ok);
+}
+
+.sync-toast.is-err {
+  border-left-color: var(--err);
+}
+
+.sync-toast-icon {
+  display: inline-flex;
+  align-items: center;
+  flex-shrink: 0;
+}
+
+.sync-toast.is-ok .sync-toast-icon {
+  color: var(--ok);
+}
+
+.sync-toast.is-err .sync-toast-icon {
+  color: var(--err);
+}
+
+.sync-toast-close {
+  border: 0;
+  background: transparent;
+  color: var(--muted);
+  font-size: 16px;
+  line-height: 1;
+  padding: 0 2px;
+  margin-left: 4px;
+}
+
+.sync-toast-close:hover {
+  color: var(--ink);
 }
 
 .plan-box {

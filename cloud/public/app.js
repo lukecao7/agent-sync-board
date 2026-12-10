@@ -36,6 +36,9 @@
     lastAutoTriggerAt: 0,
     lastHelperSyncAt: 0,
     loadingInFlight: false,
+    loadingPromise: null,
+    activeSyncKeys: new Set(),
+    toastTimer: null,
     helperConnected: false,
     helperSyncing: false,
     helperDeviceId: null,
@@ -54,6 +57,7 @@
   const elFooter = document.getElementById("footer");
   const elFooterSource = document.getElementById("footer-source");
   const elBtnLogout = document.getElementById("btn-logout");
+  const elSyncToast = document.getElementById("sync-toast");
   const elModal = document.getElementById("modal-backdrop");
   const elModalTitle = document.getElementById("modal-title");
   const elModalBody = document.getElementById("modal-body");
@@ -110,12 +114,75 @@
     return `<span class="mark mark-err tnum">${SVG_CROSS}${label ? `<span>${esc(label)}</span>` : ""}</span>`;
   }
 
+  function syncActionKey(action, kind, id) {
+    return `${action || "push"}:${kind || ""}:${id || ""}`;
+  }
+
+  function isSyncBusy(action, kind, id) {
+    return ui.activeSyncKeys.has(syncActionKey(action, kind, id));
+  }
+
+  function inlineBusyHtml(action = "pull") {
+    const label = action === "pull" ? "同步中…" : "上传中…";
+    return `<span class="sync-inline-busy" role="status" aria-live="polite"><span class="sync-spinner" aria-hidden="true"></span><span>${label}</span></span>`;
+  }
+
   function actionErrBtn(kind, id, label, action = "push") {
+    if (isSyncBusy(action, kind, id)) {
+      return inlineBusyHtml(action);
+    }
     const tip =
       action === "pull"
-        ? "点击预览并手动从 GitHub 同步到本机"
-        : "点击预览并确认上传到 GitHub";
+        ? "点击直接从 GitHub 同步到本机"
+        : "点击直接上传到 GitHub";
     return `<button class="action-err tnum" type="button" data-sync-action="${esc(action)}" data-sync-kind="${esc(kind)}" data-sync-id="${esc(id)}" title="${tip}">${SVG_CROSS}<span>${esc(label)}</span></button>`;
+  }
+
+  function actionErrTd(kind, id, label, action = "push", extraClasses = "") {
+    if (isSyncBusy(action, kind, id)) {
+      return `<td class="td-center td-action is-syncing ${extraClasses}">${inlineBusyHtml(action)}</td>`;
+    }
+    const tip =
+      action === "pull"
+        ? "点击直接从 GitHub 同步到本机"
+        : "点击直接上传到 GitHub";
+    return `<td class="td-center td-action ${extraClasses}" data-sync-action="${esc(action)}" data-sync-kind="${esc(kind)}" data-sync-id="${esc(id)}" title="${tip}"><button class="action-err tnum" type="button" title="${tip}">${SVG_CROSS}<span>${esc(label)}</span></button></td>`;
+  }
+
+  function syncAllBtnHtmlFor(show) {
+    if (!show) return "";
+    if (isSyncBusy("push", "bundle", "all-local")) {
+      return `<button class="btn-outline is-busy" type="button" disabled><span class="sync-spinner" aria-hidden="true"></span><span>正在上传…</span></button>`;
+    }
+    return `<button class="btn-outline" type="button" data-sync-action="push" data-sync-kind="bundle" data-sync-id="all-local">全部上传至 GitHub</button>`;
+  }
+
+  function hideToast() {
+    if (ui.toastTimer) {
+      clearTimeout(ui.toastTimer);
+      ui.toastTimer = null;
+    }
+    if (elSyncToast) {
+      elSyncToast.hidden = true;
+      elSyncToast.innerHTML = "";
+      elSyncToast.className = "sync-toast";
+    }
+  }
+
+  function showToast(message, tone = "ok") {
+    if (!elSyncToast) return;
+    hideToast();
+    const isErr = tone === "err";
+    const icon = isErr ? SVG_CROSS : SVG_CHECK;
+    elSyncToast.className = `sync-toast ${isErr ? "is-err" : "is-ok"}`;
+    elSyncToast.innerHTML = `
+      <span class="sync-toast-icon">${icon}</span>
+      <span>${esc(message)}</span>
+      ${isErr ? '<button class="sync-toast-close" type="button" aria-label="关闭提示">×</button>' : ""}
+    `;
+    elSyncToast.hidden = false;
+    elSyncToast.querySelector(".sync-toast-close")?.addEventListener("click", hideToast);
+    ui.toastTimer = setTimeout(hideToast, isErr ? 6500 : 2800);
   }
 
   function dashMark() {
@@ -137,7 +204,7 @@
   function legendHtml(data) {
     const interactive = !isCloudMode(data) || canHelperAct("pull") || canHelperAct("push");
     const errText = interactive
-      ? "未同步或旧版本（点击本机或未上传红叉可手动同步）"
+      ? "未同步或旧版本（点击本机或未上传红叉可直接同步）"
       : "未同步或旧版本";
     return `
       <div class="legend">
@@ -364,35 +431,52 @@
     }
   }
 
-  async function load({ silent = false, skipHelper = false } = {}) {
-    if (ui.loadingInFlight) return;
-    ui.loadingInFlight = true;
-    try {
-      const qs = new URLSearchParams();
-      qs.set("refresh", "1");
-      if (ui.demoMode) qs.set("demo", "1");
-      const res = await fetch(`/api/state?${qs.toString()}`, { cache: "no-store" });
-      if (res.status === 401) {
-        ui.state = null;
-        renderLockGate();
-        return;
+  async function load({ silent = false, skipHelper = false, waitInFlight = false, onBeforeRender = null } = {}) {
+    if (ui.loadingInFlight) {
+      if (!waitInFlight || !ui.loadingPromise) return;
+      try {
+        await ui.loadingPromise;
+      } catch {
+        // continue with fresh load after prior request settles
       }
-      if (!res.ok) throw new Error(`HTTP ${res.status}`);
-      ui.state = await res.json();
-      ui.lastLoadedAt = Date.now();
-      if (elNavStrip) elNavStrip.hidden = false;
-      if (elFooter) elFooter.hidden = false;
-      render();
-      if (!skipHelper && !ui.demoMode) {
-        syncHelperAndRefresh();
-      }
-    } catch (err) {
-      if (!silent || !ui.state) {
-        elApp.innerHTML = `<div class="loading">读取失败：${esc(err.message)}</div>`;
-      }
-    } finally {
-      ui.loadingInFlight = false;
     }
+    ui.loadingInFlight = true;
+    const run = (async () => {
+      try {
+        const qs = new URLSearchParams();
+        qs.set("refresh", "1");
+        if (ui.demoMode) qs.set("demo", "1");
+        const res = await fetch(`/api/state?${qs.toString()}`, { cache: "no-store" });
+        if (res.status === 401) {
+          ui.state = null;
+          onBeforeRender?.();
+          renderLockGate();
+          return;
+        }
+        if (!res.ok) throw new Error(`HTTP ${res.status}`);
+        ui.state = await res.json();
+        ui.lastLoadedAt = Date.now();
+        if (elNavStrip) elNavStrip.hidden = false;
+        if (elFooter) elFooter.hidden = false;
+        onBeforeRender?.();
+        render();
+        if (!skipHelper && !ui.demoMode) {
+          syncHelperAndRefresh();
+        }
+      } catch (err) {
+        onBeforeRender?.();
+        if (!silent || !ui.state) {
+          elApp.innerHTML = `<div class="loading">读取失败：${esc(err.message)}</div>`;
+        } else {
+          render();
+        }
+      } finally {
+        ui.loadingInFlight = false;
+        if (ui.loadingPromise === run) ui.loadingPromise = null;
+      }
+    })();
+    ui.loadingPromise = run;
+    return run;
   }
 
   function scheduleAutoRefresh(reason) {
@@ -754,66 +838,70 @@
             .map((aid, aIdx) => {
               const sepCls = gIdx > 0 && aIdx === 0 ? "group-sep" : "";
               const curCls = currentColClasses(g, aIdx);
-              if (!g.connected) return `<td class="td-center ${sepCls} ${curCls}">${dashMark()}</td>`;
+              const extraCls = `${sepCls} ${curCls}`.trim();
+              if (!g.connected) return `<td class="td-center ${extraCls}">${dashMark()}</td>`;
               const devSkill = g.isLocal
                 ? localSkill || (u.by_device || {})[g.id]
                 : (u.by_device || {})[g.id];
 
               if (workOnly) {
                 if (!devSkill || devSkill.installed === false) {
-                  return `<td class="td-center ${sepCls} ${curCls}">${dashMark()}</td>`;
+                  return `<td class="td-center ${extraCls}">${dashMark()}</td>`;
                 }
                 const mountState = (devSkill.mounts || {})[aid];
                 if (mountState === "symlink_ok" || mountState === "config_dir_mount" || mountState === "local_only_ok") {
-                  return `<td class="td-center ${sepCls} ${curCls}">${checkMark()}</td>`;
+                  return `<td class="td-center ${extraCls}">${checkMark()}</td>`;
                 }
                 if (mountState === "not_installed") {
-                  return `<td class="td-center ${sepCls} ${curCls}">${dashMark()}</td>`;
+                  return `<td class="td-center ${extraCls}">${dashMark()}</td>`;
                 }
-                return `<td class="td-center ${sepCls} ${curCls}">${errMark("未装")}</td>`;
+                return `<td class="td-center ${extraCls}">${errMark("未装")}</td>`;
               }
 
               const canPullHere = Boolean(g.isCurrent && u.github_synced && canHelperAct("pull"));
               if (!devSkill || devSkill.installed === false) {
-                const cell = canPullHere ? actionErrBtn("skill", u.name, "未装", "pull") : errMark("未装");
-                return `<td class="td-center ${sepCls} ${curCls}">${cell}</td>`;
+                return canPullHere
+                  ? actionErrTd("skill", u.name, "未装", "pull", extraCls)
+                  : `<td class="td-center ${extraCls}">${errMark("未装")}</td>`;
               }
               const mountState = (devSkill.mounts || {})[aid];
               if (mountState === "not_installed") {
-                return `<td class="td-center ${sepCls} ${curCls}">${dashMark()}</td>`;
+                return `<td class="td-center ${extraCls}">${dashMark()}</td>`;
               }
               if (mountState !== "symlink_ok" && mountState !== "config_dir_mount" && mountState !== "local_only_ok") {
-                const cell = canPullHere ? actionErrBtn("skill", u.name, "未装", "pull") : errMark("未装");
-                return `<td class="td-center ${sepCls} ${curCls}">${cell}</td>`;
+                return canPullHere
+                  ? actionErrTd("skill", u.name, "未装", "pull", extraCls)
+                  : `<td class="td-center ${extraCls}">${errMark("未装")}</td>`;
               }
               if (isDeviceSkillAligned(devSkill, baseline)) {
-                return `<td class="td-center ${sepCls} ${curCls}">${checkMark()}</td>`;
+                return `<td class="td-center ${extraCls}">${checkMark()}</td>`;
               }
               const oldLbl = fmtShortDay(devSkill.mtime) || "旧版";
-              const cell = canPullHere ? actionErrBtn("skill", u.name, oldLbl, "pull") : errMark(oldLbl);
-              return `<td class="td-center ${sepCls} ${curCls}">${cell}</td>`;
+              return canPullHere
+                ? actionErrTd("skill", u.name, oldLbl, "pull", extraCls)
+                : `<td class="td-center ${extraCls}">${errMark(oldLbl)}</td>`;
             })
             .join("")
         )
         .join("");
 
-      const ghCell = workOnly
-        ? dashMark()
+      const ghTd = workOnly
+        ? `<td class="td-center group-sep">${dashMark()}</td>`
         : u.github_synced
-        ? checkMark()
+        ? `<td class="td-center group-sep">${checkMark()}</td>`
         : canPushSkill
-        ? actionErrBtn("skill", u.name, "未上传", "push")
-        : errMark("未上传");
+        ? actionErrTd("skill", u.name, "未上传", "push", "group-sep")
+        : `<td class="td-center group-sep">${errMark("未上传")}</td>`;
 
       rowParts.push(`
-        <tr class="is-clickable" data-detail-kind="skill" data-detail-id="${esc(u.name)}">
-          <td class="td-item">
+        <tr>
+          <td class="td-item is-clickable-item" data-detail-kind="skill" data-detail-id="${esc(u.name)}" title="点击查看技能说明">
             <div class="item-title">${esc(u.name)}</div>
             <div class="item-desc">${esc(u.description || (workOnly ? "公司内部专用技能" : "共享技能"))}</div>
           </td>
           <td class="td-ver">${fmtDateHtml(latestAt)}</td>
           ${groupCells}
-          <td class="td-center group-sep">${ghCell}</td>
+          ${ghTd}
         </tr>
       `);
     }
@@ -834,9 +922,7 @@
       (canHelperAct("push") &&
         (currentDeviceHasPushable || (!ghRulesSyncedForBtn && currentHoldsLatestRulesForBtn)));
 
-    const syncAllBtnHtml = showSyncAllBtn
-      ? `<button class="btn-outline" type="button" data-sync-action="push" data-sync-kind="bundle" data-sync-id="all-local">全部上传至 GitHub</button>`
-      : "";
+    const syncAllBtnHtml = syncAllBtnHtmlFor(showSyncAllBtn);
 
     return `
       <section>
@@ -890,7 +976,8 @@
           .map((aid, aIdx) => {
             const sepCls = gIdx > 0 && aIdx === 0 ? "group-sep" : "";
             const curCls = currentColClasses(g, aIdx);
-            if (!g.connected) return `<td class="td-center ${sepCls} ${curCls}">${dashMark()}</td>`;
+            const extraCls = `${sepCls} ${curCls}`.trim();
+            if (!g.connected) return `<td class="td-center ${extraCls}">${dashMark()}</td>`;
             const devSrc = g.device?.rules?.canonical_source || {};
             const devMatchesBaseline =
               !baselineSha || !devSrc.sha256_short
@@ -900,35 +987,32 @@
             if (!devMatchesBaseline) {
               allDevicesAligned = false;
               const oldLbl = fmtShortDay(devSrc.mtime) || "旧版";
-              const cell = g.isCurrent && canPullRules ? actionErrBtn("rule", "global-rules", oldLbl, "pull") : errMark(oldLbl);
-              return `<td class="td-center ${sepCls} ${curCls}">${cell}</td>`;
+              return g.isCurrent && canPullRules
+                ? actionErrTd("rule", "global-rules", oldLbl, "pull", extraCls)
+                : `<td class="td-center ${extraCls}">${errMark(oldLbl)}</td>`;
             }
 
             if (g.isLocal) {
-              if (aid === "codex") return `<td class="td-center ${sepCls} ${curCls}">${checkMark()}</td>`;
+              if (aid === "codex") return `<td class="td-center ${extraCls}">${checkMark()}</td>`;
               const list = targetsByClient[aid] || [];
-              if (!list.length) return `<td class="td-center ${sepCls} ${curCls}">${dashMark()}</td>`;
+              if (!list.length) return `<td class="td-center ${extraCls}">${dashMark()}</td>`;
               const allOk = list.every((t) => t.synced);
               if (!allOk) allDevicesAligned = false;
               return allOk
-                ? `<td class="td-center ${sepCls} ${curCls}">${checkMark()}</td>`
-                : `<td class="td-center ${sepCls} ${curCls}">${
-                    g.isCurrent && canHelperAct("pull")
-                      ? actionErrBtn("rule", "global-rules", "有差异", "pull")
-                      : errMark("有差异")
-                  }</td>`;
+                ? `<td class="td-center ${extraCls}">${checkMark()}</td>`
+                : g.isCurrent && canHelperAct("pull")
+                ? actionErrTd("rule", "global-rules", "有差异", "pull", extraCls)
+                : `<td class="td-center ${extraCls}">${errMark("有差异")}</td>`;
             }
 
             const remoteClient = (g.device?.clients || []).find((c) => c.id === aid);
             if (remoteClient && remoteClient.rules_status === "drifted") {
               allDevicesAligned = false;
-              return `<td class="td-center ${sepCls} ${curCls}">${
-                g.isCurrent && canHelperAct("pull")
-                  ? actionErrBtn("rule", "global-rules", "有差异", "pull")
-                  : errMark("有差异")
-              }</td>`;
+              return g.isCurrent && canHelperAct("pull")
+                ? actionErrTd("rule", "global-rules", "有差异", "pull", extraCls)
+                : `<td class="td-center ${extraCls}">${errMark("有差异")}</td>`;
             }
-            return `<td class="td-center ${sepCls} ${curCls}">${checkMark()}</td>`;
+            return `<td class="td-center ${extraCls}">${checkMark()}</td>`;
           })
           .join("")
       )
@@ -949,7 +1033,7 @@
 
     const helperNoteHtml =
       !isCloudMode(data) && helper.exists && !helper.in_git_repo
-        ? `<div class="rule-sub-alert"><span>规则同步程序尚未上传至 GitHub</span>${actionErrBtn("rule", "sync-helper", "预览并上传")}</div>`
+        ? `<div class="rule-sub-alert"><span>规则同步程序尚未上传至 GitHub</span>${actionErrBtn("rule", "sync-helper", "直接上传")}</div>`
         : "";
 
     const digest = rules.digest || [];
@@ -974,20 +1058,26 @@
             <h1 class="action-title">${esc(headline)}</h1>
             ${legendHtml(data)}
           </div>
-          ${canPushRules ? `<button class="btn-outline" type="button" data-sync-action="push" data-sync-kind="bundle" data-sync-id="all-local">全部上传至 GitHub</button>` : ""}
+          ${syncAllBtnHtmlFor(canPushRules)}
         </div>
         <div class="table-wrap">
           <table class="c-table">
             ${renderSpannerHeaders("规则文档", "最新版本", groups, "私有库", isCloudMode(data) && !ui.helperConnected)}
             <tbody>
-              <tr class="is-clickable" data-detail-kind="rule" data-detail-id="global-rules">
-                <td class="td-item">
+              <tr>
+                <td class="td-item is-clickable-item" data-detail-kind="rule" data-detail-id="global-rules" title="点击查看规则全文">
                   <div class="item-title">全局协作规则</div>
                   <div class="item-desc">跨软件同步公共规则段落，保留各软件自己的独有内容</div>
                 </td>
                 <td class="td-ver">${fmtDateHtml(baselineAt)}</td>
                 ${ruleRowCells}
-                <td class="td-center group-sep">${ghRulesSynced ? checkMark() : canPushRules ? actionErrBtn("rule", "global-rules", "未上传", "push") : errMark("未上传")}</td>
+                ${
+                  ghRulesSynced
+                    ? `<td class="td-center group-sep">${checkMark()}</td>`
+                    : canPushRules
+                    ? actionErrTd("rule", "global-rules", "未上传", "push", "group-sep")
+                    : `<td class="td-center group-sep">${errMark("未上传")}</td>`
+                }
               </tr>
             </tbody>
           </table>
@@ -1250,92 +1340,57 @@
     }
   }
 
-  async function openSyncPlanModal(kind, id, action = "push") {
+  async function runDirectSync(kind, id, action = "push") {
+    const key = syncActionKey(action, kind, id);
+    if (ui.activeSyncKeys.has(key)) return;
     const isPull = action === "pull";
     const useHelper = ui.helperConnected && (isCloudMode() || isPull || canHelperAct(action));
-    elModalTitle.textContent = isPull ? "确认同步到本机" : "确认上传到 GitHub";
-    elModalBody.innerHTML = '<div class="loading">正在生成改动预览…</div>';
-    elModal.hidden = false;
-    document.body.classList.add("modal-open");
+
+    ui.activeSyncKeys.add(key);
+    render();
+
+    const ctrl = new AbortController();
+    const timer = setTimeout(() => ctrl.abort(), 45000);
     try {
-      const planUrl = useHelper
-        ? `${HELPER_BASE}/action-plan?action=${encodeURIComponent(action)}&kind=${encodeURIComponent(kind)}&id=${encodeURIComponent(id)}`
-        : `/api/sync-plan?kind=${encodeURIComponent(kind)}&id=${encodeURIComponent(id)}`;
-      const res = await fetch(planUrl, { cache: "no-store" });
-      const payload = await res.json().catch(() => ({}));
-      const plan = payload.plan;
-      if (!plan) {
-        throw new Error(payload.error || `HTTP ${res.status}`);
+      const applyUrl = useHelper ? `${HELPER_BASE}/apply-action` : "/api/sync-action";
+      const applyBody = useHelper
+        ? { action, kind, id, confirmed: true }
+        : { kind, id, confirmed: true };
+      const res = await fetch(applyUrl, {
+        method: "POST",
+        cache: "no-store",
+        headers: {
+          "Content-Type": "application/json",
+          "X-Agent-Sync-Confirm": "1",
+        },
+        body: JSON.stringify(applyBody),
+        signal: ctrl.signal,
+      });
+      const out = await res.json().catch(() => ({}));
+      if (!res.ok || !out.ok) {
+        throw new Error(out.error || `同步失败（HTTP ${res.status}）`);
       }
-      elModalTitle.textContent = plan.title;
-
-      const diffHtml =
-        plan.diff_preview && plan.diff_preview.length
-          ? `<pre class="json-pre" style="margin-bottom:14px">${esc(plan.diff_preview.join("\n"))}</pre>`
-          : "";
-
-      elModalBody.innerHTML = `
-        <div class="plan-box">
-          <div class="detail-meta">
-            <span>目标：${esc(plan.target)}</span>
-          </div>
-          <p>${esc(plan.summary)}</p>
-          ${plan.files && plan.files.length ? `<div class="plan-files">${plan.files.map((f) => esc(f)).join("<br>")}</div>` : ""}
-          <ul>${(plan.steps || []).map((s) => `<li>${esc(s)}</li>`).join("")}</ul>
-          ${diffHtml}
-          <div id="plan-msg" class="plan-msg" hidden></div>
-          <div class="plan-actions">
-            <button id="btn-plan-cancel" class="btn-outline" type="button">取消</button>
-            ${
-              plan.read_only_plan
-                ? ""
-                : `<button id="btn-plan-confirm" class="btn-navy" type="button">${esc(plan.action_label)}</button>`
-            }
-          </div>
-        </div>
-      `;
-
-      document.getElementById("btn-plan-cancel")?.addEventListener("click", closeModal);
-      const btnConfirm = document.getElementById("btn-plan-confirm");
-      if (btnConfirm) {
-        btnConfirm.addEventListener("click", async () => {
-          btnConfirm.disabled = true;
-          btnConfirm.textContent = isPull ? "正在同步到本机…" : "正在推送…";
-          const elMsg = document.getElementById("plan-msg");
-          try {
-            const applyUrl = useHelper ? `${HELPER_BASE}/apply-action` : "/api/sync-action";
-            const applyBody = useHelper
-              ? { action, kind, id, confirmed: true }
-              : { kind, id, confirmed: true };
-            const r = await fetch(applyUrl, {
-              method: "POST",
-              cache: "no-store",
-              headers: {
-                "Content-Type": "application/json",
-                "X-Agent-Sync-Confirm": "1",
-              },
-              body: JSON.stringify(applyBody),
-            });
-            const out = await r.json().catch(() => ({}));
-            if (!r.ok || !out.ok) {
-              throw new Error(out.error || `HTTP ${r.status}`);
-            }
-            elMsg.textContent = out.message || (isPull ? "已同步到本机" : "已推送到 GitHub");
-            elMsg.classList.add("is-ok");
-            elMsg.hidden = false;
-            await load({ silent: true, skipHelper: useHelper });
-            setTimeout(closeModal, 900);
-          } catch (err) {
-            elMsg.textContent = err.message;
-            elMsg.classList.remove("is-ok");
-            elMsg.hidden = false;
-            btnConfirm.disabled = false;
-            btnConfirm.textContent = plan.action_label;
-          }
-        });
-      }
+      await load({
+        silent: true,
+        skipHelper: useHelper,
+        waitInFlight: true,
+        onBeforeRender: () => ui.activeSyncKeys.delete(key),
+      });
+      showToast(out.message || (isPull ? "已同步到本机" : "已上传到 GitHub"), "ok");
     } catch (err) {
-      elModalBody.innerHTML = `<div class="loading">无法生成预览：${esc(err.message)}</div>`;
+      ui.activeSyncKeys.delete(key);
+      render();
+      const msg =
+        err && err.name === "AbortError"
+          ? "同步超时，请检查本机同步助手是否运行后重试"
+          : err?.message || "同步失败，请稍后重试";
+      showToast(msg, "err");
+    } finally {
+      clearTimeout(timer);
+      if (ui.activeSyncKeys.has(key)) {
+        ui.activeSyncKeys.delete(key);
+        render();
+      }
     }
   }
 
@@ -1433,14 +1488,14 @@
       });
     });
 
-    // Clicking clickable red cross buttons opens explicit pull/push confirmation preview (never writes without click!)
-    elApp.querySelectorAll("[data-sync-kind]").forEach((btn) => {
-      btn.addEventListener("click", (e) => {
+    // Clicking any actionable red-cross cell directly starts syncing with inline loading state
+    elApp.querySelectorAll("[data-sync-kind]").forEach((el) => {
+      el.addEventListener("click", (e) => {
         e.stopPropagation();
-        openSyncPlanModal(
-          btn.getAttribute("data-sync-kind"),
-          btn.getAttribute("data-sync-id"),
-          btn.getAttribute("data-sync-action") || "push"
+        runDirectSync(
+          el.getAttribute("data-sync-kind"),
+          el.getAttribute("data-sync-id"),
+          el.getAttribute("data-sync-action") || "push"
         );
       });
     });
