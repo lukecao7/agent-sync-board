@@ -1,0 +1,22 @@
+cloud/api/_lib/github-live.mjs
+  h_b7c8ff4913fa1e 15-126,406
+cloud/public/app.js
+  h_b7c8ff4913fa1e 1160
+cloud/tests/cloud.test.mjs
+  h_b7c8ff4913fa1e 17,124-131
+public/app.js
+  h_b7c8ff4913fa1e 1160
+scanner.py
+  h_b7c8ff4913fa1e 370-471,1387,1399-1403,1422
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "4a20677a00bfcd4ce7c7b1f2ac4e94f733fe46e8",
+  "prompts": {},
+  "humans": {
+    "h_b7c8ff4913fa1e": {
+      "author": "lukecao7 <lukecao7@users.noreply.github.com>"
+    }
+  }
+}
