@@ -14,6 +14,7 @@ import {
   buildMergedCloudState,
   classifySkillCategory,
   computeSkillDirHash,
+  formatScheduleHuman,
   loadCloudBoard,
   toShanghaiIso,
 } from "../api/_lib/github-live.mjs";
@@ -120,6 +121,14 @@ test("passcode auth blocks unauthenticated API calls and accepts valid session c
 test("buildMergedCloudState merges Home Mac + Work Mac exclusive skills and Shanghai time", async () => {
   assert.equal(toShanghaiIso("2026-12-08T15:32:00Z"), "2026-12-08T23:32:00+08:00");
   assert.deepEqual(classifySkillCategory("mckinsey-charts", "麦肯锡图表"), ["visual", "视觉与图表"]);
+  assert.equal(formatScheduleHuman("CRON_TZ=Asia/Shanghai 30 10 * * 1-5"), "工作日 10:30");
+  assert.equal(formatScheduleHuman("0 16 * * 1"), "每周一 16:00");
+  assert.equal(formatScheduleHuman("0 9 * * *"), "每天 09:00");
+  assert.equal(formatScheduleHuman("30 10,13,17 * * 1-5"), "工作日 10:30 / 13:30 / 17:30");
+  assert.equal(formatScheduleHuman("0 12 * * 6"), "每周六 12:00");
+  assert.equal(formatScheduleHuman("30 7-13 * * *"), "每天 07:30–13:30 每小时");
+  assert.equal(formatScheduleHuman("*/15 * * * *"), "每 15 分钟");
+  assert.equal(formatScheduleHuman("每周日、周一、周二、周三、周四、周五、周六 23:45"), "每天 23:45");
 
   const mainSkills = new Map([
     [

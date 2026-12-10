@@ -12,6 +12,118 @@ const BUNDLE_CANDIDATES = [
 const CACHE_TTL_MS = 15_000;
 let liveCache = { ts: 0, state: null, details: null };
 
+const CRON_DOW_NAMES = { SUN: 0, MON: 1, TUE: 2, WED: 3, THU: 4, FRI: 5, SAT: 6 };
+const CRON_DOW_CN = { 0: "周日", 1: "周一", 2: "周二", 3: "周三", 4: "周四", 5: "周五", 6: "周六" };
+
+function expandCronDow(field) {
+  if (field === "*" || field === "?") return [0, 1, 2, 3, 4, 5, 6];
+  const days = [];
+  for (const rawSeg of String(field).split(",")) {
+    const seg = rawSeg.trim().toUpperCase();
+    if (!seg || seg.includes("/")) return null;
+    if (seg.includes("-")) {
+      const [a, b] = seg.split("-", 2);
+      const lo = Object.hasOwn(CRON_DOW_NAMES, a) ? CRON_DOW_NAMES[a] : /^\d+$/.test(a) ? Number(a) : -1;
+      const hi = Object.hasOwn(CRON_DOW_NAMES, b) ? CRON_DOW_NAMES[b] : /^\d+$/.test(b) ? Number(b) : -1;
+      if (lo < 0 || hi < 0 || lo > 7 || hi > 7) return null;
+      let cur = lo === 7 ? 0 : lo;
+      while (true) {
+        const norm = cur === 7 ? 0 : cur;
+        if (!days.includes(norm)) days.push(norm);
+        if (cur === hi) break;
+        cur = (cur + 1) % 8;
+        if (days.length > 7) return null;
+      }
+    } else {
+      const val = Object.hasOwn(CRON_DOW_NAMES, seg) ? CRON_DOW_NAMES[seg] : /^\d+$/.test(seg) ? Number(seg) : -1;
+      if (val < 0 || val > 7) return null;
+      const norm = val === 7 ? 0 : val;
+      if (!days.includes(norm)) days.push(norm);
+    }
+  }
+  return days.length ? days : null;
+}
+
+export function formatScheduleHuman(raw) {
+  const txt = String(raw || "").trim();
+  if (!txt) return "—";
+  // Collapse redundant 7-day weekly listing from legacy ledgers
+  const collapsed = txt.replace(/^每(?:周[日一二三四五六]、){6}周[日一二三四五六](?=\s|$)/, "每天");
+  const cleaned = collapsed.replace(/^(?:CRON_TZ|TZ)=\S+\s+/, "").trim();
+  const fields = cleaned.split(/\s+/);
+  if (fields.length !== 5) return collapsed;
+  const [minute, hour, dom, month, dow] = fields;
+  const pad2 = (n) => String(Number(n)).padStart(2, "0");
+
+  if (dom === "*" && month === "*" && dow === "*") {
+    const mStep = minute.match(/^\*\/(\d+)$/);
+    if (mStep && hour === "*") return `每 ${Number(mStep[1])} 分钟`;
+    const hStep = hour.match(/^\*\/(\d+)$/);
+    if (hStep && /^\d+$/.test(minute)) {
+      const n = Number(hStep[1]);
+      const mm = Number(minute);
+      return mm === 0 ? `每 ${n} 小时` : `每 ${n} 小时（:${pad2(mm)}）`;
+    }
+  }
+
+  let dayPrefix = "";
+  if (dom === "*" && month === "*") {
+    const dows = expandCronDow(dow);
+    if (!dows) return cleaned;
+    const dset = new Set(dows);
+    if (dset.size === 7) dayPrefix = "每天";
+    else if (dset.size === 5 && [1, 2, 3, 4, 5].every((d) => dset.has(d))) dayPrefix = "工作日";
+    else if (dset.size === 2 && dset.has(0) && dset.has(6)) dayPrefix = "每周末";
+    else if (dows.length === 1) dayPrefix = `每${CRON_DOW_CN[dows[0]]}`;
+    else {
+      const ordered = [...dset].sort((a, b) => (a === 0 ? 7 : a) - (b === 0 ? 7 : b));
+      dayPrefix = `每${ordered.map((d) => CRON_DOW_CN[d]).join("、")}`;
+    }
+  } else if (month === "*" && /^\d+$/.test(dom) && (dow === "*" || dow === "?")) {
+    dayPrefix = `每月 ${Number(dom)} 日`;
+  } else if (/^\d+$/.test(month) && /^\d+$/.test(dom) && (dow === "*" || dow === "?")) {
+    dayPrefix = `每年 ${Number(month)} 月 ${Number(dom)} 日`;
+  } else {
+    return cleaned;
+  }
+
+  if (hour === "*" && /^\d+$/.test(minute)) {
+    const mm = Number(minute);
+    const tp = mm === 0 ? "每小时整点" : `每小时 :${pad2(mm)}`;
+    return dayPrefix === "每天" ? tp : `${dayPrefix} ${tp}`;
+  }
+
+  const hrRange = hour.match(/^(\d+)-(\d+)(?:\/(\d+))?$/);
+  if (hrRange && /^\d+$/.test(minute)) {
+    const h1 = Number(hrRange[1]);
+    const h2 = Number(hrRange[2]);
+    const step = hrRange[3] ? Number(hrRange[3]) : 1;
+    const mm = Number(minute);
+    if (h1 <= 23 && h2 <= 23 && mm <= 59) {
+      const stepTxt = step === 1 ? "每小时" : `每 ${step} 小时`;
+      return `${dayPrefix} ${pad2(h1)}:${pad2(mm)}–${pad2(h2)}:${pad2(mm)} ${stepTxt}`;
+    }
+  }
+
+  if (/^\d+$/.test(minute) && hour.split(",").every((h) => /^\d+$/.test(h))) {
+    const mm = Number(minute);
+    const hrs = hour.split(",").map(Number);
+    if (mm <= 59 && hrs.every((h) => h <= 23)) {
+      return `${dayPrefix} ${hrs.map((h) => `${pad2(h)}:${pad2(mm)}`).join(" / ")}`;
+    }
+  }
+
+  if (/^\d+$/.test(hour) && minute.split(",").every((m) => /^\d+$/.test(m))) {
+    const hh = Number(hour);
+    const mins = minute.split(",").map(Number);
+    if (hh <= 23 && mins.every((m) => m <= 59)) {
+      return `${dayPrefix} ${mins.map((m) => `${pad2(hh)}:${pad2(m)}`).join(" / ")}`;
+    }
+  }
+
+  return cleaned;
+}
+
 export function toShanghaiIso(input) {
   if (!input) return null;
   const dt = new Date(input);
@@ -291,6 +403,7 @@ export function buildMergedCloudState({
         "Codex",
       status: String(a.status || "ACTIVE").toUpperCase(),
       one_time: Boolean(a.one_time),
+      schedule_human: formatScheduleHuman(a.schedule_human || a.schedule_raw || ""),
       last_run_at: toShanghaiIso(a.last_run_at),
     }));
 

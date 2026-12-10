@@ -1157,7 +1157,7 @@
             <colgroup>
               <col>
               <col style="width: 82px;">
-              <col style="width: 196px;">
+              <col style="width: 212px;">
               <col style="width: 112px;">
               <col style="width: 116px;">
             </colgroup>

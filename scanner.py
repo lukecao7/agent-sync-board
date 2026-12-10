@@ -367,6 +367,108 @@ def compute_skill_hash(skill_dir: Path) -> tuple[str, int, str | None]:
     return hasher.hexdigest(), file_count, ts_to_iso(latest_mtime) if latest_mtime > 0 else None
 
 
+_CRON_DOW_NAMES = {"SUN": 0, "MON": 1, "TUE": 2, "WED": 3, "THU": 4, "FRI": 5, "SAT": 6}
+_CRON_DOW_CN = {0: "周日", 1: "周一", 2: "周二", 3: "周三", 4: "周四", 5: "周五", 6: "周六"}
+
+
+def _expand_cron_dow(field: str) -> list[int] | None:
+    if field in ("*", "?"):
+        return [0, 1, 2, 3, 4, 5, 6]
+    days: list[int] = []
+    for seg in field.split(","):
+        seg = seg.strip().upper()
+        if not seg or "/" in seg:
+            return None
+        if "-" in seg:
+            a, b = seg.split("-", 1)
+            lo = _CRON_DOW_NAMES.get(a, int(a) if a.isdigit() else -1)
+            hi = _CRON_DOW_NAMES.get(b, int(b) if b.isdigit() else -1)
+            if lo < 0 or hi < 0 or lo > 7 or hi > 7:
+                return None
+            cur = 0 if lo == 7 else lo
+            while True:
+                norm = 0 if cur == 7 else cur
+                if norm not in days:
+                    days.append(norm)
+                if cur == hi:
+                    break
+                cur = (cur + 1) % 8
+                if len(days) > 7:
+                    return None
+        else:
+            val = _CRON_DOW_NAMES.get(seg, int(seg) if seg.isdigit() else -1)
+            if val < 0 or val > 7:
+                return None
+            norm = 0 if val == 7 else val
+            if norm not in days:
+                days.append(norm)
+    return days if days else None
+
+
+def parse_cron_human(cron_expr: str | None) -> str:
+    raw = (cron_expr or "").strip()
+    if not raw:
+        return "周期任务"
+    cleaned = re.sub(r"^(?:CRON_TZ|TZ)=\S+\s+", "", raw).strip()
+    fields = cleaned.split()
+    if len(fields) != 5:
+        return cleaned
+    minute, hour, dom, month, dow = fields
+    if dom == "*" and month == "*" and dow == "*":
+        m_step = re.fullmatch(r"\*/(\d+)", minute)
+        if m_step and hour == "*":
+            return f"每 {int(m_step.group(1))} 分钟"
+        h_step = re.fullmatch(r"\*/(\d+)", hour)
+        if h_step and minute.isdigit():
+            n, mm = int(h_step.group(1)), int(minute)
+            return f"每 {n} 小时" if mm == 0 else f"每 {n} 小时（:{mm:02d}）"
+    if dom == "*" and month == "*":
+        dow_days = _expand_cron_dow(dow)
+        if dow_days is None:
+            return cleaned
+        dset = set(dow_days)
+        if len(dset) == 7:
+            day_prefix = "每天"
+        elif dset == {1, 2, 3, 4, 5}:
+            day_prefix = "工作日"
+        elif dset == {0, 6}:
+            day_prefix = "每周末"
+        elif len(dow_days) == 1:
+            day_prefix = f"每{_CRON_DOW_CN[dow_days[0]]}"
+        else:
+            ordered = sorted(dset, key=lambda x: (7 if x == 0 else x))
+            day_prefix = "每" + "、".join(_CRON_DOW_CN[d] for d in ordered)
+    elif month == "*" and dom.isdigit() and dow in ("*", "?"):
+        day_prefix = f"每月 {int(dom)} 日"
+    elif month.isdigit() and dom.isdigit() and dow in ("*", "?"):
+        day_prefix = f"每年 {int(month)} 月 {int(dom)} 日"
+    else:
+        return cleaned
+    if hour == "*" and minute.isdigit():
+        mm = int(minute)
+        tp = "每小时整点" if mm == 0 else f"每小时 :{mm:02d}"
+        return tp if day_prefix == "每天" else f"{day_prefix} {tp}"
+    hr_range = re.fullmatch(r"(\d+)-(\d+)(?:/(\d+))?", hour)
+    if hr_range and minute.isdigit():
+        h1, h2 = int(hr_range.group(1)), int(hr_range.group(2))
+        step = int(hr_range.group(3)) if hr_range.group(3) else 1
+        mm = int(minute)
+        if 0 <= h1 <= 23 and 0 <= h2 <= 23 and 0 <= mm <= 59:
+            step_txt = "每小时" if step == 1 else f"每 {step} 小时"
+            return f"{day_prefix} {h1:02d}:{mm:02d}–{h2:02d}:{mm:02d} {step_txt}"
+    if minute.isdigit() and all(p.isdigit() for p in hour.split(",")):
+        mm = int(minute)
+        hrs = [int(p) for p in hour.split(",")]
+        if 0 <= mm <= 59 and all(0 <= h <= 23 for h in hrs):
+            return f"{day_prefix} " + " / ".join(f"{h:02d}:{mm:02d}" for h in hrs)
+    if hour.isdigit() and all(p.isdigit() for p in minute.split(",")):
+        hh = int(hour)
+        mins = [int(p) for p in minute.split(",")]
+        if 0 <= hh <= 23 and all(0 <= m <= 59 for m in mins):
+            return f"{day_prefix} " + " / ".join(f"{hh:02d}:{m:02d}" for m in mins)
+    return cleaned
+
+
 def parse_rrule_human(rrule: str | None) -> str:
     if not rrule:
         return "未设置周期"
@@ -1282,10 +1384,7 @@ def scan_automations(home: Path, codex_dir: Path) -> list[dict[str, Any]]:
             is_sched = sc.get("builtin") == "schedule"
             cron_expr = str(args_list[0]) if is_sched and args_list else ""
             if is_sched and cron_expr:
-                if "7-13" in cron_expr:
-                    sched_human = "每天 7:30 起巡检"
-                else:
-                    sched_human = cron_expr.replace("CRON_TZ=Asia/Shanghai ", "")
+                sched_human = parse_cron_human(cron_expr)
             else:
                 sched_human = "常驻实时监听"
             enabled = ag_enabled_map.get(sid, True)
@@ -1297,6 +1396,11 @@ def scan_automations(home: Path, codex_dir: Path) -> list[dict[str, Any]]:
                     last_run_at = ts_to_iso(evs[-1].stat().st_mtime)
             ws_uris = ((sc.get("agent_permissions") or {}).get("workspace_uris") or [])
             ag_targets = [mask_path(str(u).replace("file://", ""), home) for u in ws_uris][:2]
+            full_blob = (raw_desc + " " + " ".join(str(x) for x in args_list)).lower()
+            ag_syncs_gh = bool(
+                any(kw in full_blob for kw in ("发布", "git push", "github", "sync-ledger", "sync_daily.py", "publish_ledger"))
+                and not any(neg in full_blob for neg in ("不向 github 推送", "不推送", "仅本地"))
+            )
             items.append(
                 {
                     "id": f"antigravity:{sid}",
@@ -1315,7 +1419,7 @@ def scan_automations(home: Path, codex_dir: Path) -> list[dict[str, Any]]:
                     "category_label": "业务生产与发布",
                     "targets": ag_targets,
                     "repos": [],
-                    "syncs_github": "发布" in raw_desc or "git" in raw_desc.lower(),
+                    "syncs_github": ag_syncs_gh,
                     "last_run_at": last_run_at,
                     "next_run_at": None,
                 }
