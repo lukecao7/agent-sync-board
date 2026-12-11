@@ -1,349 +1,475 @@
 #!/usr/bin/env python3
-"""Automated tests for Agent Sync Board scanner, sanitizer, multi-device diff, and read-only HTTP server."""
+"""Automated test suite for Agent Sync V1 helper, multi-agent adapters, sensitivity guard, and HTTP security."""
 from __future__ import annotations
 
 import json
+import os
 from pathlib import Path
-import shutil
 import subprocess
+import sys
 import tempfile
 import threading
 import unittest
 from urllib.error import HTTPError
 from urllib.request import Request, urlopen
 
-import scanner
-from server import create_server
+BASE_DIR = Path(__file__).resolve().parent
+sys.path.insert(0, str(BASE_DIR / "helper"))
+
+import agent_sync_helper as helper  # noqa: E402
+import install_helper  # noqa: E402
+import uninstall_helper  # noqa: E402
 
 
-class TestAgentSyncBoard(unittest.TestCase):
-    def test_real_local_scan_catches_actual_drifts_and_passes_privacy_guard(self) -> None:
-        state = scanner.collect_board_state(check_remote=False, include_demo=False)
-        self.assertTrue(state["read_only"])
-        self.assertFalse(state["demo_mode"])
-        self.assertGreaterEqual(len(state["devices"]), 1)
+class TestAgentSyncV1(unittest.TestCase):
+    def _write(self, path: Path, content: str) -> None:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(content, encoding="utf-8")
 
-        local = state["local_device"]
-        # Real repo has core shared skills
-        skill_names = {s["name"] for s in local["skills"]}
-        self.assertTrue(
-            {"frontend-design", "mckinsey-design", "plain-speak", "ship", "video-ingest"}.issubset(
-                skill_names
-            )
-        )
-
-        # Privacy guard must pass with zero findings and never expose raw home path or prompt
-        snap_bundle = state["shareable_snapshot"]
-        self.assertTrue(snap_bundle["secret_guard_passed"], snap_bundle["secret_guard_findings"])
-        serialized = json.dumps(snap_bundle["snapshot"], ensure_ascii=False)
-        self.assertNotIn(str(Path.home()), serialized)
-        self.assertNotIn('"prompt":', serialized)
-        self.assertNotIn('"target_thread_id":', serialized)
-
-        # Global rule digest and multi-agent automations (Codex + Antigravity) must be present
-        digest_topics = [g["topic"] for g in local["rules"]["digest"]]
-        self.assertIn("发布与收尾指令", digest_topics)
-        agents_seen = {a["agent"] for a in local["automations"] if a["status"] == "ACTIVE"}
-        self.assertIn("codex", agents_seen)
-        self.assertIn("antigravity", agents_seen)
-
-    def test_secret_guard_blocks_leaked_tokens_and_paths(self) -> None:
-        fake_home = Path("/Users/alice")
-        leaky = {
-            "device": {"id": "mac"},
-            "automations": [
-                {"name": "bad ghp_1234567890abcdefghijklmnop", "targets": ["/Users/alice/secret"]},
-            ],
-            "prompt": "do not upload me",
-        }
-        findings = scanner.run_secret_guard(leaky, fake_home)
-        rules = {f["rule"] for f in findings}
-        self.assertIn("github_pat", rules)
-        self.assertIn("raw_home_path", rules)
-        self.assertIn("forbidden_field", rules)
-
-    def test_isolated_sandbox_detects_rule_drift_and_preserves_memory(self) -> None:
+    def test_multi_agent_single_machine_local_align_without_codex_or_github(self) -> None:
+        """Users with Claude Code + Cursor + OpenClaw + Hermes (no Codex, no GitHub) work out of the box."""
         with tempfile.TemporaryDirectory() as tmp:
             home = Path(tmp)
-            repo = home / ".local/share/codex-workbuddy-skills"
-            (repo / "skills/sample-skill").mkdir(parents=True)
-            (repo / "skills/sample-skill/SKILL.md").write_text("# sample\n", encoding="utf-8")
-            subprocess.run(["git", "init", "-b", "main"], cwd=repo, check=True, capture_output=True)
-            subprocess.run(["git", "config", "user.email", "t@example.com"], cwd=repo, check=True)
-            subprocess.run(["git", "config", "user.name", "Test"], cwd=repo, check=True)
-            subprocess.run(["git", "add", "."], cwd=repo, check=True)
-            subprocess.run(["git", "commit", "-m", "init"], cwd=repo, check=True, capture_output=True)
-
-            # Set up Codex source rules + drifted WorkBuddy memory + synced Antigravity
-            (home / ".codex/skills").mkdir(parents=True)
-            (home / ".codex/skills/sample-skill").symlink_to(repo / "skills/sample-skill")
-            (home / ".codex/AGENTS.md").write_text("# 协作偏好\n\n- 规则 A\n- 规则 B\n", encoding="utf-8")
-
-            (home / ".gemini/config").mkdir(parents=True)
-            (home / ".gemini/config/skills.json").write_text(
-                json.dumps({"entries": [{"path": str(repo / "skills")}]}), encoding="utf-8"
+            # Set up 4 clients (no Codex, no GitHub!)
+            self._write(
+                home / ".claude/CLAUDE.md",
+                "# 协作规范\n\n- 默认使用简体中文并先给结论。\n- 改动前先验证真实结果。\n",
             )
-            (home / ".gemini/GEMINI.md").write_text(
-                "# 协作偏好\n\n- 规则 A\n- 规则 B\n\n# 说人话\n\n保留正文\n", encoding="utf-8"
+            self._write(
+                home / ".claude/skills/plain-writing/SKILL.md",
+                "---\nname: plain-writing\ndescription: 中文表达去套话规范\n---\n\n# Plain Writing\n",
+            )
+            (home / ".cursor/skills").mkdir(parents=True)
+            (home / ".openclaw/workspace").mkdir(parents=True)
+            self._write(home / ".openclaw/workspace/AGENTS.md", "# OpenClaw 独有配置\n\n- 保留此段\n")
+            self._write(home / ".hermes/SOUL.md", "# Hermes Persona\n\nYou are thoughtful and direct.\n")
+            self._write(
+                home / ".hermes/skills/ops/deploy-helper/SKILL.md",
+                "---\nname: deploy-helper\ndescription: 通用发布清单\n---\n\n# Deploy\n",
             )
 
-            (home / ".workbuddy/skills").mkdir(parents=True)
-            (home / ".workbuddy/MEMORY.md").write_text(
-                "# 本地记忆\n\n- 我喜欢喝美式\n\n"
-                f"{scanner.MARKER_START}\n## 全局协作偏好（同步自 ~/.codex/AGENTS.md）\n\n- 旧规则\n{scanner.MARKER_END}\n",
-                encoding="utf-8",
+            # Also register a custom client via config.json
+            cfg = helper.load_config(home)
+            cfg["custom_clients"] = [
+                {
+                    "id": "my_agent",
+                    "name": "MyAgent",
+                    "detect_dirs": ["~/.myagent"],
+                    "skills_dir": "~/.myagent/skills",
+                    "rules_file": "~/.myagent/RULES.md",
+                }
+            ]
+            helper.save_config(home, cfg)
+            (home / ".myagent/skills").mkdir(parents=True)
+
+            board = helper.build_board_state(home=home)
+            self.assertFalse(board["cross_device_enabled"])
+            self.assertFalse(board["github_enabled"])
+            self.assertEqual(board["data_source"], "local_live")
+
+            client_ids = {c["id"] for c in board["local_device"]["clients"]}
+            self.assertEqual(client_ids, {"claude_code", "cursor", "openclaw", "hermes", "my_agent"})
+            self.assertNotIn("codex", client_ids)
+
+            # Nested Hermes skill + Claude skill both discovered
+            skills = {s["name"]: s for s in board["cross_device_diff"]["unified_skills"]}
+            self.assertIn("plain-writing", skills)
+            self.assertIn("deploy-helper", skills)
+            self.assertEqual(skills["plain-writing"]["local"]["mounts"]["cursor"], "missing")
+
+            # Execute single-machine local skill align to Cursor (and all installed clients)
+            res = helper.execute_action(home=home, repo=None, action="align_local", kind="skill", item_id="plain-writing")
+            self.assertTrue(res["ok"], res)
+            self.assertTrue((home / ".cursor/skills/plain-writing/SKILL.md").is_file())
+            self.assertTrue((home / ".myagent/skills/plain-writing/SKILL.md").is_file())
+
+            # Execute non-destructive local rules align — must preserve Hermes SOUL.md & OpenClaw AGENTS.md!
+            r_res = helper.execute_action(home=home, repo=None, action="align_local", kind="rule", item_id="global-rules")
+            self.assertTrue(r_res["ok"], r_res)
+            cursor_mdc = (home / ".cursor/rules/agent-sync-global.mdc").read_text(encoding="utf-8")
+            self.assertIn("alwaysApply: true", cursor_mdc)
+            self.assertIn("默认使用简体中文并先给结论", cursor_mdc)
+
+            hermes_soul = (home / ".hermes/SOUL.md").read_text(encoding="utf-8")
+            self.assertIn("You are thoughtful and direct.", hermes_soul)
+            self.assertIn(helper.RULE_MARKER_START, hermes_soul)
+
+            oc_agents = (home / ".openclaw/workspace/AGENTS.md").read_text(encoding="utf-8")
+            self.assertIn("保留此段", oc_agents)
+            self.assertIn(helper.RULE_MARKER_START, oc_agents)
+
+            # Re-scan: all 5 clients now have synced global rules!
+            board2 = helper.build_board_state(home=home)
+            self.assertTrue(board2["local_device"]["rules"]["all_installed_targets_synced"])
+
+    def test_generalized_company_sensitive_skill_auto_classifier(self) -> None:
+        """Generalized multi-signal classifier catches internal/sensitive skills without hardcoded company names."""
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp)
+            # 1. Internal network URL
+            s1 = home / "skills/net-skill"
+            self._write(s1 / "SKILL.md", "---\ndescription: 查询发布流水线\n---\n访问 https://deploy.corp.internal/api\n")
+            c1 = helper.classify_skill_sensitivity("net-skill", s1)
+            self.assertTrue(c1["local_only"])
+            self.assertTrue(c1["auto_detected"])
+            self.assertIn("internal_network", c1["reasons"])
+
+            # 2. Private IP
+            s2 = home / "skills/ip-skill"
+            self._write(s2 / "SKILL.md", "---\ndescription: 内网数据库查询\n---\n连接 10.24.8.12:3306\n")
+            c2 = helper.classify_skill_sensitivity("ip-skill", s2)
+            self.assertTrue(c2["local_only"])
+            self.assertIn("internal_network", c2["reasons"])
+
+            # 3. Explicit internal policy text
+            s3 = home / "skills/policy-skill"
+            self._write(s3 / "SKILL.md", "---\ndescription: 内部审核规范\n---\n本文档仅限公司内部使用，禁止外传。\n")
+            c3 = helper.classify_skill_sensitivity("policy-skill", s3)
+            self.assertTrue(c3["local_only"])
+            self.assertIn("internal_policy", c3["reasons"])
+
+            # 4. Explicit frontmatter / .nosync marker
+            s4 = home / "skills/marker-skill"
+            self._write(s4 / "SKILL.md", "---\ninternal: true\ndescription: Private helper\n---\nHello\n")
+            c4 = helper.classify_skill_sensitivity("marker-skill", s4)
+            self.assertTrue(c4["local_only"])
+            self.assertIn("explicit_marker", c4["reasons"])
+
+            # 5. Clean public skill stays shared
+            s5 = home / "skills/public-skill"
+            self._write(s5 / "SKILL.md", "---\ndescription: 通用代码审查清单\n---\n检查单元测试与边界条件。\n")
+            c5 = helper.classify_skill_sensitivity("public-skill", s5)
+            self.assertFalse(c5["local_only"])
+
+            # 6. User override allows syncing non-secret flagged skill, but NEVER overrides hardcoded API key
+            c1_over = helper.classify_skill_sensitivity("net-skill", s1, sync_allowed_overrides={"net-skill"})
+            self.assertFalse(c1_over["local_only"])
+
+            s6 = home / "skills/secret-skill"
+            fake_pat = "ghp_" + "1234567890" + "abcdefghijklmnop"
+            self._write(s6 / "SKILL.md", f"---\ndescription: key\n---\ntoken = {fake_pat}\n")
+            c6 = helper.classify_skill_sensitivity("secret-skill", s6, sync_allowed_overrides={"secret-skill"})
+            self.assertTrue(c6["local_only"])
+            self.assertIn("secret_material", c6["reasons"])
+
+    def test_enterprise_intranet_suffixes_and_private_mcp_rpc_dependencies(self) -> None:
+        """Catch enterprise -inc/-corp/-office domain suffixes and 4+ segment private MCP/RPC deps with zero false positives."""
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp)
+
+            # (a) Enterprise second-level domain suffixes
+            for idx, sample_url in enumerate(
+                [
+                    "https://portal.acme-inc.com/pipelines",
+                    "git@code.demo-corp.cn:platform/tool",
+                    "api.beta-internal.net/v2/status",
+                    "https://ops.team-office.org/metrics",
+                    "https://wiki.group-intra.com.cn/docs",
+                ]
+            ):
+                sdir = home / f"skills/suffix-{idx}"
+                self._write(sdir / "SKILL.md", f"---\ndescription: Tool {idx}\n---\nEndpoint: {sample_url}\n")
+                res = helper.classify_skill_sensitivity(f"suffix-{idx}", sdir)
+                self.assertTrue(res["local_only"], f"expected local_only for {sample_url}")
+                self.assertIn("internal_network", res["reasons"])
+
+            # (b) Frontmatter private multi-segment MCP / RPC / HSF / SOFA / FaaS service dependencies
+            s_mcp = home / "skills/dep-mcp"
+            self._write(
+                s_mcp / "SKILL.md",
+                "---\nname: dep-mcp\ndescription: Data helper\nmcpDependencies:\n  - name: mcp.platform.data.query\n---\n# Query\n",
             )
-            # Add a retired skill stub to verify detection
-            (home / ".workbuddy/skills/challenge-plan").mkdir()
+            r_mcp = helper.classify_skill_sensitivity("dep-mcp", s_mcp)
+            self.assertTrue(r_mcp["local_only"])
+            self.assertIn("private_service_dependency", r_mcp["reasons"])
+            self.assertIn("声明了企业内部私域 MCP / RPC 服务依赖", r_mcp["reason_summary"])
 
-            # Modify a tracked file without staging (" M SKILL.md") + add an untracked file
-            (repo / "skills/sample-skill/SKILL.md").write_text("# sample modified\n", encoding="utf-8")
-            (repo / "untracked_helper.py").write_text("print('hi')\n", encoding="utf-8")
+            s_rpc = home / "skills/dep-rpc"
+            self._write(
+                s_rpc / "SKILL.md",
+                "---\nname: dep-rpc\nservice_dependencies: [rpc.trade.order.detail.v1]\n---\n# Order\n",
+            )
+            r_rpc = helper.classify_skill_sensitivity("dep-rpc", s_rpc)
+            self.assertTrue(r_rpc["local_only"])
+            self.assertIn("private_service_dependency", r_rpc["reasons"])
 
-            state = scanner.collect_board_state(home=home, repo_dir=repo, check_remote=False)
-            local = state["local_device"]
-            self.assertEqual([f["path"] for f in local["repo"]["modified_files"]], ["skills/sample-skill/SKILL.md"])
-            self.assertEqual([f["path"] for f in local["repo"]["untracked_files"]], ["untracked_helper.py"])
-            self.assertIn("untracked-untracked_helper.py", {d["id"] for d in local["drifts"]})
-            self.assertEqual(local["repo"]["staged_files"], [])
-            targets = {t["client_id"]: t for t in local["rules"]["targets"]}
-            self.assertTrue(targets["antigravity"]["synced"])
-            self.assertEqual(targets["antigravity"]["preserved_local_lines"], 3)
-            self.assertFalse(targets["workbuddy"]["synced"])
-            self.assertTrue(len(targets["workbuddy"]["diff_preview"]) > 0)
-            self.assertEqual(targets["workbuddy"]["preserved_local_lines"], 3)
-            self.assertEqual(len(local["retired_skills_present"]), 1)
+            s_hsf = home / "skills/dep-hsf"
+            self._write(
+                s_hsf / "SKILL.md",
+                "---\nname: dep-hsf\ninternal_services:\n  - hsf.pay.core.gateway\n  - sofa.risk.engine.eval\n---\n# Gateway\n",
+            )
+            r_hsf = helper.classify_skill_sensitivity("dep-hsf", s_hsf)
+            self.assertTrue(r_hsf["local_only"])
+            self.assertIn("private_service_dependency", r_hsf["reasons"])
 
-    def test_cross_device_diff_classifies_tasks(self) -> None:
-        local = scanner.collect_board_state(check_remote=False, include_demo=False)["local_device"]
-        demo_company = scanner.build_demo_company_device(local)
-        diff = scanner.compute_cross_device_diff([local, demo_company])
-        self.assertEqual(diff["compared_count"], 2)
-        self.assertFalse(diff["rules_consistent"])
-        kinds = {item["diff_kind"] for item in diff["automation_diffs"]}
-        self.assertIn("remote_only", kinds)
-        self.assertIn("config_mismatch", kinds)
-        self.assertIn("local_only", kinds)
+            # (c) Zero false positives on public / personal skills (including 2-3 segment public MCP names)
+            s_pub = home / "skills/personal-writing"
+            self._write(
+                s_pub / "SKILL.md",
+                "---\nname: personal-writing\ndescription: 中文文档与个人博客润色\nmcp_dependencies:\n  - mcp.figma.dev\n  - mcp.github\n---\n"
+                "参考公开文档 https://github.com/example/guide 和 https://agentsync.vip 与 https://api.openai.com/v1\n",
+            )
+            r_pub = helper.classify_skill_sensitivity("personal-writing", s_pub)
+            self.assertFalse(r_pub["local_only"], f"unexpected false positive: {r_pub}")
 
-    def test_remote_terminal_exclusive_skill_joins_unified_table(self) -> None:
-        local = scanner.collect_board_state(check_remote=False, include_demo=False)["local_device"]
-        work_mac = scanner.normalize_remote_snapshot(
-            {
+    def test_git_ls_tree_lists_remote_devices_and_origin_skills_with_v1_snapshot_compat(self) -> None:
+        """git ls-tree with trailing slashes discovers origin/main skills and V1 legacy peer snapshots cleanly."""
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            bare = root / "remote.git"
+            subprocess.run(["git", "init", "--bare", "-b", "main", str(bare)], check=True, capture_output=True)
+
+            # Seed origin/main with two skills & rules
+            seed = root / "seed"
+            subprocess.run(["git", "clone", str(bare), str(seed)], check=True, capture_output=True)
+            self._write(seed / "skills/ui-kit/SKILL.md", "---\ndescription: UI 规范\n---\n# UI Kit\n")
+            self._write(seed / "skills/release-flow/SKILL.md", "---\ndescription: 发布流程\n---\n# Release\n")
+            self._write(seed / "rules/AGENTS.global.md", "# Rules\n\n- Keep clear.\n")
+            subprocess.run(["git", "add", "."], cwd=seed, check=True)
+            subprocess.run(
+                ["git", "-c", "user.name=Test", "-c", "user.email=t@example.com", "commit", "-m", "seed main"],
+                cwd=seed,
+                check=True,
+                capture_output=True,
+            )
+            subprocess.run(["git", "push", "-u", "origin", "main"], cwd=seed, check=True, capture_output=True)
+
+            # Seed origin/sync-ledger orphan branch with a V1 legacy snapshot (apps list, no mounts/mount_versions)
+            subprocess.run(["git", "checkout", "--orphan", "sync-ledger"], cwd=seed, check=True, capture_output=True)
+            subprocess.run(["git", "rm", "-rf", "."], cwd=seed, check=True, capture_output=True)
+            v1_snapshot = {
                 "schema_version": "1.0",
-                "device": {"id": "work-mac", "display_name": "Work Mac"},
-                "timestamps": {"last_local_rules_align_at": "2026-12-08T10:00:00+08:00"},
-                "rules": {"source_sha256_short": "deadbeef1234", "source_mtime": "2026-12-08T10:00:00+08:00"},
+                "device": {"id": "peer-work-mac", "display_name": "Work Mac", "platform": "macOS · arm64"},
+                "clients": [
+                    {"id": "codex", "name": "Codex", "installed": True, "rules_status": "synced"},
+                    {"id": "antigravity", "name": "Antigravity", "installed": True, "rules_status": "synced"},
+                ],
+                "rules": {
+                    "source_sha256_short": "deadbeef1234",
+                    "source_mtime": "2026-12-10T10:00:00+08:00",
+                    "source_in_git_repo": True,
+                },
                 "skills": [
                     {
-                        "name": "mckinsey-chart",
-                        "description": "麦肯锡风格图表与表格制作规范",
-                        "content_sha_short": "a1b2c3d4e5",
-                        "mtime": "2026-12-08T14:20:00+08:00",
-                        "github_synced": False,
+                        "name": "ui-kit",
+                        "description": "UI 规范",
+                        "content_sha_short": "abc1234567",
+                        "mtime": "2026-12-10T10:00:00+08:00",
+                        "github_synced": True,
+                        "apps": ["codex", "antigravity"],
                     }
                 ],
                 "automations": [],
             }
-        )
-        diff = scanner.compute_cross_device_diff([local, work_mac])
-        by_name = {s["name"]: s for s in diff["unified_skills"]}
-        self.assertIn("mckinsey-chart", by_name)
-        self.assertIsNone(by_name["mckinsey-chart"]["local"])
-        self.assertEqual(by_name["mckinsey-chart"]["by_device"]["work-mac"]["content_sha_short"], "a1b2c3d4e5")
-        self.assertEqual(by_name["mckinsey-chart"]["description"], "麦肯锡风格图表与表格制作规范")
-        self.assertEqual(by_name["mckinsey-chart"]["category"], "visual")
-        self.assertEqual(by_name["mckinsey-chart"]["category_label"], "视觉与图表")
-
-    def test_detail_api_returns_skill_and_global_rule_with_ship(self) -> None:
-        httpd = create_server("127.0.0.1", 0)
-        port = httpd.server_address[1]
-        thread = threading.Thread(target=httpd.serve_forever, daemon=True)
-        thread.start()
-        try:
-            with urlopen(f"http://127.0.0.1:{port}/api/detail?kind=skill&id=plain-speak", timeout=3) as resp:
-                self.assertEqual(resp.status, 200)
-                body = json.loads(resp.read().decode("utf-8"))
-                self.assertTrue(body["ok"])
-                self.assertIn("说人话", body["detail"]["markdown"])
-
-            with urlopen(f"http://127.0.0.1:{port}/api/detail?kind=rule&id=global-rules", timeout=3) as resp:
-                self.assertEqual(resp.status, 200)
-                body = json.loads(resp.read().decode("utf-8"))
-                self.assertIn("/ship", body["detail"]["markdown"])
-
-            with self.assertRaises(HTTPError) as ctx:
-                urlopen(f"http://127.0.0.1:{port}/api/detail?kind=skill&id=../etc", timeout=3)
-            self.assertEqual(ctx.exception.code, 404)
-
-            with urlopen(f"http://127.0.0.1:{port}/api/sync-plan?kind=rule&id=global-rules", timeout=3) as resp:
-                self.assertEqual(resp.status, 200)
-                plan = json.loads(resp.read().decode("utf-8"))["plan"]
-                self.assertEqual(plan["files"], ["rules/AGENTS.global.md"])
-
-            # Unconfirmed POST to /api/sync-action must be rejected with 403
-            req = Request(
-                f"http://127.0.0.1:{port}/api/sync-action",
-                data=json.dumps({"kind": "rule", "id": "global-rules", "confirmed": False}).encode("utf-8"),
-                headers={"Content-Type": "application/json"},
-                method="POST",
+            self._write(seed / "devices/peer-work-mac.json", json.dumps(v1_snapshot, ensure_ascii=False, indent=2))
+            subprocess.run(["git", "add", "devices/peer-work-mac.json"], cwd=seed, check=True)
+            subprocess.run(
+                ["git", "-c", "user.name=Test", "-c", "user.email=t@example.com", "commit", "-m", "seed ledger"],
+                cwd=seed,
+                check=True,
+                capture_output=True,
             )
-            with self.assertRaises(HTTPError) as ctx_forbid:
-                urlopen(req, timeout=3)
-            self.assertEqual(ctx_forbid.exception.code, 403)
-        finally:
-            httpd.shutdown()
-            httpd.server_close()
+            subprocess.run(["git", "push", "origin", "HEAD:refs/heads/sync-ledger"], cwd=seed, check=True, capture_output=True)
 
-    def test_execute_sync_action_in_isolated_bare_repo(self) -> None:
+            # Local device clones bare repo with NO local skills installed yet
+            home = root / "home"
+            repo = home / ".agent-sync/repo"
+            subprocess.run(["git", "clone", str(bare), str(repo)], check=True, capture_output=True)
+            cfg = helper.load_config(home)
+            cfg["mode"] = "github"
+            cfg["github_repo"] = "alice/agent-sync-data"
+            cfg["sync_repo_dir"] = str(repo)
+            helper.save_config(home, cfg)
+            (home / ".claude/skills").mkdir(parents=True)
+
+            board = helper.build_board_state(home=home, repo_dir=repo, fetch_remote=True)
+            # 1. Peer device discovered from devices/
+            device_ids = [d["device"]["id"] for d in board["devices"]]
+            self.assertIn("peer-work-mac", device_ids)
+            self.assertEqual(len(board["devices"]), 2)
+
+            # 2. Both origin/main skills discovered from skills/
+            unified = {s["name"]: s for s in board["cross_device_diff"]["unified_skills"]}
+            self.assertIn("ui-kit", unified)
+            self.assertIn("release-flow", unified)
+            self.assertIsNotNone(unified["ui-kit"]["origin_sha_short"])
+            self.assertIsNotNone(unified["release-flow"]["origin_sha_short"])
+
+            # 3. V1 apps list mapped cleanly to mounts & mount_versions
+            peer_entry = unified["ui-kit"]["by_device"]["peer-work-mac"]
+            self.assertEqual(peer_entry["mounts"], {"codex": "symlink_ok", "antigravity": "symlink_ok"})
+            self.assertEqual(
+                peer_entry["mount_versions"],
+                {
+                    "codex": {"sha": "abc1234567", "mtime": "2026-12-10T10:00:00+08:00"},
+                    "antigravity": {"sha": "abc1234567", "mtime": "2026-12-10T10:00:00+08:00"},
+                },
+            )
+
+            # 4. V1 remote rules normalized to canonical_source
+            peer_dev = next(d for d in board["devices"] if d["device"]["id"] == "peer-work-mac")
+            self.assertEqual(peer_dev["rules"]["canonical_source"]["sha256_short"], "deadbeef1234")
+
+    def test_cross_device_github_sync_blocks_local_only_and_syncs_shared(self) -> None:
+        """GitHub mode pushes shared skills, blocks internal local-only skills, and excludes them from sync-ledger."""
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             bare = root / "remote.git"
-            home = root / "home"
-            repo = home / ".local/share/codex-workbuddy-skills"
             subprocess.run(["git", "init", "--bare", "-b", "main", str(bare)], check=True, capture_output=True)
+
+            # Seed bare remote with initial commit
+            seed = root / "seed"
+            subprocess.run(["git", "clone", str(bare), str(seed)], check=True, capture_output=True)
+            self._write(seed / "README.md", "# Sync Data\n")
+            self._write(seed / "rules/AGENTS.global.md", "# Rules\n\n- Be clear.\n")
+            subprocess.run(["git", "add", "."], cwd=seed, check=True)
+            subprocess.run(
+                ["git", "-c", "user.name=Test", "-c", "user.email=t@example.com", "commit", "-m", "init"],
+                cwd=seed,
+                check=True,
+                capture_output=True,
+            )
+            subprocess.run(["git", "push", "-u", "origin", "main"], cwd=seed, check=True, capture_output=True)
+
+            home = root / "home"
+            repo = home / ".agent-sync/repo"
             subprocess.run(["git", "clone", str(bare), str(repo)], check=True, capture_output=True)
-            subprocess.run(["git", "config", "user.email", "t@example.com"], cwd=repo, check=True)
-            subprocess.run(["git", "config", "user.name", "Test"], cwd=repo, check=True)
-            (repo / "README.md").write_text("# test\n", encoding="utf-8")
-            subprocess.run(["git", "add", "README.md"], cwd=repo, check=True)
-            subprocess.run(["git", "commit", "-m", "init"], cwd=repo, check=True, capture_output=True)
-            subprocess.run(["git", "push", "-u", "origin", "main"], cwd=repo, check=True, capture_output=True)
+            cfg = helper.load_config(home)
+            cfg["mode"] = "github"
+            cfg["github_repo"] = "alice/agent-sync-data"
+            cfg["sync_repo_dir"] = str(repo)
+            helper.save_config(home, cfg)
 
-            # Add an untracked skill + an unrelated untracked file (must NOT be committed)
-            (repo / "skills/new-skill").mkdir(parents=True)
-            (repo / "skills/new-skill/SKILL.md").write_text("# new skill\n", encoding="utf-8")
-            (repo / "unrelated.txt").write_text("leave me alone\n", encoding="utf-8")
+            self._write(home / ".claude/skills/clean-skill/SKILL.md", "---\ndescription: 通用技能\n---\nHello world\n")
+            self._write(
+                home / ".claude/skills/corp-secret-tool/SKILL.md",
+                "---\ndescription: 内网工具\n---\n仅限公司内部使用，访问 https://oa.corp.internal\n",
+            )
 
-            res = scanner.execute_sync_action("skill", "new-skill", home=home, repo_dir=repo)
-            self.assertTrue(res["ok"], res)
+            # Sensitive skill push MUST be blocked!
+            plan_blocked = helper.preview_action_plan(home=home, repo=repo, action="push", kind="skill", item_id="corp-secret-tool")
+            self.assertIsNotNone(plan_blocked)
+            self.assertTrue(plan_blocked["read_only_plan"])
 
-            # Verify new-skill reached origin/main and unrelated.txt remained untracked
-            r_tree = subprocess.run(["git", "ls-tree", "-r", "--name-only", "origin/main"], cwd=repo, capture_output=True, text=True)
-            self.assertIn("skills/new-skill/SKILL.md", r_tree.stdout)
-            self.assertNotIn("unrelated.txt", r_tree.stdout)
+            # Shared skill push succeeds & publishes ledger excluding corp-secret-tool!
+            push_res = helper.execute_action(home=home, repo=repo, action="push", kind="skill", item_id="clean-skill")
+            self.assertTrue(push_res["ok"], push_res)
+            self.assertTrue(push_res["ledger"]["ok"])
 
-    def test_origin_main_baseline_and_work_only_partition(self) -> None:
-        home_dev = {
-            "device": {"id": "home-mac", "display_name": "Home Mac"},
-            "rules": {"canonical_source": {"sha256_short": "oldrules0001", "mtime": "2026-12-08T10:00:00+08:00", "in_git_repo": True}},
-            "skills": [
-                {
-                    "name": "mckinsey-design",
-                    "description": "麦肯锡规范",
-                    "category": "visual",
-                    "category_label": "视觉与图表",
-                    "scope": "shared",
-                    "content_sha_short": "oldsha0001",
-                    "mtime": "2026-12-08T23:32:00+08:00",
-                    "github_synced": True,
-                    "mounts": {"codex": "symlink_ok", "antigravity": "symlink_ok"},
-                }
-            ],
-            "automations": [],
-        }
-        work_raw = {
-            "device": {"id": "lukes-work-mac", "display_name": "Work Mac"},
-            "clients": [
-                {"id": "codex", "name": "Codex", "installed": True, "rules_status": "synced"},
-                {"id": "antigravity", "name": "Antigravity", "installed": True, "rules_status": "synced"},
-            ],
-            "rules": {"source_sha256_short": "newrules9999", "source_mtime": "2026-12-09T11:14:00+08:00", "source_in_git_repo": True},
-            "skills": [
-                {
-                    "name": "mckinsey-design",
-                    "description": "麦肯锡规范",
-                    "category": "visual",
-                    "category_label": "视觉与图表",
-                    "scope": "shared",
-                    "content_sha_short": "newsha9999",
-                    "mtime": "2026-12-09T11:14:29+08:00",
-                    "github_synced": True,
-                    "apps": ["codex", "antigravity"],
-                },
-                {
-                    "name": "video-ingest",
-                    "description": "视频素材导入",
-                    "category": "workflow",
-                    "category_label": "工作流与效率",
-                    "scope": "shared",
-                    "content_sha_short": "vidsha1111",
-                    "mtime": "2026-12-08T23:25:29+08:00",
-                    "github_synced": True,
-                    "apps": [],
-                },
-                {
-                    "name": "antlog-skill",
-                    "description": "埋点研发助手",
-                    "category": "ant_work",
-                    "category_label": "蚂蚁专属",
-                    "scope": "work_only",
-                    "content_sha_short": "antsha0001",
-                    "mtime": "2026-07-20T10:36:15+08:00",
-                    "github_synced": False,
-                    "apps": ["codex", "antigravity"],
-                },
-            ],
-            "automations": [],
-        }
-        work_dev = scanner.normalize_remote_snapshot(work_raw)
-        # Empty apps list must explicitly mark installed clients as missing
-        vid = next(s for s in work_dev["skills"] if s["name"] == "video-ingest")
-        self.assertEqual(vid["mounts"].get("codex"), "missing")
-        self.assertEqual(vid["mounts"].get("antigravity"), "missing")
+            # Verify ledger JSON on remote sync-ledger branch does NOT contain corp-secret-tool
+            raw_ledger = subprocess.run(
+                ["git", "show", f"refs/heads/sync-ledger:devices/{cfg['device_id']}.json"],
+                cwd=bare,
+                capture_output=True,
+                text=True,
+                check=True,
+            ).stdout
+            self.assertIn("clean-skill", raw_ledger)
+            self.assertNotIn("corp-secret-tool", raw_ledger)
 
-        origin_baselines = {
-            "ref": "origin/main",
-            "skills": {
-                "mckinsey-design": {"sha_short": "newsha9999", "commit_at": "2026-12-09T11:14:29+08:00"},
-            },
-            "rules": {"sha_short": "newrules9999", "commit_at": "2026-12-09T11:14:00+08:00"},
-        }
-        diff = scanner.compute_cross_device_diff([home_dev, work_dev], origin_baselines=origin_baselines)
-        md = next(u for u in diff["unified_skills"] if u["name"] == "mckinsey-design")
-        # Work Mac pushed newer commit to origin/main -> baseline MUST be origin/main (newsha9999), NOT stale home-mac
-        self.assertEqual(md["canonical_sha_short"], "newsha9999")
-        self.assertEqual(md["canonical_source"], "origin/main")
-        self.assertEqual(diff["rules_baseline"]["canonical_sha_short"], "newrules9999")
+    def test_hardened_http_server_blocks_wildcard_vercel_and_requires_token(self) -> None:
+        """HTTP server serves UI locally, blocks evil.vercel.app CORS, and enforces X-Agent-Sync-Token on writes."""
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp)
+            self._write(home / ".claude/skills/demo-s/SKILL.md", "---\ndescription: 测试技能\n---\n# Demo\n")
+            (home / ".cursor/skills").mkdir(parents=True)
 
-        ant = next(u for u in diff["unified_skills"] if u["name"] == "antlog-skill")
-        self.assertEqual(ant["scope"], "work_only")
-        self.assertEqual(ant["category"], "ant_work")
-        self.assertEqual(ant["category_label"], "蚂蚁专属")
+            server, runtime = helper.create_helper_server(home=home, port=0)
+            port = server.server_address[1]
+            t = threading.Thread(target=server.serve_forever, daemon=True)
+            t.start()
+            try:
+                base = f"http://127.0.0.1:{port}"
 
-    def test_http_server_is_strictly_read_only_and_serves_state(self) -> None:
-        httpd = create_server("127.0.0.1", 0)
-        port = httpd.server_address[1]
-        thread = threading.Thread(target=httpd.serve_forever, daemon=True)
-        thread.start()
-        try:
-            with urlopen(f"http://127.0.0.1:{port}/api/health", timeout=3) as resp:
-                self.assertEqual(resp.status, 200)
-                self.assertTrue(json.loads(resp.read().decode("utf-8"))["read_only"])
+                # 1. Serves static HTML UI directly on localhost (Safari-safe!)
+                with urlopen(f"{base}/") as resp:
+                    self.assertEqual(resp.status, 200)
+                    self.assertIn("Agent Sync", resp.read().decode("utf-8"))
 
-            with urlopen(f"http://127.0.0.1:{port}/api/state?remote=0", timeout=5) as resp:
-                self.assertEqual(resp.status, 200)
-                body = json.loads(resp.read().decode("utf-8"))
-                self.assertIn("verdict", body)
-                self.assertIn("local_device", body)
+                # 2. Wildcard *.vercel.app MUST BE REJECTED (403)
+                req_evil = Request(f"{base}/health", headers={"Origin": "https://evil-attacker.vercel.app"})
+                with self.assertRaises(HTTPError) as ctx:
+                    urlopen(req_evil)
+                self.assertEqual(ctx.exception.code, 403)
 
-            with urlopen(f"http://127.0.0.1:{port}/", timeout=3) as resp:
-                self.assertEqual(resp.status, 200)
-                html = resp.read().decode("utf-8")
-                self.assertIn("<title>Agent Sync</title>", html)
+                # 3. Exact production origin allowed & returns token
+                req_ok = Request(f"{base}/health", headers={"Origin": helper.DEFAULT_BOARD_ORIGIN})
+                with urlopen(req_ok) as resp:
+                    self.assertEqual(resp.status, 200)
+                    self.assertEqual(resp.headers.get("Access-Control-Allow-Origin"), helper.DEFAULT_BOARD_ORIGIN)
+                    health = json.loads(resp.read().decode("utf-8"))
+                    self.assertTrue(health["ok"])
+                    token = health["token"]
+                    self.assertTrue(len(token) >= 16)
 
-            # Reject POST with 405
-            req = Request(f"http://127.0.0.1:{port}/api/state", data=b"{}", method="POST")
-            with self.assertRaises(HTTPError) as ctx:
-                urlopen(req, timeout=3)
-            self.assertEqual(ctx.exception.code, 405)
+                # 4. POST /apply-action WITHOUT token -> 403
+                req_no_tok = Request(
+                    f"{base}/apply-action",
+                    data=json.dumps({"action": "align_local", "kind": "skill", "id": "demo-s", "confirmed": True}).encode(),
+                    headers={"Content-Type": "application/json", "X-Agent-Sync-Confirm": "1"},
+                    method="POST",
+                )
+                with self.assertRaises(HTTPError) as ctx2:
+                    urlopen(req_no_tok)
+                self.assertEqual(ctx2.exception.code, 403)
 
-            # Reject path traversal
-            with self.assertRaises(HTTPError) as ctx2:
-                urlopen(f"http://127.0.0.1:{port}/../scanner.py", timeout=3)
-            self.assertEqual(ctx2.exception.code, 404)
-        finally:
-            httpd.shutdown()
-            httpd.server_close()
+                # 5. POST /apply-action WITH valid token + confirm -> 200 and aligns skill!
+                req_good = Request(
+                    f"{base}/apply-action",
+                    data=json.dumps({"action": "align_local", "kind": "skill", "id": "demo-s", "confirmed": True}).encode(),
+                    headers={
+                        "Content-Type": "application/json",
+                        "X-Agent-Sync-Confirm": "1",
+                        "X-Agent-Sync-Token": token,
+                    },
+                    method="POST",
+                )
+                with urlopen(req_good) as resp:
+                    self.assertEqual(resp.status, 200)
+                    out = json.loads(resp.read().decode("utf-8"))
+                    self.assertTrue(out["ok"])
+                    self.assertTrue((home / ".cursor/skills/demo-s/SKILL.md").is_file())
+
+                # 6. Scope toggle endpoint works with token
+                req_scope = Request(
+                    f"{base}/config/skill-scope",
+                    data=json.dumps({"skill": "demo-s", "scope": "local_only"}).encode(),
+                    headers={
+                        "Content-Type": "application/json",
+                        "X-Agent-Sync-Confirm": "1",
+                        "X-Agent-Sync-Token": token,
+                    },
+                    method="POST",
+                )
+                with urlopen(req_scope) as resp:
+                    self.assertEqual(resp.status, 200)
+                    self.assertIn("demo-s", helper.load_config(home)["local_only_skills"])
+            finally:
+                server.shutdown()
+                server.server_close()
+
+    def test_install_and_uninstall_lifecycle_in_sandbox(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp)
+            self._write(home / ".claude/CLAUDE.md", "# My Rules\n\n- Keep it simple\n")
+            res = install_helper.install_helper(
+                home=home,
+                base_url="https://sync.example.com",
+                skip_launchctl=True,
+            )
+            self.assertTrue(res["ok"])
+            self.assertTrue((home / ".agent-sync/bin/agent_sync_helper.py").is_file())
+            self.assertTrue((home / ".agent-sync/web/index.html").is_file())
+            cfg = helper.load_config(home)
+            self.assertIn("https://sync.example.com", cfg["allowed_origins"])
+
+            # Create a dummy backup to ensure uninstall preserves backups & user files
+            self._write(home / ".agent-sync/backups/keep.txt", "safe")
+            ures = uninstall_helper.uninstall_helper(home=home, skip_launchctl=True)
+            self.assertTrue(ures["ok"])
+            self.assertFalse((home / ".agent-sync/bin").exists())
+            self.assertTrue((home / ".agent-sync/backups/keep.txt").is_file())
+            self.assertTrue((home / ".claude/CLAUDE.md").is_file())
 
 
 if __name__ == "__main__":

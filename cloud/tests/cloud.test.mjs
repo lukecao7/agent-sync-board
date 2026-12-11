@@ -1,25 +1,14 @@
 import assert from "node:assert/strict";
+import fs from "node:fs";
+import path from "node:path";
 import test from "node:test";
 
-import {
-  clearSessionCookie,
-  isAuthenticated,
-  isAuthEnabled,
-  issueSessionCookie,
-  signSessionToken,
-  verifyPasscode,
-  verifySessionToken,
-} from "../api/_lib/auth.mjs";
-import {
-  buildMergedCloudState,
-  classifySkillCategory,
-  computeSkillDirHash,
-  loadCloudBoard,
-  toShanghaiIso,
-} from "../api/_lib/github-live.mjs";
+import { clearSessionCookie, isAuthenticated, isAuthEnabled, signSessionToken, verifyPasscode, verifySessionToken } from "../api/_lib/auth.mjs";
+import { buildMergedCloudState, classifySkillCategory, computeSkillDirHash, toShanghaiIso } from "../api/_lib/github-live.mjs";
 import stateHandler from "../api/state.mjs";
 import detailHandler from "../api/detail.mjs";
 import authHandler from "../api/auth.mjs";
+import feedbackHandler, { buildFeishuPayload, buildGitHubIssuePayload, deliverFeedback, resetRateLimiterForTests } from "../api/feedback.mjs";
 
 function mockRes() {
   const headers = {};
@@ -39,71 +28,71 @@ function mockRes() {
   };
 }
 
-test("passcode auth blocks unauthenticated API calls and accepts valid session cookie", async () => {
+test("public V1 defaults to zero-login interactive demo with dynamic request origin", async () => {
+  const prevPass = process.env.BOARD_PASSCODE;
+  const prevToken = process.env.GITHUB_READ_TOKEN;
+  const prevRepo = process.env.GITHUB_REPO;
+  try {
+    delete process.env.BOARD_PASSCODE;
+    delete process.env.GITHUB_READ_TOKEN;
+    delete process.env.GITHUB_REPO;
+
+    const rState = mockRes();
+    await stateHandler(
+      { method: "GET", url: "/api/state", headers: { host: "sync.example.com", "x-forwarded-proto": "https" } },
+      rState
+    );
+    assert.equal(rState.statusCode, 200);
+    const payload = rState.json();
+    assert.equal(payload.is_demo, true);
+    assert.equal(payload.auth_enabled, false);
+    assert.equal(payload.board_origin, "https://sync.example.com");
+    assert.ok(payload.prompts.install_single.includes("https://sync.example.com/install/install.py"));
+
+    const localOnlyDemo = payload.cross_device_diff.unified_skills.find((s) => s.scope === "local_only");
+    assert.ok(localOnlyDemo, "demo must showcase automatic local-only sensitive skill protection");
+    assert.equal(localOnlyDemo.sensitivity.auto_detected, true);
+
+    const rDetail = mockRes();
+    await detailHandler(
+      { method: "GET", url: "/api/detail?kind=skill&id=internal-deploy-helper", headers: { host: "sync.example.com" } },
+      rDetail
+    );
+    assert.equal(rDetail.statusCode, 200);
+    assert.equal(rDetail.json().detail.scope, "local_only");
+  } finally {
+    if (prevPass !== undefined) process.env.BOARD_PASSCODE = prevPass;
+    if (prevToken !== undefined) process.env.GITHUB_READ_TOKEN = prevToken;
+    if (prevRepo !== undefined) process.env.GITHUB_REPO = prevRepo;
+  }
+});
+
+test("optional passcode auth still protects private self-hosted deployments", async () => {
   const prevPass = process.env.BOARD_PASSCODE;
   const prevSecret = process.env.SESSION_SECRET;
-  const prevToken = process.env.GITHUB_READ_TOKEN;
   try {
     process.env.BOARD_PASSCODE = "test-pass-9876";
     process.env.SESSION_SECRET = "unit-test-secret";
-    delete process.env.GITHUB_READ_TOKEN;
 
     assert.equal(isAuthEnabled(), true);
     assert.equal(verifyPasscode("wrong"), false);
     assert.equal(verifyPasscode("test-pass-9876"), true);
 
-    // 1. Unauthenticated /api/state -> 401
     const r1 = mockRes();
     await stateHandler({ method: "GET", url: "/api/state", headers: {} }, r1);
     assert.equal(r1.statusCode, 401);
-    assert.equal(r1.json().auth_required, true);
 
-    // 2. Unauthenticated /api/detail -> 401
-    const r2 = mockRes();
-    await detailHandler({ method: "GET", url: "/api/detail?kind=skill&id=mckinsey-design", headers: {} }, r2);
-    assert.equal(r2.statusCode, 401);
-
-    // 3. Wrong passcode login -> 401
-    const rBad = mockRes();
-    await authHandler({ method: "POST", headers: {}, body: { passcode: "nope" } }, rBad);
-    assert.equal(rBad.statusCode, 401);
-
-    // 4. Valid passcode login -> 200 + HttpOnly cookie
     const rLogin = mockRes();
     await authHandler({ method: "POST", headers: {}, body: { passcode: "test-pass-9876" } }, rLogin);
     assert.equal(rLogin.statusCode, 200);
-    const cookieHeader = rLogin.headers["set-cookie"];
-    assert.ok(cookieHeader && cookieHeader.includes("agent_sync_session="));
-    assert.ok(cookieHeader.includes("HttpOnly"));
-
-    const cookiePair = cookieHeader.split(";")[0];
-
-    // 5. Tampered cookie rejected
+    const cookiePair = rLogin.headers["set-cookie"].split(";")[0];
     assert.equal(verifySessionToken(signSessionToken() + "x"), false);
     assert.equal(isAuthenticated({ headers: { cookie: `${cookiePair}tampered` } }), false);
 
-    // 6. Valid cookie unlocks /api/state and /api/detail
     const rState = mockRes();
     await stateHandler({ method: "GET", url: "/api/state", headers: { cookie: cookiePair } }, rState);
     assert.equal(rState.statusCode, 200);
-    const payload = rState.json();
-    assert.equal(payload.runtime_mode, "cloud");
-    assert.equal(payload.auth_enabled, true);
-    assert.ok(Array.isArray(payload.cross_device_diff.unified_skills));
-    const sharedSkills = payload.cross_device_diff.unified_skills.filter(
-      (s) => s.scope !== "work_only" && s.category !== "ant_work" && s.category_label !== "蚂蚁专属"
-    );
-    assert.equal(sharedSkills.length, 5);
 
-    const rDetail = mockRes();
-    await detailHandler(
-      { method: "GET", url: "/api/detail?kind=skill&id=mckinsey-design", headers: { cookie: cookiePair } },
-      rDetail
-    );
-    assert.equal(rDetail.statusCode, 200);
-    assert.equal(rDetail.json().detail.title, "mckinsey-design");
-
-    // 7. Logout clears cookie
     const rOut = mockRes();
     clearSessionCookie({ headers: {} }, rOut);
     assert.ok(rOut.headers["set-cookie"].includes("Max-Age=0"));
@@ -112,294 +101,196 @@ test("passcode auth blocks unauthenticated API calls and accepts valid session c
     else process.env.BOARD_PASSCODE = prevPass;
     if (prevSecret === undefined) delete process.env.SESSION_SECRET;
     else process.env.SESSION_SECRET = prevSecret;
-    if (prevToken === undefined) delete process.env.GITHUB_READ_TOKEN;
-    else process.env.GITHUB_READ_TOKEN = prevToken;
   }
 });
 
-test("buildMergedCloudState merges Home Mac + Work Mac exclusive skills and Shanghai time", async () => {
+test("buildMergedCloudState merges multi-device skills and respects local_only without company hardcoding", () => {
   assert.equal(toShanghaiIso("2026-12-08T15:32:00Z"), "2026-12-08T23:32:00+08:00");
-  assert.deepEqual(classifySkillCategory("mckinsey-charts", "麦肯锡图表"), ["visual", "视觉与图表"]);
+  assert.deepEqual(classifySkillCategory("ui-chart-kit", "数据看板图表"), ["visual", "视觉与设计"]);
+
+  const h1 = computeSkillDirHash([
+    { rel: "assets/a.html", buf: Buffer.from("<html/>") },
+    { rel: "SKILL.md", buf: Buffer.from("# skill") },
+  ]);
+  const h2 = computeSkillDirHash([
+    { rel: "SKILL.md", buf: Buffer.from("# skill") },
+    { rel: "assets/a.html", buf: Buffer.from("<html/>") },
+  ]);
+  assert.equal(h1, h2);
 
   const mainSkills = new Map([
     [
-      "mckinsey-design",
+      "ui-design",
       {
-        name: "mckinsey-design",
-        description: "麦肯锡规范",
+        name: "ui-design",
+        description: "设计规范",
         category: "visual",
-        category_label: "视觉与图表",
-        github_at: "2026-12-08T23:32:00+08:00",
+        category_label: "视觉与设计",
+        github_at: "2026-12-10T09:00:00+08:00",
         content_sha_short: "aaaa111122",
       },
     ],
   ]);
 
   const merged = buildMergedCloudState({
-    repoName: "example/repo",
-    mainCommit: { sha: "8f50745", at: "2026-12-08T23:32:00+08:00" },
+    repoName: "alice/agent-sync-data",
+    mainCommit: { sha: "abc1234", at: "2026-12-10T09:00:00+08:00" },
     mainSkills,
-    mainRulesMd: "- 默认用简体中文并沿用 plain-speak 规范\n- 执行请求持续完成\n",
-    mainRulesAt: "2026-12-08T23:30:00+08:00",
+    mainRulesMd: "- 默认简洁中文\n",
+    mainRulesAt: "2026-12-10T08:00:00+08:00",
     ledgerDevices: [
       {
-        device: { id: "work-mac", display_name: "Work Mac", platform: "macOS" },
-        rules: { source_sha256_short: "1234567890ab", apps: { codex: true, antigravity: true } },
+        device: { id: "home-mac", display_name: "Personal Mac" },
+        clients: [{ id: "claude_code", name: "Claude Code", installed: true, rules_status: "synced" }],
         skills: [
           {
-            name: "mckinsey-charts",
-            description: "公司电脑麦肯锡图表",
-            content_sha_short: "bbbb222233",
-            mtime: "2026-12-08T16:00:00Z",
-            github_synced: false,
-            apps: ["codex", "antigravity"],
-          },
-        ],
-        automations: [
-          {
-            id: "work-sync",
-            agent: "codex",
-            short_name: "同步公司技能",
-            short_desc: "每天同步工作电脑配置",
-            status: "ACTIVE",
-            schedule_human: "每天 09:00",
-          },
-        ],
-      },
-      {
-        device: { id: "lukedemacbook-air", display_name: "Luke的MacBook Air", platform: "macOS" },
-        clients: [
-          { id: "codex", name: "Codex", installed: true, rules_status: "synced" },
-          { id: "antigravity", name: "Antigravity", installed: true, rules_status: "synced" },
-        ],
-        rules: { source_sha256_short: "1234567890ab", all_installed_targets_synced: true },
-        skills: [
-          {
-            name: "mckinsey-design",
-            description: "麦肯锡规范",
+            name: "ui-design",
             content_sha_short: "aaaa111122",
-            mtime: "2026-12-08T15:32:00Z",
+            mtime: "2026-12-10T09:00:00+08:00",
             github_synced: true,
-            apps: ["codex", "antigravity"],
-          },
-        ],
-        automations: [],
-      },
-    ],
-    fallbackBundle: null,
-  });
-
-  // Home Mac sorted first, Work Mac second
-  assert.equal(merged.devices.length, 2);
-  assert.equal(merged.devices[0].device.short_label, "Home Mac");
-  assert.equal(merged.devices[1].device.short_label, "Work Mac");
-  // Unified skills contains both shared and Work Mac exclusive skill
-  const names = merged.cross_device_diff.unified_skills.map((s) => s.name);
-  assert.deepEqual(names, ["mckinsey-charts", "mckinsey-design"]);
-  const chartSkill = merged.cross_device_diff.unified_skills.find((s) => s.name === "mckinsey-charts");
-  assert.equal(chartSkill.github_synced, false);
-  assert.equal(chartSkill.by_device["work-mac"].mtime, "2026-12-09T00:00:00+08:00");
-  // Automation diff uses `presence` map expected by app.js
-  assert.equal(merged.cross_device_diff.automation_diffs[0].presence["work-mac"].status, "ACTIVE");
-
-  // Also test origin/main baseline wins over stale Home Mac & work_only skills stay tagged
-  const staleHomeMerged = buildMergedCloudState({
-    repoName: "example/repo",
-    mainCommit: { sha: "8716c2f", at: "2026-12-09T11:14:29+08:00" },
-    mainSkills: new Map([
-      [
-        "mckinsey-design",
-        {
-          name: "mckinsey-design",
-          description: "麦肯锡规范",
-          category: "visual",
-          category_label: "视觉与图表",
-          github_at: "2026-12-09T11:14:29+08:00",
-          content_sha_short: "97dde2a8de",
-        },
-      ],
-    ]),
-    mainRulesMd: "- 最新远端规则\n",
-    mainRulesAt: "2026-12-09T11:14:00+08:00",
-    ledgerDevices: [
-      {
-        device: { id: "lukedemacbook-air", display_name: "Home Mac", platform: "macOS" },
-        clients: [{ id: "codex", name: "Codex", installed: true, rules_status: "synced" }],
-        rules: { source_sha256_short: "oldrules1234", source_mtime: "2026-12-08T20:00:00+08:00", source_in_git_repo: true },
-        skills: [
-          {
-            name: "mckinsey-design",
-            content_sha_short: "oldsha0000",
-            mtime: "2026-12-08T23:32:00+08:00",
-            github_synced: true,
-            apps: ["codex"],
+            mounts: { claude_code: "symlink_ok" },
           },
         ],
         automations: [],
       },
       {
-        device: { id: "lukes-work-mac", display_name: "Work Mac", platform: "macOS" },
-        clients: [{ id: "codex", name: "Codex", installed: true, rules_status: "synced" }],
-        rules: { source_sha256_short: "newrules5678", source_mtime: "2026-12-09T11:14:00+08:00", source_in_git_repo: true },
+        device: { id: "work-mac", display_name: "Work Mac" },
+        clients: [{ id: "cursor", name: "Cursor", installed: true, rules_status: "synced" }],
         skills: [
           {
-            name: "mckinsey-design",
-            content_sha_short: "97dde2a8de",
-            mtime: "2026-12-09T11:14:29+08:00",
-            github_synced: true,
-            apps: ["codex"],
-          },
-          {
-            name: "antlog-skill",
-            description: "埋点助手",
-            category: "ant_work",
-            category_label: "蚂蚁专属",
-            scope: "work_only",
-            content_sha_short: "e5ecefa6f2",
-            mtime: "2026-07-20T10:36:15+08:00",
+            name: "internal-ops",
+            description: "内部运维助手",
+            scope: "local_only",
+            sensitivity: { local_only: true, auto_detected: true, reasons: ["internal_network"], reason_summary: "包含内网域名" },
+            content_sha_short: "bbbb222233",
+            mtime: "2026-12-10T10:00:00+08:00",
             github_synced: false,
-            apps: ["codex"],
+            mounts: { cursor: "symlink_ok" },
           },
         ],
         automations: [],
       },
     ],
-    fallbackBundle: null,
   });
 
-  const mdBaseline = staleHomeMerged.cross_device_diff.unified_skills.find((s) => s.name === "mckinsey-design");
-  assert.equal(mdBaseline.canonical_sha_short, "97dde2a8de");
-  assert.equal(mdBaseline.canonical_source, "origin/main");
-  const antOnly = staleHomeMerged.cross_device_diff.unified_skills.find((s) => s.name === "antlog-skill");
-  assert.equal(antOnly.scope, "work_only");
-  assert.equal(antOnly.category, "ant_work");
-  assert.equal(antOnly.category_label, "蚂蚁专属");
-
-  // Verify multi-file hash matches Python's codepoint Path.parts sort (SKILL.md before assets/template.html)
-  const h1 = computeSkillDirHash([
-    { rel: "assets/template.html", buf: Buffer.from("<html/>") },
-    { rel: "SKILL.md", buf: Buffer.from("# skill") },
-  ]);
-  const h2 = computeSkillDirHash([
-    { rel: "SKILL.md", buf: Buffer.from("# skill") },
-    { rel: "assets/template.html", buf: Buffer.from("<html/>") },
-  ]);
-  assert.equal(h1, h2);
-  // Specifically ensure SKILL.md hashed before assets/template.html (ASCII 'S' < 'a')
-  const cryptoMod = await import("node:crypto");
-  const expectedH = cryptoMod.default
-    .createHash("sha256")
-    .update(Buffer.from("SKILL.md"))
-    .update(Buffer.from([0]))
-    .update(Buffer.from("# skill"))
-    .update(Buffer.from([0]))
-    .update(Buffer.from("assets/template.html"))
-    .update(Buffer.from([0]))
-    .update(Buffer.from("<html/>"))
-    .update(Buffer.from([0]))
-    .digest("hex")
-    .slice(0, 10);
-  assert.equal(h1, expectedH);
-
-  // Verify dynamic ToC onboarding prompt uses standalone helper instead of cloning board repo
-  assert.ok(merged.onboard_prompt.includes("helper/install_helper.py"));
-  assert.ok(merged.onboard_prompt.includes("无需克隆看板网页源码"));
-
-  // Test device-ahead unpushed edit on existing shared skill & global rules overrides origin/main baseline
-  const aheadMerged = buildMergedCloudState({
-    repoName: "example/repo",
-    mainCommit: { sha: "8716c2f", at: "2026-12-09T11:14:29+08:00" },
-    mainSkills: new Map([
-      [
-        "mckinsey-design",
-        {
-          name: "mckinsey-design",
-          description: "麦肯锡规范",
-          category: "visual",
-          category_label: "视觉与图表",
-          github_at: "2026-12-09T11:14:29+08:00",
-          content_sha_short: "97dde2a8de",
-        },
-      ],
-    ]),
-    mainRulesMd: "- 远端旧版规则\n",
-    mainRulesAt: "2026-12-09T11:14:00+08:00",
-    ledgerDevices: [
-      {
-        device: { id: "lukedemacbook-air", display_name: "Home Mac", platform: "macOS" },
-        clients: [{ id: "codex", name: "Codex", installed: true, rules_status: "synced" }],
-        rules: { source_sha256_short: "oldrules1234", source_mtime: "2026-12-09T11:14:00+08:00", source_in_git_repo: true },
-        skills: [
-          {
-            name: "mckinsey-design",
-            content_sha_short: "97dde2a8de",
-            mtime: "2026-12-09T11:14:29+08:00",
-            github_synced: true,
-            apps: ["codex"],
-          },
-        ],
-        automations: [],
-      },
-      {
-        device: { id: "lukes-work-mac", display_name: "Work Mac", platform: "macOS" },
-        clients: [{ id: "codex", name: "Codex", installed: true, rules_status: "synced" }],
-        rules: { source_sha256_short: "aheadrules99", source_mtime: "2026-12-09T16:30:00+08:00", source_in_git_repo: false },
-        skills: [
-          {
-            name: "mckinsey-design",
-            content_sha_short: "aheadsha99",
-            mtime: "2026-12-09T16:30:00+08:00",
-            github_synced: false,
-            apps: ["codex"],
-          },
-        ],
-        automations: [],
-      },
-    ],
-    fallbackBundle: null,
-  });
-
-  const aheadSkill = aheadMerged.cross_device_diff.unified_skills.find((s) => s.name === "mckinsey-design");
-  assert.equal(aheadSkill.canonical_source, "device_ahead");
-  assert.equal(aheadSkill.canonical_sha_short, "aheadsha99");
-  assert.equal(aheadSkill.github_synced, false);
-  assert.equal(aheadMerged.cross_device_diff.rules_baseline.canonical_source, "device_ahead");
-  assert.equal(aheadMerged.cross_device_diff.rules_baseline.canonical_sha_short, "aheadrules99");
-
-  // Also test fallback snapshot loader cleanly
-  delete process.env.GITHUB_READ_TOKEN;
-  const loaded = await loadCloudBoard();
-  assert.equal(loaded.state.data_source, "cloud_snapshot");
+  const internal = merged.cross_device_diff.unified_skills.find((s) => s.name === "internal-ops");
+  assert.equal(internal.scope, "local_only");
+  assert.equal(internal.category_label, "仅本机保留");
+  assert.equal(internal.github_synced, false);
 });
 
-test("public frontend includes auto-refresh, current-device column highlight, and local helper bridge", async () => {
-  const fs = await import("node:fs");
-  const path = await import("node:path");
+test("zero-login feedback API validates input, protects contact privacy on public GitHub, and signs Feishu cards", async () => {
+  resetRateLimiterForTests();
+
+  // 1. Feishu signing & payload format
+  const fp = buildFeishuPayload({
+    category: "bug",
+    message: "Safari 打开提示连不上本机",
+    contact: "alice@example.com",
+    diagnostics: { os: "macOS", browser: "Safari 18" },
+    secret: "feishu-test-secret",
+    timestampSec: 1700000000,
+  });
+  assert.equal(fp.msg_type, "interactive");
+  assert.ok(fp.sign && fp.timestamp === "1700000000");
+  assert.ok(JSON.stringify(fp).includes("alice@example.com"));
+
+  // 2. GitHub public issue MUST omit raw user contact info!
+  const ghPub = buildGitHubIssuePayload({
+    category: "feature",
+    message: "希望支持 Windows 自动启动",
+    hasContact: true,
+    contact: "wx_private_id_123",
+    diagnostics: { os: "Windows", browser: "Chrome 131" },
+    isPrivateRepo: false,
+  });
+  assert.ok(!ghPub.body.includes("wx_private_id_123"), "contact info must NEVER leak into public GitHub issues");
+  assert.ok(ghPub.labels.includes("enhancement"));
+
+  // 3. Dual delivery via mocked fetch
+  const calls = [];
+  const mockFetch = async (url, opts) => {
+    calls.push({ url, body: JSON.parse(opts.body) });
+    return { ok: true, status: 200, json: async () => ({ code: 0, id: 1 }) };
+  };
+  const deliv = await deliverFeedback(
+    { category: "adapter", message: "希望适配新 Agent", contact: "bob@example.com", diagnostics: { os: "macOS" } },
+    {
+      fetchImpl: mockFetch,
+      env: {
+        FEISHU_WEBHOOK_URL: "https://open.feishu.cn/open-apis/bot/v2/hook/test",
+        FEISHU_WEBHOOK_SECRET: "sec123",
+        FEEDBACK_GITHUB_REPO: "owner/agent-sync",
+        FEEDBACK_GITHUB_TOKEN: "test-token",
+      },
+    }
+  );
+  assert.deepEqual(deliv.delivered, ["feishu", "github_issue"]);
+  assert.equal(calls.length, 2);
+
+  // 4. Handler rejects short text, blocks bad origin, allows localhost CORS, drops honeypot silently
+  const rOpt = mockRes();
+  await feedbackHandler({ method: "OPTIONS", headers: { origin: "http://127.0.0.1:4392" } }, rOpt);
+  assert.equal(rOpt.statusCode, 204);
+  assert.equal(rOpt.headers["access-control-allow-origin"], "http://127.0.0.1:4392");
+
+  const rBadOrigin = mockRes();
+  await feedbackHandler(
+    { method: "POST", headers: { origin: "https://evil.example.net", host: "agent-sync-board.vercel.app" }, body: { message: "hello" } },
+    rBadOrigin
+  );
+  assert.equal(rBadOrigin.statusCode, 403);
+
+  const rShort = mockRes();
+  await feedbackHandler({ method: "POST", headers: { host: "agent-sync-board.vercel.app" }, body: { message: "a" } }, rShort);
+  assert.equal(rShort.statusCode, 400);
+
+  const rBot = mockRes();
+  await feedbackHandler(
+    { method: "POST", headers: { host: "agent-sync-board.vercel.app" }, body: { message: "buy spam", website: "http://spam" } },
+    rBot
+  );
+  assert.equal(rBot.statusCode, 200);
+});
+
+test("public assets and install scripts stay synced and free of personal leaks or wildcard CORS", () => {
+  const rootDir = path.resolve(process.cwd(), "..");
   const cloudPub = path.resolve(process.cwd(), "public");
-  const rootPub = path.resolve(process.cwd(), "../public");
+  const rootPub = path.resolve(rootDir, "public");
 
   for (const name of ["app.js", "styles.css", "index.html", "favicon.svg"]) {
-    const a = fs.readFileSync(path.join(rootPub, name), "utf8");
-    const b = fs.readFileSync(path.join(cloudPub, name), "utf8");
-    assert.equal(a, b, `public/${name} and cloud/public/${name} must stay in sync`);
+    assert.equal(
+      fs.readFileSync(path.join(rootPub, name), "utf8"),
+      fs.readFileSync(path.join(cloudPub, name), "utf8"),
+      `public/${name} and cloud/public/${name} must match`
+    );
   }
 
-  const indexHtml = fs.readFileSync(path.join(cloudPub, "index.html"), "utf8");
+  for (const [src, dst] of [
+    ["helper/install_helper.py", "install/install.py"],
+    ["helper/agent_sync_helper.py", "install/agent_sync_helper.py"],
+    ["helper/uninstall_helper.py", "install/uninstall.py"],
+  ]) {
+    assert.equal(
+      fs.readFileSync(path.join(rootDir, src), "utf8"),
+      fs.readFileSync(path.join(cloudPub, dst), "utf8"),
+      `${src} and cloud/public/${dst} must match`
+    );
+  }
+
+  const helperPy = fs.readFileSync(path.join(cloudPub, "install/agent_sync_helper.py"), "utf8");
+  assert.ok(!/endswith\(\s*["']\.vercel\.app["']\s*\)/.test(helperPy), "must not allow wildcard *.vercel.app CORS");
+  assert.ok(helperPy.includes("X-Agent-Sync-Token"), "must protect helper writes with token");
+
   const appJs = fs.readFileSync(path.join(cloudPub, "app.js"), "utf8");
+  const indexHtml = fs.readFileSync(path.join(cloudPub, "index.html"), "utf8");
   const stylesCss = fs.readFileSync(path.join(cloudPub, "styles.css"), "utf8");
-  assert.ok(indexHtml.includes("sticky-chrome"));
-  assert.ok(indexHtml.includes('href="/favicon.svg"'));
-  assert.ok(indexHtml.includes("btn-helper-status"));
-  assert.ok(indexHtml.indexOf("btn-logout") < indexHtml.indexOf("<main"));
-  assert.ok(stylesCss.includes("position: sticky"));
-  assert.ok(appJs.includes("visibilitychange"));
-  assert.ok(appJs.includes("127.0.0.1:4392"));
-  assert.ok(appJs.includes("/action-plan"));
-  assert.ok(appJs.includes("/apply-action"));
-  assert.ok(appJs.includes("data-sync-action"));
-  assert.ok(appJs.includes("data-task-device-tab"));
-  assert.ok(appJs.includes("is-current-col"));
-  assert.ok(stylesCss.includes("is-current-col"));
-  assert.ok(stylesCss.includes(".device-tabs"));
-  assert.ok(!appJs.includes("codex-workbuddy-skills"), "must not leak private repo name in public static JS");
+  assert.ok(appJs.includes("openFeedbackModal"));
+  assert.ok(appJs.includes("tier-single"));
+  assert.ok(appJs.includes("openCrossDeviceModal"));
+  assert.ok(appJs.includes("isLocalHostOrigin ? window.location.origin : DEFAULT_HELPER_BASE"));
+  assert.ok(appJs.includes("agent_sync_theme"));
+  assert.ok(indexHtml.includes('id="btn-theme"'));
+  assert.ok(indexHtml.includes('src="/favicon.svg"'));
+  assert.ok(stylesCss.includes(':root[data-theme="dark"]'));
 });

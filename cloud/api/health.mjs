@@ -6,9 +6,13 @@ export default function handler(req, res) {
   }
   return sendJson(res, 200, {
     ok: true,
-    service: "agent-sync-board-cloud",
-    mode: "cloud-read-only",
+    service: "agent-sync-board",
+    version: "2.0.0",
+    mode: isAuthEnabled() ? "private-passcode" : "public-v1",
     auth_required: isAuthEnabled(),
-    live_github_enabled: Boolean((process.env.GITHUB_READ_TOKEN || "").trim()),
+    feedback_enabled: Boolean(
+      (process.env.FEISHU_WEBHOOK_URL || "").trim() ||
+        ((process.env.FEEDBACK_GITHUB_REPO || "").trim() && (process.env.FEEDBACK_GITHUB_TOKEN || "").trim())
+    ),
   });
 }

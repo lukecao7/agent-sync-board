@@ -1,4 +1,5 @@
 import { requireAuth, sendJson } from "./_lib/auth.mjs";
+import { resolveRequestOrigin } from "./_lib/demo-data.mjs";
 import { loadCloudBoard } from "./_lib/github-live.mjs";
 
 export default async function handler(req, res) {
@@ -14,7 +15,8 @@ export default async function handler(req, res) {
     if (!kind || !id) {
       return sendJson(res, 400, { ok: false, error: "Missing kind or id" });
     }
-    const { details } = await loadCloudBoard();
+    const boardOrigin = resolveRequestOrigin(req);
+    const { details } = await loadCloudBoard({ boardOrigin });
     const detail = details?.[`${kind}:${id}`] || null;
     if (!detail) {
       return sendJson(res, 404, { ok: false, error: "Not found" });

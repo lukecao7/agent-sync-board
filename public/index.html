@@ -3,22 +3,41 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width,initial-scale=1">
-  <meta name="robots" content="noindex, nofollow">
-  <title>Agent Sync</title>
+  <title>Agent Sync — 多 AI 客户端 Skills、全局规则与定时任务同步看板</title>
+  <meta name="description" content="免费的本地 AI 工具同步看板：一眼对齐 Claude Code、Cursor、Codex、Antigravity、OpenClaw、Hermes 等客户端的 Skills、全局规则与定时任务。纯本地运行，敏感技能自动隔离。">
   <link rel="icon" type="image/svg+xml" href="/favicon.svg">
+  <script>
+    (function () {
+      try {
+        var saved = localStorage.getItem("agent_sync_theme");
+        var theme = saved === "dark" || saved === "light"
+          ? saved
+          : (window.matchMedia && window.matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light");
+        document.documentElement.dataset.theme = theme;
+      } catch (e) {}
+    })();
+  </script>
   <link rel="stylesheet" href="/styles.css">
 </head>
-<body>
+<body class="mode-app">
   <div id="sticky-chrome" class="sticky-chrome">
     <header class="topbar">
       <div class="wrap topbar-inner">
         <div class="brand">
+          <span class="brand-mark" aria-hidden="true">
+            <img src="/favicon.svg" width="20" height="20" alt="">
+          </span>
           <span class="brand-name">Agent Sync</span>
+          <span id="brand-badge" class="brand-badge" hidden>单机模式</span>
         </div>
         <div class="top-actions">
-          <button id="btn-onboard" class="btn-navy" type="button" hidden>+ 接入新电脑</button>
-          <button id="btn-helper-status" class="status-chip" type="button" hidden title="点击可查看其他电脑接入指引"></button>
-          <button id="btn-logout" class="btn-ghost" type="button" hidden>锁定页面</button>
+          <button id="btn-remote-view" class="btn-ghost" type="button" hidden>远程查看</button>
+          <button id="btn-onboard" class="btn-navy" type="button" hidden>接入本机</button>
+          <button id="btn-cross-device" class="btn-outline" type="button" hidden>+ 开启跨电脑同步</button>
+          <button id="btn-helper-status" class="status-chip" type="button" hidden title="点击查看连接信息与卸载说明"></button>
+          <button id="btn-theme" class="btn-icon" type="button" aria-label="切换深浅色模式" title="切换暗夜 / 浅色模式"></button>
+          <button id="btn-feedback" class="btn-ghost" type="button">反馈</button>
+          <button id="btn-logout" class="btn-ghost" type="button" hidden>退出远程</button>
         </div>
       </div>
     </header>
@@ -31,13 +50,18 @@
     </nav>
   </div>
 
-  <main id="app" class="wrap main">
-    <div class="loading">正在加载…</div>
+  <main id="app" class="main">
+    <div class="wrap"><div class="loading">正在加载…</div></div>
   </main>
 
   <footer id="footer" class="footer" hidden>
     <div class="wrap footer-inner">
       <span id="footer-source">Agent Sync</span>
+      <div class="footer-links">
+        <button id="btn-footer-remote" class="link-btn" type="button">远程查看 GitHub</button>
+        <span class="footer-sep">·</span>
+        <button id="btn-footer-feedback" class="link-btn" type="button">反馈 / 报错</button>
+      </div>
     </div>
   </footer>
 

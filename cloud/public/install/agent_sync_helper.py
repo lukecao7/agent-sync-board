@@ -1,0 +1,3325 @@
+#!/usr/bin/env python3
+"""Agent Sync Helper — Standalone local sync engine & localhost web board.
+
+Pure Python 3 standard library (zero external dependencies):
+- Discovers installed AI coding/assistant clients via a declarative adapter registry:
+  Claude Code, Cursor, Codex, Antigravity, WorkBuddy, OpenClaw, Hermes, OpenCode, Windsurf,
+  plus any user-defined `custom_clients` in `~/.agent-sync/config.json`.
+- Works in Single-Machine Local Mode out of the box (no Git, no GitHub, no password).
+- Progressively upgrades to Cross-Device GitHub Sync Mode when the user binds their own
+  private GitHub repository, reading peer snapshots from `origin/sync-ledger`.
+- Automatically classifies company-internal / sensitive skills using generalized heuristics
+  (never hardcoded company names) so internal skills stay local-only by default while still
+  allowing safe local alignment across AI clients on the same machine.
+- Serves both the local JSON API and the full web UI at `http://127.0.0.1:4392` (solving
+  Safari HTTPS->HTTP mixed-content blocking and enabling 100% offline usage).
+"""
+from __future__ import annotations
+
+import argparse
+from datetime import datetime, timedelta, timezone
+import difflib
+import hashlib
+from http import HTTPStatus
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import ipaddress
+import json
+import os
+from pathlib import Path
+import platform
+import plistlib
+import re
+import secrets
+import shutil
+import socket
+import sqlite3
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+from typing import Any
+from urllib.parse import parse_qs, urlparse
+
+HELPER_VERSION = "2.0.0"
+DEFAULT_PORT = 4392
+WATCH_INTERVAL_SECONDS = 300
+SYNC_COOLDOWN_SECONDS = 8.0
+
+DEFAULT_BOARD_ORIGIN = "https://agentsync.vip"
+EXTRA_BUILTIN_ORIGINS = (
+    "https://www.agentsync.vip",
+    "https://agent-sync-board.vercel.app",
+)
+BASE_DIR = Path(__file__).resolve().parent
+APP_ROOT_CANDIDATE = BASE_DIR.parent
+
+RULE_MARKER_START = "<!-- SYNCED:AGENT_SYNC_RULES:START -->"
+RULE_MARKER_END = "<!-- SYNCED:AGENT_SYNC_RULES:END -->"
+LEGACY_RULE_MARKER_START = "<!-- SYNCED:GLOBAL_COLLAB_RULES:START -->"
+LEGACY_RULE_MARKER_END = "<!-- SYNCED:GLOBAL_COLLAB_RULES:END -->"
+
+LOCAL_ONLY_PARTS = {
+    ".git",
+    "node_modules",
+    "__pycache__",
+    ".tmp",
+    ".venv",
+    "venv",
+    ".DS_Store",
+}
+
+MIME_TYPES = {
+    ".html": "text/html; charset=utf-8",
+    ".css": "text/css; charset=utf-8",
+    ".js": "application/javascript; charset=utf-8",
+    ".json": "application/json; charset=utf-8",
+    ".svg": "image/svg+xml",
+    ".py": "text/x-python; charset=utf-8",
+}
+
+LEDGER_README = """# Agent Sync Ledger
+
+This orphan branch stores strictly sanitized per-device status shards (`devices/<device-id>.json`) for Agent Sync.
+
+- Each computer only writes its own `devices/<device-id>.json` file to avoid merge conflicts.
+- Prompt bodies, API keys, tokens, raw home paths, and local-only/internal skills are excluded.
+"""
+
+# ---------------------------------------------------------------------------
+# Declarative Multi-Agent Adapter Registry
+# ---------------------------------------------------------------------------
+# Each adapter describes how to detect an AI client, scan/link its skills,
+# and non-destructively synchronize global rules.
+CLIENT_ADAPTERS: list[dict[str, Any]] = [
+    {
+        "id": "claude_code",
+        "name": "Claude Code",
+        "detect_dirs": ["~/.claude"],
+        "skill_dirs": ["~/.claude/skills"],
+        "primary_skill_dir": "~/.claude/skills",
+        "rule_targets": [
+            {"path": "~/.claude/CLAUDE.md", "format": "markdown_block"},
+        ],
+    },
+    {
+        "id": "cursor",
+        "name": "Cursor",
+        "detect_dirs": ["~/.cursor"],
+        "detect_apps": ["/Applications/Cursor.app"],
+        "skill_dirs": ["~/.cursor/skills"],
+        "primary_skill_dir": "~/.cursor/skills",
+        "rule_targets": [
+            {
+                "path": "~/.cursor/rules/agent-sync-global.mdc",
+                "format": "cursor_mdc",
+            },
+        ],
+    },
+    {
+        "id": "codex",
+        "name": "Codex",
+        "detect_dirs": ["~/.codex"],
+        "skill_dirs": ["~/.codex/skills"],
+        "primary_skill_dir": "~/.codex/skills",
+        "rule_targets": [
+            {"path": "~/.codex/AGENTS.md", "format": "markdown_block"},
+        ],
+    },
+    {
+        "id": "antigravity",
+        "name": "Antigravity",
+        "detect_dirs": ["~/.gemini/antigravity", "~/.agents"],
+        "skill_dirs": ["~/.agents/skills", "~/.gemini/antigravity/skills"],
+        "primary_skill_dir": "~/.agents/skills",
+        "extra_skills_json": "~/.gemini/config/skills.json",
+        "rule_targets": [
+            {"path": "~/.gemini/GEMINI.md", "format": "markdown_block"},
+        ],
+    },
+    {
+        "id": "workbuddy",
+        "name": "WorkBuddy",
+        "detect_dirs": ["~/.workbuddy"],
+        "skill_dirs": ["~/.workbuddy/skills"],
+        "primary_skill_dir": "~/.workbuddy/skills",
+        "rule_targets": [
+            {"path": "~/.workbuddy/MEMORY.md", "format": "markdown_block", "discover_glob": "~/.workbuddy/user-*/MEMORY.md", "mixed_content": True},
+        ],
+    },
+    {
+        "id": "openclaw",
+        "name": "OpenClaw",
+        "detect_dirs": ["~/.openclaw"],
+        "skill_dirs": ["~/.openclaw/skills", "~/.openclaw/workspace/skills"],
+        "primary_skill_dir": "~/.openclaw/skills",
+        "rule_targets": [
+            {"path": "~/.openclaw/workspace/AGENTS.md", "format": "markdown_block", "mixed_content": True},
+        ],
+    },
+    {
+        "id": "hermes",
+        "name": "Hermes",
+        "detect_dirs": ["~/.hermes"],
+        "skill_dirs": ["~/.hermes/skills"],
+        "primary_skill_dir": "~/.hermes/skills",
+        "nested_skills": True,
+        "rule_targets": [
+            {"path": "~/.hermes/SOUL.md", "format": "markdown_block", "mixed_content": True},
+        ],
+    },
+    {
+        "id": "opencode",
+        "name": "OpenCode",
+        "detect_dirs": ["~/.config/opencode"],
+        "skill_dirs": ["~/.config/opencode/skills"],
+        "primary_skill_dir": "~/.config/opencode/skills",
+        "rule_targets": [
+            {"path": "~/.config/opencode/AGENTS.md", "format": "markdown_block"},
+        ],
+    },
+    {
+        "id": "windsurf",
+        "name": "Windsurf",
+        "detect_dirs": ["~/.codeium/windsurf"],
+        "skill_dirs": ["~/.codeium/windsurf/skills"],
+        "primary_skill_dir": "~/.codeium/windsurf/skills",
+        "rule_targets": [
+            {"path": "~/.codeium/windsurf/memories/global_rules.md", "format": "markdown_block"},
+        ],
+    },
+]
+
+# ---------------------------------------------------------------------------
+# Generalized Privacy & Sensitivity Detection Patterns (Zero Company Names)
+# ---------------------------------------------------------------------------
+SECRET_PATTERNS: list[tuple[str, re.Pattern[str]]] = [
+    ("raw_home_path", re.compile(r"/Users/[^/\s\"']+|/home/[^/\s\"']+|[A-Za-z]:\\Users\\[^\\\s\"']+")),
+    ("github_pat", re.compile(r"\b(?:gh[pousr]_[A-Za-z0-9]{12,}|github_pat_[A-Za-z0-9_]{12,})")),
+    ("api_key", re.compile(r"\b(?:sk-[A-Za-z0-9_-]{16,}|AIza[0-9A-Za-z\-_]{20,}|AKIA[0-9A-Z]{16})\b")),
+    ("bearer_token", re.compile(r"\bBearer\s+[A-Za-z0-9._\-]{14,}", re.I)),
+    ("private_key", re.compile(r"BEGIN\s+[A-Z ]*PRIVATE KEY")),
+    ("credential_assignment", re.compile(r"(?i)\b(?:api_key|secret_key|access_token|private_token|password|passwd|cookie)\s*[:=]\s*[\"']?[A-Za-z0-9._\-/+=]{16,}")),
+]
+
+# Hard internal-network domain suffixes & patterns (general across all companies)
+INTERNAL_HOST_RE = re.compile(
+    r"(?:https?://|@|\b)([a-zA-Z0-9-]+(?:\.[a-zA-Z0-9-]+)*\.(?:internal|corp|intranet|intra|lan|local|corpnet|priv)(?:[:/\s\"']|$))"
+    r"|(?:https?://(?:oa|sso|vpn|jira|wiki|confluence|gitlab|code|devops|portal|intranet|internal|bastion)\.[a-zA-Z0-9-]+\.[a-zA-Z]{2,})"
+    r"|(?:https?://|@|\b)([a-zA-Z0-9-]+(?:\.[a-zA-Z0-9-]+)*-(?:inc|corp|internal|intranet|intra|inner|priv|office)\.[a-zA-Z]{2,}(?:\.[a-zA-Z]{2,})?(?:[:/\s\"']|$))",
+    re.I,
+)
+PRIVATE_IPV4_RE = re.compile(r"\b((?:10|172|192)\.\d{1,3}\.\d{1,3}\.\d{1,3})\b")
+
+# Frontmatter service dependency keys & private 4+ segment dot-separated internal service IDs
+SERVICE_DEP_KEYS = ("mcpdependencies", "mcp_dependencies", "internal_services", "service_dependencies")
+PRIVATE_SERVICE_ID_RE = re.compile(r"\b(?:mcp|rpc|svc|faas|hsf|sofa)(?:\.[a-zA-Z0-9_-]+){3,}\b", re.I)
+
+# Strong explicit internal/confidential policy phrases (single hit suffices)
+STRONG_INTERNAL_POLICY_RE = re.compile(
+    r"(?:仅限(?:公司)?内部|公司内部(?:专用|使用|工具|平台)?|内部专用|严禁外传|禁止外传|商业机密|公司机密|内部保密|"
+    r"\binternal[\s_-]+only\b|\binternal[\s_-]+use[\s_-]+only\b|\bcompany[\s_-]+internal\b|"
+    r"\bcorp(?:orate)?[\s_-]+only\b|\bdo[\s_-]+not[\s_-]+share\b|\bstrictly[\s_-]+confidential\b|\bproprietary[\s_-]+and[\s_-]+confidential\b)",
+    re.I,
+)
+
+# Moderate corporate-infrastructure signals (2+ distinct categories trigger conservative local-only protection)
+MODERATE_CORP_SIGNALS: list[tuple[str, re.Pattern[str]]] = [
+    ("intranet_access", re.compile(r"(?:企业内网|公司内网|内网(?:环境|域名|地址|访问|登录|接口)|intranet|corporate\s+vpn|公司\s*vpn)", re.I)),
+    ("internal_platform", re.compile(r"(?:内部(?:工具|平台|系统|数仓|埋点|发布|接口|仓库|镜像|CLI|中心)|oa\s*系统|跳板机|堡垒机|internal\s+(?:cli|registry|platform|portal|package))", re.I)),
+    ("corp_auth", re.compile(r"(?:工号|花名|域账号|企业\s*sso|公司\s*sso|corp\s*sso|okta\s+internal|内网鉴权)", re.I)),
+    ("confidential_marker", re.compile(r"(?:\bconfidential\b|\bproprietary\b|内部资料|敏感数据|不可外泄)", re.I)),
+]
+
+ENTERPRISE_PATH_SEGMENTS = {"corp", "corporate", "internal", "enterprise", "company", "intranet", "private-tools"}
+
+# ---------------------------------------------------------------------------
+# Helpers & Utilities
+# ---------------------------------------------------------------------------
+
+
+def now_local_iso() -> str:
+    return datetime.now().astimezone().isoformat(timespec="seconds")
+
+
+def ts_to_iso(ts: float | int | None) -> str | None:
+    if not ts:
+        return None
+    val = float(ts)
+    if val > 1e12:
+        val /= 1000.0
+    try:
+        return datetime.fromtimestamp(val).astimezone().isoformat(timespec="seconds")
+    except (OSError, OverflowError, ValueError):
+        return None
+
+
+def sha256_text_short(text: str, length: int = 12) -> str:
+    return hashlib.sha256(text.strip().encode("utf-8")).hexdigest()[:length]
+
+
+def expand_path(raw: str, home: Path) -> Path:
+    if raw.startswith("~/"):
+        return home / raw[2:]
+    if raw == "~":
+        return home
+    return Path(raw).expanduser()
+
+
+def scrub_home_path(text: str, home: Path) -> str:
+    out = str(text)
+    h = str(home)
+    if h and h != "/":
+        out = out.replace(h, "~")
+    if home.name:
+        out = out.replace(f"/Users/{home.name}", "~").replace(f"/home/{home.name}", "~")
+    return out
+
+
+def atomic_write(path: Path, content: str, mode: int | None = None) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.", dir=str(path.parent))
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            handle.write(content)
+        if mode is not None:
+            os.chmod(tmp_name, mode)
+        os.replace(tmp_name, path)
+    except Exception:
+        if os.path.exists(tmp_name):
+            os.unlink(tmp_name)
+        raise
+
+
+def slugify_id(raw: str, fallback: str = "my-mac") -> str:
+    cleaned = raw.replace("'", "").replace("’", "").strip().lower()
+    cleaned = re.sub(r"[^a-z0-9]+", "-", cleaned).strip("-")
+    return cleaned or fallback
+
+
+_PROXY_CACHE: tuple[float, dict[str, str]] = (0.0, {})
+
+
+def parse_scutil_proxy(output: str) -> dict[str, str]:
+    kv: dict[str, str] = {}
+    for line in output.splitlines():
+        if ":" in line:
+            k, v = line.split(":", 1)
+            kv[k.strip()] = v.strip()
+    proxies: dict[str, str] = {}
+    if kv.get("HTTPSEnable") == "1" and kv.get("HTTPSProxy") and kv.get("HTTPSPort"):
+        proxies["https_proxy"] = f"http://{kv['HTTPSProxy']}:{kv['HTTPSPort']}"
+    if kv.get("HTTPEnable") == "1" and kv.get("HTTPProxy") and kv.get("HTTPPort"):
+        proxies["http_proxy"] = f"http://{kv['HTTPProxy']}:{kv['HTTPPort']}"
+    if not proxies and kv.get("SOCKSEnable") == "1" and kv.get("SOCKSProxy") and kv.get("SOCKSPort"):
+        socks = f"socks5://{kv['SOCKSProxy']}:{kv['SOCKSPort']}"
+        proxies["http_proxy"] = socks
+        proxies["https_proxy"] = socks
+    return proxies
+
+
+def detect_macos_system_proxies() -> dict[str, str]:
+    global _PROXY_CACHE
+    if sys.platform != "darwin":
+        return {}
+    now = time.monotonic()
+    if now - _PROXY_CACHE[0] < 30.0:
+        return dict(_PROXY_CACHE[1])
+    try:
+        proc = subprocess.run(["/usr/sbin/scutil", "--proxy"], capture_output=True, text=True, timeout=2.0)
+        proxies = parse_scutil_proxy(proc.stdout) if proc.returncode == 0 else {}
+    except Exception:
+        proxies = {}
+    _PROXY_CACHE = (now, proxies)
+    return dict(proxies)
+
+
+def run_cmd(args: list[str], cwd: Path | None = None, timeout: float = 25.0) -> subprocess.CompletedProcess[str]:
+    env = dict(os.environ)
+    extra_paths = [
+        str(Path.home() / ".local/bin"),
+        "/opt/homebrew/bin",
+        "/usr/local/bin",
+        "/usr/bin",
+        "/bin",
+    ]
+    cur_path = env.get("PATH", "")
+    parts = [p for p in extra_paths if p not in cur_path.split(":")]
+    env["PATH"] = ":".join(parts + ([cur_path] if cur_path else []))
+    if not env.get("https_proxy") and not env.get("HTTPS_PROXY"):
+        sys_proxies = detect_macos_system_proxies()
+        if sys_proxies:
+            env.update(sys_proxies)
+            env.setdefault("no_proxy", "127.0.0.1,localhost")
+    try:
+        return subprocess.run(
+            args,
+            cwd=str(cwd) if cwd else None,
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+            env=env,
+        )
+    except subprocess.TimeoutExpired as exc:
+        return subprocess.CompletedProcess(
+            args=args,
+            returncode=124,
+            stdout=exc.stdout.decode("utf-8", "replace") if isinstance(exc.stdout, bytes) else (exc.stdout or ""),
+            stderr=f"Command timed out after {timeout:.0f}s: {' '.join(args)}",
+        )
+    except OSError as exc:
+        return subprocess.CompletedProcess(args=args, returncode=127, stdout="", stderr=str(exc))
+
+
+# ---------------------------------------------------------------------------
+# Configuration & Neutral Storage (~/.agent-sync/)
+# ---------------------------------------------------------------------------
+
+
+def agent_sync_dir(home: Path) -> Path:
+    return home / ".agent-sync"
+
+
+def config_path(home: Path) -> Path:
+    return agent_sync_dir(home) / "config.json"
+
+
+def detect_default_device_identity(home: Path) -> dict[str, str]:
+    comp_name = ""
+    local_host = ""
+    if sys.platform == "darwin":
+        p1 = run_cmd(["scutil", "--get", "ComputerName"], timeout=2.5)
+        if p1.returncode == 0:
+            comp_name = p1.stdout.strip()
+        p2 = run_cmd(["scutil", "--get", "LocalHostName"], timeout=2.5)
+        if p2.returncode == 0:
+            local_host = p2.stdout.strip()
+
+    host_fallback = socket.gethostname().split(".")[0]
+    slug_source = local_host or comp_name or host_fallback
+    device_id = slugify_id(slug_source, fallback="my-device")
+    display_name = comp_name or local_host or host_fallback or "本机电脑"
+    # Avoid leaking macOS home username verbatim if ComputerName is generic
+    if home.name and home.name.lower() in display_name.lower() and "mac" in display_name.lower():
+        display_name = "My Mac"
+    plat = f"macOS · {platform.machine()}" if sys.platform == "darwin" else f"{platform.system()} · {platform.machine()}"
+    return {"id": device_id, "display_name": display_name, "platform": plat}
+
+
+def load_config(home: Path) -> dict[str, Any]:
+    cfg_file = config_path(home)
+    data: dict[str, Any] = {}
+    if cfg_file.is_file():
+        try:
+            loaded = json.loads(cfg_file.read_text(encoding="utf-8"))
+            if isinstance(loaded, dict):
+                data = loaded
+        except (OSError, json.JSONDecodeError):
+            data = {}
+
+    default_dev = detect_default_device_identity(home)
+    changed = False
+    if not data.get("device_id"):
+        data["device_id"] = default_dev["id"]
+        changed = True
+    if not data.get("display_name"):
+        data["display_name"] = default_dev["display_name"]
+        changed = True
+    if not data.get("platform"):
+        data["platform"] = default_dev["platform"]
+        changed = True
+    if data.get("mode") not in ("local", "github"):
+        data["mode"] = "github" if data.get("github_repo") and data.get("sync_repo_dir") else "local"
+        changed = True
+    if not data.get("helper_token"):
+        data["helper_token"] = secrets.token_hex(16)
+        changed = True
+    data.setdefault("github_repo", None)
+    data.setdefault("sync_repo_dir", None)
+    data.setdefault("board_origin", DEFAULT_BOARD_ORIGIN)
+    data.setdefault("allowed_origins", [])
+    data.setdefault("local_only_skills", [])
+    data.setdefault("sync_allowed_skills", [])
+    data.setdefault("custom_clients", [])
+
+    if changed:
+        save_config(home, data)
+    return data
+
+
+def save_config(home: Path, data: dict[str, Any]) -> None:
+    atomic_write(config_path(home), json.dumps(data, ensure_ascii=False, indent=2) + "\n", mode=0o600)
+
+
+def get_store_dir(home: Path, cfg: dict[str, Any]) -> Path:
+    if cfg.get("mode") == "github" and cfg.get("sync_repo_dir"):
+        p = expand_path(str(cfg["sync_repo_dir"]), home)
+        if p.exists():
+            return p
+    return agent_sync_dir(home) / "store"
+
+
+def get_active_repo_dir(home: Path, cfg: dict[str, Any], explicit_repo: Path | None = None) -> Path | None:
+    if explicit_repo and (explicit_repo / ".git").exists():
+        return explicit_repo
+    if cfg.get("mode") == "github" and cfg.get("sync_repo_dir"):
+        p = expand_path(str(cfg["sync_repo_dir"]), home)
+        if (p / ".git").exists():
+            return p
+    return None
+
+
+def get_all_adapters(cfg: dict[str, Any]) -> list[dict[str, Any]]:
+    adapters = list(CLIENT_ADAPTERS)
+    seen = {a["id"] for a in adapters}
+    for custom in cfg.get("custom_clients") or []:
+        if not isinstance(custom, dict):
+            continue
+        cid = re.sub(r"[^a-z0-9_-]+", "-", str(custom.get("id") or custom.get("name") or "").strip().lower()).strip("-_")
+        if not cid or cid in seen:
+            continue
+        seen.add(cid)
+        sdirs = custom.get("skill_dirs") or ([custom["skills_dir"]] if custom.get("skills_dir") else [])
+        rtargets = custom.get("rule_targets") or (
+            [{"path": custom["rules_file"], "format": "markdown_block"}] if custom.get("rules_file") else []
+        )
+        adapters.append(
+            {
+                "id": cid,
+                "name": str(custom.get("name") or cid),
+                "detect_dirs": custom.get("detect_dirs") or sdirs,
+                "skill_dirs": sdirs,
+                "primary_skill_dir": sdirs[0] if sdirs else None,
+                "rule_targets": rtargets,
+            }
+        )
+    return adapters
+
+
+# ---------------------------------------------------------------------------
+# Skill Hashing, Sensitivity Auto-Classification & Secret Guard
+# ---------------------------------------------------------------------------
+
+
+def read_skill_dir_files(root: Path, max_files: int = 200) -> list[tuple[str, bytes]]:
+    real_root = root.resolve()
+    pairs: list[tuple[str, bytes]] = []
+    if not real_root.is_dir():
+        return pairs
+    for path in sorted(real_root.rglob("*")):
+        rel = path.relative_to(real_root)
+        if any(part in LOCAL_ONLY_PARTS for part in rel.parts) or path.suffix in (".pyc", ".pyo", ".bak"):
+            continue
+        if path.is_file():
+            try:
+                pairs.append((rel.as_posix(), path.read_bytes()))
+            except OSError:
+                continue
+            if len(pairs) >= max_files:
+                break
+    pairs.sort(key=lambda x: Path(x[0]).parts)
+    return pairs
+
+
+def skill_hash_and_mtime(root: Path) -> tuple[str, str | None]:
+    real_root = root.resolve()
+    files: dict[str, bytes] = {}
+    latest_mtime = 0.0
+    if real_root.is_dir():
+        for path in real_root.rglob("*"):
+            rel = path.relative_to(real_root)
+            if any(part in LOCAL_ONLY_PARTS for part in rel.parts) or path.suffix in (".pyc", ".pyo", ".bak"):
+                continue
+            if path.is_file():
+                try:
+                    files[rel.as_posix()] = path.read_bytes()
+                    mt = path.stat().st_mtime
+                    if mt > latest_mtime:
+                        latest_mtime = mt
+                except OSError:
+                    continue
+    h = hashlib.sha256()
+    for rel, data in sorted(files.items(), key=lambda x: Path(x[0]).parts):
+        h.update(rel.encode("utf-8"))
+        h.update(b"\0")
+        h.update(data)
+        h.update(b"\0")
+    return h.hexdigest()[:10], ts_to_iso(latest_mtime) if latest_mtime else None
+
+
+def extract_raw_frontmatter(text: str) -> str:
+    m = re.search(r"^---\s*\n(.*?)\n---", text, re.S)
+    return m.group(1) if m else ""
+
+
+def has_private_service_dependency(raw_frontmatter: str) -> bool:
+    """Detect private multi-segment internal MCP/RPC/service IDs inside YAML dependency blocks."""
+    if not raw_frontmatter:
+        return False
+    lines = raw_frontmatter.splitlines()
+    collecting = False
+    base_indent = 0
+    dep_chunks: list[str] = []
+
+    for line in lines:
+        if not line.strip() or line.lstrip().startswith("#"):
+            continue
+        indent = len(line) - len(line.lstrip(" "))
+        m_key = re.match(r"^(\s*)([A-Za-z0-9_-]+)\s*:(.*)$", line)
+        if m_key:
+            key_low = m_key.group(2).lower()
+            rest = m_key.group(3).strip()
+            if key_low in SERVICE_DEP_KEYS:
+                collecting = True
+                base_indent = indent
+                if rest:
+                    dep_chunks.append(rest)
+                continue
+            if collecting and indent <= base_indent:
+                collecting = False
+        if collecting:
+            dep_chunks.append(line)
+
+    if not dep_chunks:
+        return False
+    return bool(PRIVATE_SERVICE_ID_RE.search("\n".join(dep_chunks)))
+
+
+def parse_frontmatter(text: str) -> dict[str, str]:
+    raw = extract_raw_frontmatter(text)
+    if not raw:
+        return {}
+    out: dict[str, str] = {}
+    for line in raw.splitlines():
+        kv = re.match(r"^\s*([A-Za-z0-9_-]+)\s*:\s*(.+?)\s*$", line)
+        if kv:
+            val = kv.group(2).strip().strip('"').strip("'")
+            out[kv.group(1).lower()] = val
+    return out
+
+
+def extract_skill_description(skill_dir: Path) -> str:
+    sk_md = skill_dir / "SKILL.md"
+    if not sk_md.is_file():
+        return "本机技能"
+    text = sk_md.read_text(encoding="utf-8", errors="replace")
+    fm = parse_frontmatter(text)
+    raw = fm.get("description", "")
+    if raw and raw not in ("|", ">", ">-"):
+        first = re.split(r"[。！？.!?]\s*", raw)[0].strip()
+        if 4 <= len(first) <= 64:
+            return first
+        return raw[:60]
+    for line in text.splitlines():
+        s = line.strip()
+        if s and not s.startswith("#") and not s.startswith("---") and not re.match(r"^[a-zA-Z_-]+\s*:", s):
+            return s[:60]
+    return "本机技能"
+
+
+def classify_skill_category(name: str, desc: str) -> tuple[str, str]:
+    blob = f"{name} {desc}".lower()
+    if re.search(r"(design|chart|graph|visual|ui|ux|css|figma|slide|视觉|图表|排版|网页|设计)", blob):
+        return ("visual", "视觉与设计")
+    if re.search(r"(write|writing|speak|doc|prd|translate|copy|blog|summary|表达|说人话|写作|改稿|翻译|文档|产品)", blob):
+        return ("writing", "表达与文档")
+    if re.search(r"(review|test|debug|git|deploy|ci|cd|code|refactor|sql|api|研发|代码|测试|发布|调试|构建)", blob):
+        return ("engineering", "研发与工程")
+    return ("workflow", "工作流与效率")
+
+
+def _is_private_ip(ip_str: str) -> bool:
+    try:
+        ip = ipaddress.ip_address(ip_str)
+        return ip.is_private and not ip.is_loopback
+    except ValueError:
+        return False
+
+
+def scan_content_for_secrets(file_pairs: list[tuple[str, bytes]]) -> list[str]:
+    hits: list[str] = []
+    for rel, raw in file_pairs:
+        if len(raw) > 512_000:
+            continue
+        text = raw.decode("utf-8", errors="ignore")
+        for rule_name, pat in SECRET_PATTERNS:
+            if pat.search(text):
+                hits.append(f"{rel}: 命中安全规则 `{rule_name}`")
+                if len(hits) >= 5:
+                    return hits
+    return hits
+
+
+def run_secret_guard(payload: Any, home: Path) -> list[dict[str, str]]:
+    """Verify an outbound ledger/bundle payload contains no secrets, raw home paths, or prompt bodies."""
+    findings: list[dict[str, str]] = []
+    home_str = str(home)
+    forbidden_keys = {"prompt", "target_thread_id", "helper_token", "github_token", "passcode"}
+
+    def walk(obj: Any, path_str: str) -> None:
+        if isinstance(obj, dict):
+            for k, v in obj.items():
+                if str(k) in forbidden_keys:
+                    findings.append({"path": f"{path_str}.{k}", "rule": "forbidden_field"})
+                walk(v, f"{path_str}.{k}")
+        elif isinstance(obj, list):
+            for idx, item in enumerate(obj):
+                walk(item, f"{path_str}[{idx}]")
+        elif isinstance(obj, str):
+            if home_str and len(home_str) > 3 and home_str in obj:
+                findings.append({"path": path_str, "rule": "raw_home_path"})
+            for rule_name, pat in SECRET_PATTERNS:
+                if pat.search(obj):
+                    findings.append({"path": path_str, "rule": rule_name})
+
+    walk(payload, "$")
+    return findings
+
+
+def classify_skill_sensitivity(
+    skill_name: str,
+    skill_dir: Path,
+    *,
+    local_only_overrides: set[str] | None = None,
+    sync_allowed_overrides: set[str] | None = None,
+) -> dict[str, Any]:
+    """Generalized, company-agnostic sensitivity classifier.
+
+    Evaluates 5 universal signal categories (explicit markers, internal network hosts/IPs,
+    hardcoded credentials, generic internal/confidential policy semantics, and enterprise
+    mount locations). Never hardcodes specific employer or vendor names.
+    """
+    local_overrides = local_only_overrides or set()
+    allow_overrides = sync_allowed_overrides or set()
+
+    if skill_name in local_overrides:
+        return {
+            "local_only": True,
+            "auto_detected": False,
+            "user_override": "local_only",
+            "reasons": ["user_marked_local_only"],
+            "reason_summary": "已手动设为仅本机保留",
+        }
+
+    reasons: list[str] = []
+    reason_labels: list[str] = []
+
+    def add_reason(code: str, label: str) -> None:
+        if code not in reasons:
+            reasons.append(code)
+            reason_labels.append(label)
+
+    # Signal 1: Explicit marker files or frontmatter flags
+    if (skill_dir / ".nosync").exists() or (skill_dir / ".local-only").exists():
+        add_reason("explicit_marker", "目录包含 .nosync / .local-only 标记")
+
+    # Signal 5: Enterprise/system managed symlink source path
+    try:
+        if skill_dir.is_symlink():
+            target = skill_dir.resolve()
+            target_parts = {p.lower() for p in target.parts}
+            if str(target).startswith(("/opt/", "/etc/")) or bool(target_parts & ENTERPRISE_PATH_SEGMENTS):
+                add_reason("enterprise_mount_source", "来源于企业/系统受管目录")
+    except OSError:
+        pass
+
+    file_pairs = read_skill_dir_files(skill_dir, max_files=60)
+    combined_text_chunks: list[str] = []
+    has_hard_secret = False
+    has_internal_net = False
+
+    for rel, raw in file_pairs:
+        if len(raw) > 256_000:
+            continue
+        text = raw.decode("utf-8", errors="ignore")
+        if rel == "SKILL.md":
+            raw_fm = extract_raw_frontmatter(text)
+            fm = parse_frontmatter(text)
+            if (
+                fm.get("private", "").lower() == "true"
+                or fm.get("internal", "").lower() == "true"
+                or fm.get("sync", "").lower() == "false"
+                or fm.get("local_only", "").lower() == "true"
+                or fm.get("scope", "").lower() in ("local_only", "work_only", "internal")
+            ):
+                add_reason("explicit_marker", "SKILL.md 声明为内部或不同步")
+            if has_private_service_dependency(raw_fm):
+                add_reason("private_service_dependency", "声明了企业内部私域 MCP / RPC 服务依赖")
+        combined_text_chunks.append(text[:12000])
+
+        # Signal 2: Internal network hosts or RFC1918 private IPs
+        if not has_internal_net:
+            if INTERNAL_HOST_RE.search(text):
+                has_internal_net = True
+            else:
+                for ip_match in PRIVATE_IPV4_RE.findall(text):
+                    if _is_private_ip(ip_match):
+                        has_internal_net = True
+                        break
+
+        # Signal 3: Embedded secrets / credentials (excluding raw_home_path for local-only flag)
+        if not has_hard_secret:
+            for rule_name, pat in SECRET_PATTERNS:
+                if rule_name == "raw_home_path":
+                    continue
+                if pat.search(text):
+                    has_hard_secret = True
+                    break
+
+    if has_internal_net:
+        add_reason("internal_network", "包含企业内网域名或私有 IP 地址")
+    if has_hard_secret:
+        add_reason("secret_material", "包含疑似密钥、Token 或凭据特征")
+
+    # Signal 4: Generalized corporate/confidential semantic policy
+    combined_blob = "\n".join(combined_text_chunks)
+    if STRONG_INTERNAL_POLICY_RE.search(combined_blob):
+        add_reason("internal_policy", "内容声明仅限内部使用或禁止外传")
+    else:
+        moderate_hits = [code for code, pat in MODERATE_CORP_SIGNALS if pat.search(combined_blob)]
+        if len(moderate_hits) >= 2:
+            add_reason("internal_infra_signals", "命中多项企业内部基础设施特征")
+
+    auto_flagged = len(reasons) > 0
+    if skill_name in allow_overrides and not has_hard_secret:
+        return {
+            "local_only": False,
+            "auto_detected": False,
+            "user_override": "sync_allowed",
+            "reasons": [],
+            "reason_summary": "",
+        }
+
+    return {
+        "local_only": auto_flagged,
+        "auto_detected": auto_flagged,
+        "user_override": None,
+        "reasons": reasons,
+        "reason_summary": "；".join(reason_labels[:2]) if reason_labels else "",
+    }
+
+
+# ---------------------------------------------------------------------------
+# Non-Destructive Global Rules Sync (Tool-Neutral Canonical Store)
+# ---------------------------------------------------------------------------
+
+
+def extract_synced_rule_body(text: str) -> str:
+    """Strip outer sync markers if present, returning clean rule body."""
+    for start_m, end_m in (
+        (RULE_MARKER_START, RULE_MARKER_END),
+        (LEGACY_RULE_MARKER_START, LEGACY_RULE_MARKER_END),
+    ):
+        s = text.find(start_m)
+        e = text.find(end_m)
+        if s != -1 and e != -1 and e > s:
+            inner = text[s + len(start_m) : e].strip()
+            # Drop optional auto-generated heading line
+            lines = inner.splitlines()
+            if lines and lines[0].startswith("## 全局协作"):
+                inner = "\n".join(lines[1:]).strip()
+            return inner
+    return text.strip()
+
+
+def build_synced_rule_content(existing: str, canonical_rules: str, fmt: str = "markdown_block") -> str:
+    """Inject canonical rules inside marker blocks while preserving all client-specific content."""
+    body = canonical_rules.strip()
+    synced_block = f"{RULE_MARKER_START}\n{body}\n{RULE_MARKER_END}"
+
+    if fmt == "cursor_mdc":
+        header = "---\ndescription: Global collaboration rules synced by Agent Sync\nalwaysApply: true\n---\n\n"
+        if not existing.strip():
+            return header + synced_block + "\n"
+        # Replace existing marker block if present, preserving any custom frontmatter/notes
+        for start_m, end_m in ((RULE_MARKER_START, RULE_MARKER_END), (LEGACY_RULE_MARKER_START, LEGACY_RULE_MARKER_END)):
+            s = existing.find(start_m)
+            e = existing.find(end_m)
+            if s != -1 and e != -1 and e > s:
+                before = existing[:s].rstrip()
+                after = existing[e + len(end_m) :].lstrip("\n")
+                parts = [p for p in (before, synced_block, after) if p]
+                return "\n\n".join(parts).rstrip() + "\n"
+        return existing.rstrip() + "\n\n" + synced_block + "\n"
+
+    # Standard markdown_block: preserve client-specific sections outside markers
+    if not existing.strip():
+        return synced_block + "\n"
+
+    for start_m, end_m in ((RULE_MARKER_START, RULE_MARKER_END), (LEGACY_RULE_MARKER_START, LEGACY_RULE_MARKER_END)):
+        s = existing.find(start_m)
+        e = existing.find(end_m)
+        if s != -1 and e != -1 and e > s:
+            before = existing[:s].rstrip()
+            after = existing[e + len(end_m) :].lstrip("\n")
+            parts = [p for p in (before, synced_block, after) if p]
+            return "\n\n".join(parts).rstrip() + "\n"
+
+    # If existing file literally equals canonical rules (or starts with it verbatim), wrap cleanly or keep exact
+    if existing.strip() == body:
+        return body + "\n"
+    if existing.strip().startswith(body):
+        return existing.rstrip() + "\n"
+
+    return existing.rstrip() + "\n\n" + synced_block + "\n"
+
+
+def is_rule_target_synced(existing: str, canonical_rules: str) -> bool:
+    if not existing.strip() or not canonical_rules.strip():
+        return False
+    norm_canon = canonical_rules.strip()
+    norm_exist = existing.strip()
+    if norm_exist == norm_canon or norm_exist.startswith(norm_canon):
+        return True
+    extracted = extract_synced_rule_body(existing)
+    if extracted == norm_canon:
+        return True
+    # Also tolerate leading "# ..." heading stripped when synced into sub-section
+    lines = norm_canon.splitlines()
+    if len(lines) > 1 and lines[0].startswith("# "):
+        without_h1 = "\n".join(lines[1:]).strip()
+        if without_h1 and (without_h1 in existing or extracted == without_h1):
+            return True
+    return False
+
+
+def parse_global_rule_digest(md: str) -> list[dict[str, Any]]:
+    bullets: list[str] = []
+    for raw in str(md or "").splitlines():
+        m = re.match(r"^\s*[-*]\s+(.+)$", raw)
+        if m:
+            bullets.append(m.group(1).strip())
+    if not bullets:
+        return []
+    groups = [
+        {"topic": "表达与语言", "items": []},
+        {"topic": "协作与授权", "items": []},
+        {"topic": "工程与交付", "items": []},
+        {"topic": "其他规则", "items": []},
+    ]
+    for b in bullets:
+        low = b.lower()
+        if re.search(r"(中文|英文|简洁|结论|表达|语气|格式|concise|language|tone|plain)", low):
+            groups[0]["items"].append(b)
+        elif re.search(r"(授权|确认|询问|范围|停止|边界|ask|confirm|permission|scope)", low):
+            groups[1]["items"].append(b)
+        elif re.search(r"(测试|验证|提交|pr|git|代码|最简|根因|交付|test|verify|commit|refactor|clean)", low):
+            groups[2]["items"].append(b)
+        else:
+            groups[3]["items"].append(b)
+    return [g for g in groups if g["items"]]
+
+
+def build_short_diff(old_text: str, new_text: str, label: str, max_lines: int = 36) -> list[str]:
+    diff = list(
+        difflib.unified_diff(
+            old_text.splitlines(),
+            new_text.splitlines(),
+            fromfile=f"a/{label}",
+            tofile=f"b/{label}",
+            lineterm="",
+            n=2,
+        )
+    )
+    if len(diff) > max_lines:
+        return diff[:max_lines] + [f"... (共 {len(diff)} 行差异，已截断)"]
+    return diff
+
+
+# ---------------------------------------------------------------------------
+# Multi-Agent Automations Discovery (Generic & Read-Only)
+# ---------------------------------------------------------------------------
+
+
+def parse_rrule_human(rrule: str) -> tuple[str, bool]:
+    if not rrule:
+        return ("周期任务", False)
+    raw = rrule.replace("RRULE:", "").strip()
+    parts: dict[str, str] = {}
+    for seg in raw.split(";"):
+        if "=" in seg:
+            k, v = seg.split("=", 1)
+            parts[k.upper()] = v.upper()
+
+    freq = parts.get("FREQ", "")
+    byday = parts.get("BYDAY", "")
+    byhour = parts.get("BYHOUR", "")
+    bymin = parts.get("BYMINUTE", "0")
+    interval = parts.get("INTERVAL", "1")
+    bymonth = parts.get("BYMONTH", "")
+    bymonthday = parts.get("BYMONTHDAY", "")
+
+    def fmt_times() -> str:
+        mins = int(bymin.split(",")[0]) if bymin.split(",")[0].isdigit() else 0
+        hours = [int(h) for h in byhour.split(",") if h.isdigit()]
+        if not hours:
+            return ""
+        return " / ".join(f"{h:02d}:{mins:02d}" for h in hours)
+
+    day_map = {"MO": "周一", "TU": "周二", "WE": "周三", "TH": "周四", "FR": "周五", "SA": "周六", "SU": "周日"}
+    tstr = fmt_times()
+
+    if freq == "YEARLY" and bymonth and bymonthday:
+        return (f"单次 {bymonth} 月 {bymonthday} 日 {tstr}".strip(), True)
+    if freq == "DAILY":
+        return (f"每天 {tstr}".strip() if tstr else "每天", False)
+    if freq == "WEEKLY":
+        days = [d for d in byday.split(",") if d]
+        if set(days) == {"MO", "TU", "WE", "TH", "FR"}:
+            return (f"工作日 {tstr}".strip(), False)
+        if len(days) == 1 and days[0] in day_map:
+            return (f"每{day_map[days[0]]} {tstr}".strip(), False)
+        cn_days = "、".join(day_map.get(d, d) for d in days)
+        return (f"每{cn_days} {tstr}".strip() if cn_days else f"每周 {tstr}".strip(), False)
+    if freq == "HOURLY":
+        return (f"每 {interval} 小时", False)
+    if freq == "MINUTELY":
+        return (f"每 {interval} 分钟", False)
+    return (raw, False)
+
+
+def extract_toml_str(txt: str, key: str) -> str:
+    m = re.search(rf'(?m)^{key}\s*=\s*"""(.*?)"""', txt, re.S)
+    if m:
+        return m.group(1)
+    m = re.search(rf'(?m)^{key}\s*=\s*"((?:[^"\\]|\\.)*)"', txt)
+    if m:
+        return m.group(1).replace('\\"', '"').replace("\\n", "\n")
+    return ""
+
+
+def collect_automations(home: Path) -> list[dict[str, Any]]:
+    """Collect read-only sanitized automation metadata across Codex, Antigravity, WorkBuddy, OpenClaw, Hermes & LaunchAgents."""
+    items: list[dict[str, Any]] = []
+
+    # 1. Codex automations
+    auto_root = home / ".codex/automations"
+    if auto_root.is_dir():
+        db_meta: dict[str, dict[str, Any]] = {}
+        for dbname in ("codex-dev.db", "codex.db"):
+            db_path = home / ".codex/sqlite" / dbname
+            if not db_path.is_file():
+                continue
+            try:
+                con = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=1.5)
+                for aid, status, last_ms, next_ms in con.execute(
+                    "SELECT id, status, last_run_at, next_run_at FROM automations"
+                ):
+                    cur = db_meta.get(aid, {})
+                    if last_ms:
+                        cur["last_run_at"] = ts_to_iso(last_ms)
+                    cur["next_run_at"] = ts_to_iso(next_ms) if next_ms else None
+                    cur["status"] = str(status or "ACTIVE").upper()
+                    db_meta[aid] = cur
+                con.close()
+            except sqlite3.Error:
+                continue
+
+        for sub in sorted(auto_root.iterdir()):
+            toml_path = sub / "automation.toml"
+            if not sub.is_dir() or not toml_path.is_file():
+                continue
+            txt = toml_path.read_text(encoding="utf-8", errors="replace")
+            aid = extract_toml_str(txt, "id") or sub.name
+            raw_name = extract_toml_str(txt, "name") or aid
+            prompt = extract_toml_str(txt, "prompt")
+            rrule = extract_toml_str(txt, "rrule")
+            status = (db_meta.get(aid, {}).get("status") or extract_toml_str(txt, "status") or "ACTIVE").upper()
+            last_run_at = db_meta.get(aid, {}).get("last_run_at")
+            next_run_at = db_meta.get(aid, {}).get("next_run_at") if status == "ACTIVE" else None
+
+            mem_path = sub / "memory.md"
+            if mem_path.is_file():
+                m = re.search(r"Run:\s*(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z)", mem_path.read_text(errors="replace"))
+                if m:
+                    try:
+                        mem_iso = datetime.fromisoformat(m.group(1).replace("Z", "+00:00")).astimezone().isoformat(timespec="seconds")
+                        if not last_run_at or mem_iso > last_run_at:
+                            last_run_at = mem_iso
+                    except ValueError:
+                        pass
+
+            sched_human, one_time = parse_rrule_human(rrule)
+            clean_name = scrub_home_path(raw_name.strip(), home)
+            short_name = re.split(r"[：:]", clean_name, maxsplit=1)[0].strip() if len(clean_name) > 26 else clean_name
+            pl = prompt.lower()
+            category = "sync" if ("sync" in aid.lower() or "同步" in clean_name) else ("maintenance" if ("clean" in aid.lower() or "清理" in clean_name) else "workflow")
+            syncs_github = bool(("git push" in pl or "sync-ledger" in pl) and "不推送" not in pl)
+            items.append(
+                {
+                    "id": aid,
+                    "agent": "codex",
+                    "agent_label": "Codex",
+                    "source": "codex-automation",
+                    "name": clean_name,
+                    "short_name": short_name or aid,
+                    "short_desc": clean_name,
+                    "status": status,
+                    "one_time": one_time,
+                    "schedule_human": sched_human,
+                    "category": category,
+                    "syncs_github": syncs_github,
+                    "last_run_at": last_run_at,
+                    "next_run_at": next_run_at,
+                }
+            )
+
+    # 2. Antigravity sidecars
+    ag_sidecars = home / ".gemini/config/sidecars"
+    ag_cfg_path = home / ".gemini/config/config.json"
+    ag_enabled: dict[str, bool] = {}
+    if ag_cfg_path.is_file():
+        try:
+            ag_cfg = json.loads(ag_cfg_path.read_text(encoding="utf-8"))
+            for sk, sv in (ag_cfg.get("sidecars") or {}).items():
+                if isinstance(sv, dict) and "enabled" in sv:
+                    ag_enabled[str(sk)] = bool(sv["enabled"])
+        except (OSError, json.JSONDecodeError):
+            pass
+
+    if ag_sidecars.is_dir():
+        for sdir in sorted(ag_sidecars.iterdir()):
+            sc_json = sdir / "sidecar.json"
+            if not sc_json.is_file():
+                continue
+            try:
+                sc = json.loads(sc_json.read_text(encoding="utf-8"))
+            except (OSError, json.JSONDecodeError):
+                continue
+            sid = sdir.name
+            dname = scrub_home_path(str(sc.get("display_name") or sid), home)
+            raw_desc = scrub_home_path(str(sc.get("description") or "Antigravity 后台自动化任务"), home)
+            short_desc = raw_desc.split("。")[0].strip()
+            args_list = sc.get("args") or []
+            is_sched = sc.get("builtin") == "schedule"
+            sched_human = str(args_list[0]).replace("CRON_TZ=Asia/Shanghai ", "") if (is_sched and args_list) else "常驻监听"
+            ev_dir = home / ".gemini/antigravity/sidecar_data" / sid / "events"
+            last_run_at = None
+            if ev_dir.is_dir():
+                evs = sorted(ev_dir.iterdir(), key=lambda x: x.stat().st_mtime)
+                if evs:
+                    last_run_at = ts_to_iso(evs[-1].stat().st_mtime)
+            items.append(
+                {
+                    "id": f"antigravity:{sid}",
+                    "agent": "antigravity",
+                    "agent_label": "Antigravity",
+                    "source": "antigravity-sidecar",
+                    "name": dname,
+                    "short_name": dname,
+                    "short_desc": short_desc,
+                    "status": "ACTIVE" if ag_enabled.get(sid, True) else "PAUSED",
+                    "one_time": False,
+                    "schedule_human": sched_human,
+                    "category": "workflow",
+                    "syncs_github": "git" in raw_desc.lower(),
+                    "last_run_at": last_run_at,
+                    "next_run_at": None,
+                }
+            )
+
+    # 3. WorkBuddy automations.db
+    wb_db = home / "Library/Application Support/WorkBuddy/automations/automations.db"
+    if wb_db.is_file():
+        try:
+            con = sqlite3.connect(f"file:{wb_db}?mode=ro", uri=True, timeout=1.5)
+            rows = con.execute("SELECT id, name, status, rrule, last_run_at, next_run_at FROM automations").fetchall()
+            con.close()
+            for aid, wname, wstatus, wrrule, wlast, wnext in rows:
+                sched_h, is_once = parse_rrule_human(str(wrrule or ""))
+                clean_wname = scrub_home_path(str(wname or aid).strip(), home)
+                items.append(
+                    {
+                        "id": f"workbuddy:{aid}",
+                        "agent": "workbuddy",
+                        "agent_label": "WorkBuddy",
+                        "source": "workbuddy-automation",
+                        "name": clean_wname,
+                        "short_name": clean_wname,
+                        "short_desc": "WorkBuddy 定时任务",
+                        "status": str(wstatus or "ACTIVE").upper(),
+                        "one_time": is_once,
+                        "schedule_human": sched_h,
+                        "category": "workflow",
+                        "syncs_github": False,
+                        "last_run_at": ts_to_iso(wlast) if isinstance(wlast, (int, float)) else None,
+                        "next_run_at": ts_to_iso(wnext) if isinstance(wnext, (int, float)) else None,
+                    }
+                )
+        except sqlite3.Error:
+            pass
+
+    # 4. OpenClaw / Hermes cron jobs.json (optional)
+    for agent_id, agent_label, cron_file in (
+        ("openclaw", "OpenClaw", home / ".openclaw/cron/jobs.json"),
+        ("hermes", "Hermes", home / ".hermes/cron/jobs.json"),
+    ):
+        if not cron_file.is_file():
+            continue
+        try:
+            raw_jobs = json.loads(cron_file.read_text(encoding="utf-8"))
+            job_list = raw_jobs.get("jobs", raw_jobs) if isinstance(raw_jobs, dict) else raw_jobs
+            if not isinstance(job_list, list):
+                continue
+            for job in job_list:
+                if not isinstance(job, dict):
+                    continue
+                jid = str(job.get("id") or job.get("name") or "job")
+                jname = scrub_home_path(str(job.get("name") or jid), home)
+                enabled = job.get("enabled", True) is not False
+                sched = str(job.get("schedule") or job.get("cron") or "周期任务")
+                items.append(
+                    {
+                        "id": f"{agent_id}:{jid}",
+                        "agent": agent_id,
+                        "agent_label": agent_label,
+                        "source": f"{agent_id}-cron",
+                        "name": jname,
+                        "short_name": jname,
+                        "short_desc": f"{agent_label} 定时任务",
+                        "status": "ACTIVE" if enabled else "PAUSED",
+                        "one_time": False,
+                        "schedule_human": sched,
+                        "category": "workflow",
+                        "syncs_github": False,
+                        "last_run_at": ts_to_iso(job.get("last_run_at")) if isinstance(job.get("last_run_at"), (int, float)) else None,
+                        "next_run_at": None,
+                    }
+                )
+        except (OSError, json.JSONDecodeError):
+            pass
+
+    # 5. Relevant AI workflow LaunchAgents (macOS)
+    la_dir = home / "Library/LaunchAgents"
+    skip_prefixes = ("com.apple.", "com.google.", "com.microsoft.", "com.adobe.")
+    if la_dir.is_dir():
+        for plist_path in sorted(la_dir.glob("*.plist")):
+            lname = plist_path.name.lower()
+            if any(lname.startswith(p) for p in skip_prefixes):
+                continue
+            if not any(k in lname for k in ("agentsync", "agent-sync", "codex", "claude", "openclaw", "hermes", "workbuddy")):
+                continue
+            try:
+                with plist_path.open("rb") as fh:
+                    pl = plistlib.load(fh)
+            except Exception:
+                continue
+            label = str(pl.get("Label") or plist_path.stem)
+            disabled = bool(pl.get("Disabled", False))
+            interval = pl.get("StartInterval")
+            if label == "com.agentsync.helper":
+                short_name = "Agent Sync 本机助手"
+                short_desc = "常驻提供本地看板界面并检测各 AI 工具配置状态"
+                sched_human = "开机自启 / 实时响应"
+                cat = "sync"
+                syncs_gh = False
+            else:
+                short_name = label.split(".")[-1]
+                short_desc = "macOS 后台守护任务"
+                sched_human = f"每 {max(1, int(interval) // 3600)} 小时" if isinstance(interval, int) and interval >= 3600 else "登录时启动"
+                cat = "workflow"
+                syncs_gh = False
+            items.append(
+                {
+                    "id": label,
+                    "agent": "macos",
+                    "agent_label": "macOS 后台",
+                    "source": "macos-launchagent",
+                    "name": label,
+                    "short_name": short_name,
+                    "short_desc": short_desc,
+                    "status": "PAUSED" if disabled else "ACTIVE",
+                    "one_time": False,
+                    "schedule_human": sched_human,
+                    "category": cat,
+                    "syncs_github": syncs_gh,
+                    "last_run_at": None,
+                    "next_run_at": None,
+                }
+            )
+
+    items.sort(key=lambda x: (0 if x["status"] == "ACTIVE" else 1, x["agent"], x["id"]))
+    return items
+
+
+# ---------------------------------------------------------------------------
+# Git Helpers (Used Only in Cross-Device GitHub Mode)
+# ---------------------------------------------------------------------------
+
+
+def git_last_commit_iso(repo: Path, relpath: str, ref: str = "origin/main") -> str | None:
+    proc = run_cmd(["git", "log", "-1", "--format=%cI", ref, "--", relpath], cwd=repo, timeout=8.0)
+    if (proc.returncode != 0 or not proc.stdout.strip()) and ref != "HEAD":
+        proc = run_cmd(["git", "log", "-1", "--format=%cI", "HEAD", "--", relpath], cwd=repo, timeout=8.0)
+    if proc.returncode != 0 or not proc.stdout.strip():
+        return None
+    try:
+        return datetime.fromisoformat(proc.stdout.strip().replace("Z", "+00:00")).astimezone().isoformat(timespec="seconds")
+    except ValueError:
+        return None
+
+
+def git_read_ref_blob(repo: Path, ref: str, relpath: str) -> bytes | None:
+    try:
+        proc = subprocess.run(
+            ["git", "show", f"{ref}:{relpath}"],
+            cwd=str(repo),
+            capture_output=True,
+            timeout=8.0,
+        )
+        return proc.stdout if proc.returncode == 0 else None
+    except Exception:
+        return None
+
+
+def list_git_tree_blobs(repo: Path, ref: str, dir_relpath: str) -> list[tuple[str, str, str]]:
+    prefix = dir_relpath.rstrip("/") + "/"
+    proc = run_cmd(["git", "ls-tree", "-r", ref, "--", dir_relpath], cwd=repo, timeout=8.0)
+    if proc.returncode != 0 or not proc.stdout.strip():
+        return []
+    out: list[tuple[str, str, str]] = []
+    for line in proc.stdout.splitlines():
+        if "\t" not in line:
+            continue
+        meta, path_str = line.split("\t", 1)
+        parts = meta.split()
+        if len(parts) < 3 or parts[1] != "blob":
+            continue
+        if not path_str.startswith(prefix):
+            continue
+        rel = path_str[len(prefix) :]
+        if any(p in LOCAL_ONLY_PARTS for p in Path(rel).parts) or Path(rel).suffix in (".pyc", ".pyo", ".bak"):
+            continue
+        out.append((rel, parts[0], parts[2]))
+    out.sort(key=lambda x: Path(x[0]).parts)
+    return out
+
+
+def origin_skill_hash(repo: Path, skill_name: str, ref: str = "origin/main") -> str | None:
+    blobs = list_git_tree_blobs(repo, ref, f"skills/{skill_name}")
+    if not blobs and ref != "HEAD":
+        blobs = list_git_tree_blobs(repo, "HEAD", f"skills/{skill_name}")
+    if not blobs:
+        return None
+    h = hashlib.sha256()
+    for rel, _, blob_sha in blobs:
+        try:
+            bproc = subprocess.run(["git", "cat-file", "blob", blob_sha], cwd=str(repo), capture_output=True, timeout=8.0)
+            if bproc.returncode != 0:
+                return None
+            data = bproc.stdout
+        except Exception:
+            return None
+        h.update(rel.encode("utf-8"))
+        h.update(b"\0")
+        h.update(data)
+        h.update(b"\0")
+    return h.hexdigest()[:10]
+
+
+def read_remote_ledger_devices(repo: Path, local_device_id: str, *, fetch: bool = False) -> list[dict[str, Any]]:
+    if fetch:
+        run_cmd(
+            ["git", "-c", "http.version=HTTP/1.1", "fetch", "--no-tags", "origin", "refs/heads/sync-ledger:refs/remotes/origin/sync-ledger"],
+            cwd=repo,
+            timeout=15.0,
+        )
+    ls = run_cmd(["git", "ls-tree", "--name-only", "refs/remotes/origin/sync-ledger", "--", "devices/"], cwd=repo, timeout=6.0)
+    if ls.returncode != 0 or not ls.stdout.strip():
+        return []
+    remotes: list[dict[str, Any]] = []
+    for rel in ls.stdout.splitlines():
+        if not rel.endswith(".json"):
+            continue
+        raw = git_read_ref_blob(repo, "refs/remotes/origin/sync-ledger", rel)
+        if not raw:
+            continue
+        try:
+            obj = json.loads(raw.decode("utf-8"))
+        except (UnicodeDecodeError, json.JSONDecodeError):
+            continue
+        dev_id = (obj.get("device") or {}).get("id")
+        if dev_id and dev_id != local_device_id:
+            remotes.append(obj)
+    return remotes
+
+
+# ---------------------------------------------------------------------------
+# Client Scanning & Unified Local/Multi-Device State Builder
+# ---------------------------------------------------------------------------
+
+
+def discover_client_skill_dirs(home: Path, adapter: dict[str, Any]) -> list[Path]:
+    roots: list[Path] = []
+    for raw in adapter.get("skill_dirs") or []:
+        p = expand_path(raw, home)
+        if p not in roots:
+            roots.append(p)
+    extra_json = adapter.get("extra_skills_json")
+    if extra_json:
+        cfg_file = expand_path(extra_json, home)
+        if cfg_file.is_file():
+            try:
+                cfg = json.loads(cfg_file.read_text(encoding="utf-8"))
+                for entry in cfg.get("entries") or []:
+                    raw_p = entry.get("path") if isinstance(entry, dict) else (entry if isinstance(entry, str) else None)
+                    if raw_p:
+                        p = expand_path(str(raw_p), home)
+                        if p not in roots:
+                            roots.append(p)
+            except (OSError, json.JSONDecodeError):
+                pass
+    return roots
+
+
+def discover_client_rule_paths(home: Path, adapter: dict[str, Any]) -> list[tuple[Path, str]]:
+    out: list[tuple[Path, str]] = []
+    for rt in adapter.get("rule_targets") or []:
+        primary = expand_path(rt["path"], home)
+        fmt = rt.get("format", "markdown_block")
+        out.append((primary, fmt))
+        glob_pat = rt.get("discover_glob")
+        if glob_pat:
+            # Handle simple `~/prefix/pattern/file`
+            expanded = expand_path(glob_pat, home)
+            base = expanded.parent.parent if "*" in expanded.parent.name else expanded.parent
+            if base.is_dir():
+                for candidate in sorted(base.glob(str(expanded.relative_to(base)))):
+                    if candidate.is_file() and candidate not in [p for p, _ in out]:
+                        out.append((candidate, fmt))
+    return out
+
+
+def is_adapter_installed(home: Path, adapter: dict[str, Any]) -> bool:
+    for d in adapter.get("detect_dirs") or []:
+        if expand_path(d, home).is_dir():
+            return True
+    for app in adapter.get("detect_apps") or []:
+        if Path(app).exists():
+            return True
+    return False
+
+
+def scan_skills_in_dir(root_dir: Path, *, nested: bool = False) -> dict[str, Path]:
+    found: dict[str, Path] = {}
+    if not root_dir.is_dir():
+        return found
+    for entry in sorted(root_dir.iterdir()):
+        if entry.name.startswith("."):
+            continue
+        if not entry.is_dir():
+            continue
+        if (entry / "SKILL.md").is_file():
+            found.setdefault(entry.name, entry)
+        elif nested:
+            # Hermes supports category/<skill>/SKILL.md
+            for sub in sorted(entry.iterdir()):
+                if sub.name.startswith(".") or not sub.is_dir():
+                    continue
+                if (sub / "SKILL.md").is_file():
+                    found.setdefault(sub.name, sub)
+    return found
+
+
+def resolve_canonical_rules(home: Path, cfg: dict[str, Any], adapters: list[dict[str, Any]], repo: Path | None) -> tuple[Path | None, str, str | None]:
+    """Return (canonical_path, text, mtime_iso) without overwriting user's files."""
+    if repo and (repo / "rules/AGENTS.global.md").is_file():
+        p = repo / "rules/AGENTS.global.md"
+        txt = p.read_text(encoding="utf-8", errors="replace")
+        return p, txt, ts_to_iso(p.stat().st_mtime)
+
+    store_rules = agent_sync_dir(home) / "store/rules.md"
+    if store_rules.is_file() and store_rules.stat().st_size > 0:
+        txt = store_rules.read_text(encoding="utf-8", errors="replace")
+        return store_rules, txt, ts_to_iso(store_rules.stat().st_mtime)
+
+    # Auto-detect best existing rule file across installed clients:
+    # Prefer dedicated rules files (CLAUDE.md, AGENTS.md, GEMINI.md, Cursor .mdc)
+    # over mixed persona/memory files (SOUL.md, MEMORY.md, workspace AGENTS.md) unless already marked.
+    primary_best: tuple[float, Path, str] | None = None
+    fallback_best: tuple[float, Path, str] | None = None
+    for adapter in adapters:
+        if not is_adapter_installed(home, adapter):
+            continue
+        is_mixed_adapter = any(rt.get("mixed_content") for rt in (adapter.get("rule_targets") or []))
+        for rpath, _ in discover_client_rule_paths(home, adapter):
+            if rpath.is_file() and rpath.stat().st_size > 0:
+                txt = rpath.read_text(encoding="utf-8", errors="replace")
+                has_marker = RULE_MARKER_START in txt or LEGACY_RULE_MARKER_START in txt
+                body = extract_synced_rule_body(txt)
+                if not body:
+                    continue
+                mt = rpath.stat().st_mtime
+                if not is_mixed_adapter or has_marker:
+                    if primary_best is None or mt > primary_best[0]:
+                        primary_best = (mt, rpath, body)
+                else:
+                    if fallback_best is None or mt > fallback_best[0]:
+                        fallback_best = (mt, rpath, body)
+    chosen = primary_best or fallback_best
+    if chosen:
+        return chosen[1], chosen[2], ts_to_iso(chosen[0])
+    return None, "", None
+
+
+def collect_device_snapshot(
+    *,
+    home: Path | None = None,
+    repo_dir: Path | None = None,
+    cfg: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    home_path = (home or Path.home()).expanduser()
+    config = cfg or load_config(home_path)
+    repo = get_active_repo_dir(home_path, config, explicit_repo=repo_dir)
+    is_github_mode = repo is not None
+    adapters = get_all_adapters(config)
+    now_iso = now_local_iso()
+
+    local_only_overrides = set(config.get("local_only_skills") or [])
+    sync_allowed_overrides = set(config.get("sync_allowed_skills") or [])
+
+    # Repo info (GitHub mode only)
+    repo_info: dict[str, Any] = {
+        "enabled": is_github_mode,
+        "name": config.get("github_repo"),
+        "branch": "main",
+        "head_sha": "",
+        "remote_sha": "",
+        "head_committed_at": None,
+        "ahead": 0,
+        "behind": 0,
+    }
+    head_is_ancestor = True
+    origin_rules_sha: str | None = None
+    origin_rules_at: str | None = None
+    if repo:
+        repo_url = run_cmd(["git", "remote", "get-url", "origin"], cwd=repo, timeout=4.0).stdout.strip()
+        m_repo = re.search(r"github\.com[:/]([^/]+/[^/.]+?)(?:\.git)?$", repo_url)
+        if m_repo:
+            repo_info["name"] = m_repo.group(1)
+        repo_info["head_sha"] = run_cmd(["git", "rev-parse", "--short=7", "HEAD"], cwd=repo, timeout=4.0).stdout.strip()
+        repo_info["remote_sha"] = run_cmd(["git", "rev-parse", "--short=7", "origin/main"], cwd=repo, timeout=4.0).stdout.strip() or repo_info["head_sha"]
+        repo_info["head_committed_at"] = git_last_commit_iso(repo, ".", ref="HEAD")
+        ab_raw = run_cmd(["git", "rev-list", "--left-right", "--count", "HEAD...origin/main"], cwd=repo, timeout=4.0).stdout.strip()
+        if ab_raw and len(ab_raw.split()) == 2 and all(x.isdigit() for x in ab_raw.split()):
+            repo_info["ahead"], repo_info["behind"] = map(int, ab_raw.split())
+        head_is_ancestor = run_cmd(["git", "merge-base", "--is-ancestor", "HEAD", "origin/main"], cwd=repo, timeout=4.0).returncode == 0
+        orb = git_read_ref_blob(repo, "origin/main", "rules/AGENTS.global.md")
+        if orb:
+            origin_rules_sha = sha256_text_short(orb.decode("utf-8", errors="replace"), 12)
+            origin_rules_at = git_last_commit_iso(repo, "rules/AGENTS.global.md", ref="origin/main")
+
+    # Detect installed clients & scan each client's skills
+    installed_adapters: list[dict[str, Any]] = []
+    client_skills: dict[str, dict[str, Path]] = {}
+    for adapter in adapters:
+        cid = adapter["id"]
+        inst = is_adapter_installed(home_path, adapter)
+        if inst:
+            installed_adapters.append(adapter)
+            found: dict[str, Path] = {}
+            for sdir in discover_client_skill_dirs(home_path, adapter):
+                for sname, spath in scan_skills_in_dir(sdir, nested=bool(adapter.get("nested_skills"))).items():
+                    found.setdefault(sname, spath)
+            client_skills[cid] = found
+        else:
+            client_skills[cid] = {}
+
+    # Scan canonical store / repo skills
+    store_dir = get_store_dir(home_path, config)
+    store_skills_dir = store_dir / "skills"
+    store_skills: dict[str, Path] = scan_skills_in_dir(store_skills_dir) if store_skills_dir.is_dir() else {}
+
+    # Union of all skill names on this machine
+    all_skill_names = sorted(set(store_skills.keys()) | {n for cmap in client_skills.values() for n in cmap.keys()})
+
+    skills_out: list[dict[str, Any]] = []
+    for name in all_skill_names:
+        # Determine per-client hashes & mtimes so we know the freshest version on this machine!
+        per_client_info: dict[str, dict[str, Any]] = {}
+        best_path: Path | None = None
+        best_mtime = ""
+        best_sha = ""
+        for adapter in installed_adapters:
+            cid = adapter["id"]
+            p = client_skills[cid].get(name)
+            if not p:
+                continue
+            c_sha, c_mtime = skill_hash_and_mtime(p)
+            per_client_info[cid] = {
+                "path": p,
+                "sha": c_sha,
+                "mtime": c_mtime or "",
+                "is_symlink": p.is_symlink(),
+            }
+            if best_path is None or (c_mtime or "") > best_mtime:
+                best_path = p
+                best_mtime = c_mtime or ""
+                best_sha = c_sha
+
+        store_path = store_skills.get(name)
+        if best_path is None and store_path:
+            best_path = store_path
+            best_sha, best_mtime = skill_hash_and_mtime(store_path)
+            best_mtime = best_mtime or ""
+
+        if best_path is None:
+            continue
+
+        desc = extract_skill_description(best_path)
+        sens = classify_skill_sensitivity(
+            name,
+            best_path,
+            local_only_overrides=local_only_overrides,
+            sync_allowed_overrides=sync_allowed_overrides,
+        )
+        if sens["local_only"]:
+            cat, cat_label, scope = "local_only", "仅本机保留", "local_only"
+        else:
+            cat, cat_label = classify_skill_category(name, desc)
+            scope = "shared"
+
+        origin_sha = origin_skill_hash(repo, name, ref="origin/main") if (repo and scope != "local_only") else None
+        gh_at = git_last_commit_iso(repo, f"skills/{name}", ref="origin/main") if origin_sha else None
+        head_sha_skill = origin_skill_hash(repo, name, ref="HEAD") if (repo and scope != "local_only") else None
+        head_at = git_last_commit_iso(repo, f"skills/{name}", ref="HEAD") if head_sha_skill else None
+
+        github_synced = False
+        eff_mtime = best_mtime or gh_at
+        if is_github_mode and scope != "local_only":
+            if origin_sha and best_sha == origin_sha:
+                github_synced = True
+                eff_mtime = gh_at or best_mtime
+            elif head_is_ancestor and head_sha_skill and best_sha == head_sha_skill:
+                github_synced = True
+                eff_mtime = head_at or best_mtime
+
+        # Per-client mount status against this machine's freshest version (or origin/main)
+        target_sha = origin_sha if (github_synced and origin_sha) else best_sha
+        mounts: dict[str, str] = {}
+        mount_versions: dict[str, dict[str, Any]] = {}
+        for adapter in installed_adapters:
+            cid = adapter["id"]
+            cinfo = per_client_info.get(cid)
+            if not cinfo:
+                mounts[cid] = "missing"
+            elif cinfo["sha"] == target_sha:
+                mounts[cid] = "symlink_ok" if cinfo["is_symlink"] else "synced_copy"
+                mount_versions[cid] = {"sha": cinfo["sha"], "mtime": cinfo["mtime"]}
+            else:
+                mounts[cid] = "outdated"
+                mount_versions[cid] = {"sha": cinfo["sha"], "mtime": cinfo["mtime"]}
+
+        skills_out.append(
+            {
+                "name": name,
+                "description": desc,
+                "category": cat,
+                "category_label": cat_label,
+                "scope": scope,
+                "sensitivity": {
+                    "local_only": sens["local_only"],
+                    "auto_detected": sens["auto_detected"],
+                    "user_override": sens["user_override"],
+                    "reasons": sens["reasons"],
+                    "reason_summary": sens["reason_summary"],
+                },
+                "content_sha_short": best_sha,
+                "mtime": eff_mtime,
+                "github_synced": github_synced,
+                "github_at": gh_at,
+                "origin": "shared" if (name in store_skills or origin_sha) else "local",
+                "apps": list(per_client_info.keys()),
+                "mounts": mounts,
+                "mount_versions": mount_versions,
+            }
+        )
+
+    # Global Rules evaluation across all installed clients
+    canon_path, canon_text, canon_mtime = resolve_canonical_rules(home_path, config, adapters, repo)
+    canon_sha = sha256_text_short(canon_text, 12) if canon_text.strip() else None
+    source_in_git = bool(is_github_mode and origin_rules_sha and canon_sha == origin_rules_sha)
+
+    rule_targets_out: list[dict[str, Any]] = []
+    client_rule_status: dict[str, str] = {}
+    for adapter in installed_adapters:
+        cid = adapter["id"]
+        rpaths = discover_client_rule_paths(home_path, adapter)
+        if not rpaths:
+            client_rule_status[cid] = "not_supported"
+            continue
+        if not canon_sha:
+            client_rule_status[cid] = "missing"
+            continue
+        all_ok = True
+        any_exists = False
+        latest_t_mtime = None
+        for rpath, _ in rpaths:
+            if rpath.is_file() and rpath.stat().st_size > 0:
+                any_exists = True
+                existing = rpath.read_text(encoding="utf-8", errors="replace")
+                ok = is_rule_target_synced(existing, canon_text)
+                mt = ts_to_iso(rpath.stat().st_mtime)
+                if mt and (not latest_t_mtime or mt > latest_t_mtime):
+                    latest_t_mtime = mt
+                if not ok:
+                    all_ok = False
+            else:
+                all_ok = False
+        status_str = "synced" if (any_exists and all_ok) else ("missing" if not any_exists else "drifted")
+        client_rule_status[cid] = status_str
+        rule_targets_out.append(
+            {
+                "client_id": cid,
+                "client_name": adapter["name"],
+                "synced": status_str == "synced",
+                "status": status_str,
+                "mtime": latest_t_mtime,
+            }
+        )
+
+    all_rules_synced = bool(rule_targets_out) and all(t["synced"] for t in rule_targets_out)
+
+    clients_out = [
+        {
+            "id": a["id"],
+            "name": a["name"],
+            "installed": True,
+            "rules_status": client_rule_status.get(a["id"], "missing"),
+            "skills_count": len(client_skills.get(a["id"], {})),
+        }
+        for a in installed_adapters
+    ]
+
+    automations_out = collect_automations(home_path)
+    orca_detected = (home_path / ".orca").is_dir() or Path("/Applications/Orca.app").exists() or (home_path / "Library/Application Support/Orca").is_dir()
+
+    return {
+        "schema_version": "2.0",
+        "device": {
+            "id": config["device_id"],
+            "display_name": config["display_name"],
+            "short_label": config["display_name"],
+            "platform": config["platform"],
+        },
+        "timestamps": {
+            "scanned_at": now_iso,
+            "last_local_rules_align_at": canon_mtime,
+        },
+        "repo": repo_info,
+        "rules": {
+            "canonical_source": {
+                "sha256_short": canon_sha,
+                "mtime": origin_rules_at if source_in_git and origin_rules_at else canon_mtime,
+                "in_git_repo": source_in_git,
+                "source_label": scrub_home_path(str(canon_path), home_path) if canon_path else None,
+            },
+            "all_installed_targets_synced": all_rules_synced,
+            "targets": rule_targets_out,
+            "digest": parse_global_rule_digest(canon_text),
+        },
+        "clients": clients_out,
+        "skills": skills_out,
+        "automations": automations_out,
+        "meta": {
+            "orca_detected": orca_detected,
+            "mode": "github" if is_github_mode else "local",
+        },
+    }
+
+
+def _iso_key(iso: str | None) -> str:
+    return str(iso or "")
+
+
+def build_board_state(
+    *,
+    home: Path | None = None,
+    repo_dir: Path | None = None,
+    fetch_remote: bool = False,
+) -> dict[str, Any]:
+    """Build complete board state for both Single-Machine Local Mode and Multi-Device GitHub Mode."""
+    home_path = (home or Path.home()).expanduser()
+    cfg = load_config(home_path)
+    repo = get_active_repo_dir(home_path, cfg, explicit_repo=repo_dir)
+    local_dev = collect_device_snapshot(home=home_path, repo_dir=repo, cfg=cfg)
+    is_github_mode = repo is not None
+
+    remote_devs: list[dict[str, Any]] = []
+    if repo:
+        for r in read_remote_ledger_devices(repo, local_dev["device"]["id"], fetch=fetch_remote):
+            # Normalize legacy V1 remote rules shape so frontend can render rules alignment cleanly
+            r_rules = r.get("rules")
+            if isinstance(r_rules, dict) and not r_rules.get("canonical_source") and r_rules.get("source_sha256_short"):
+                r_rules["canonical_source"] = {
+                    "sha256_short": r_rules.get("source_sha256_short"),
+                    "mtime": r_rules.get("source_mtime"),
+                    "in_git_repo": bool(r_rules.get("source_in_git_repo")),
+                }
+            remote_devs.append(r)
+
+    all_devices = [local_dev, *remote_devs]
+    cross_device_enabled = is_github_mode or len(all_devices) > 1
+
+    # Rules baseline across devices + origin/main
+    origin_rules_sha = None
+    origin_rules_at = None
+    if repo:
+        orb = git_read_ref_blob(repo, "origin/main", "rules/AGENTS.global.md")
+        if orb:
+            origin_rules_sha = sha256_text_short(orb.decode("utf-8", errors="replace"), 12)
+            origin_rules_at = git_last_commit_iso(repo, "rules/AGENTS.global.md", ref="origin/main")
+
+    rules_versions = [
+        {
+            "device_id": d["device"]["id"],
+            "device_name": d["device"]["display_name"],
+            "sha_short": (d.get("rules") or {}).get("canonical_source", {}).get("sha256_short"),
+            "mtime": (d.get("rules") or {}).get("canonical_source", {}).get("mtime"),
+            "in_git_repo": bool((d.get("rules") or {}).get("canonical_source", {}).get("in_git_repo")),
+        }
+        for d in all_devices
+    ]
+    r_canon_sha = origin_rules_sha
+    r_canon_at = origin_rules_at
+    r_canon_source = "origin/main" if origin_rules_sha else "local_device"
+    if r_canon_sha:
+        for rv in rules_versions:
+            if rv["sha_short"] and rv["sha_short"] != r_canon_sha and not rv["in_git_repo"] and _iso_key(rv["mtime"]) > _iso_key(r_canon_at):
+                r_canon_sha = rv["sha_short"]
+                r_canon_at = rv["mtime"]
+                r_canon_source = "device_ahead"
+    else:
+        latest_rv = max(rules_versions, key=lambda x: _iso_key(x.get("mtime")), default={})
+        r_canon_sha = latest_rv.get("sha_short")
+        r_canon_at = latest_rv.get("mtime")
+
+    # Unified skills matrix across origin/main + all devices
+    origin_skills: dict[str, dict[str, Any]] = {}
+    if repo:
+        ls = run_cmd(["git", "ls-tree", "--name-only", "origin/main", "--", "skills/"], cwd=repo, timeout=6.0)
+        if ls.returncode == 0:
+            for line in ls.stdout.splitlines():
+                parts = line.split("/")
+                if len(parts) >= 2 and parts[0] == "skills":
+                    sname = parts[1]
+                    osha = origin_skill_hash(repo, sname, ref="origin/main")
+                    if osha:
+                        origin_skills[sname] = {
+                            "sha": osha,
+                            "at": git_last_commit_iso(repo, f"skills/{sname}", ref="origin/main"),
+                        }
+
+    skill_names: set[str] = set(origin_skills.keys())
+    for d in all_devices:
+        for s in d.get("skills") or []:
+            skill_names.add(s["name"])
+
+    unified_skills: list[dict[str, Any]] = []
+    for name in sorted(skill_names):
+        local_s = next((s for s in local_dev.get("skills", []) if s["name"] == name), None)
+        origin_ref = origin_skills.get(name)
+        by_device: dict[str, Any] = {}
+        desc = (local_s or {}).get("description", "")
+        cat = (local_s or {}).get("category")
+        cat_label = (local_s or {}).get("category_label")
+        scope = (local_s or {}).get("scope", "shared")
+        sensitivity = (local_s or {}).get("sensitivity") or {
+            "local_only": scope == "local_only",
+            "auto_detected": False,
+            "user_override": None,
+            "reasons": [],
+            "reason_summary": "",
+        }
+
+        for d in all_devices:
+            ds = next((s for s in d.get("skills", []) if s["name"] == name), None)
+            if not ds:
+                continue
+            if not desc:
+                desc = ds.get("description") or ""
+            if ds.get("scope") in ("local_only", "work_only"):
+                scope = "local_only"
+                cat, cat_label = "local_only", "仅本机保留"
+                if ds.get("sensitivity"):
+                    sensitivity = ds["sensitivity"]
+            elif not cat:
+                cat = ds.get("category")
+                cat_label = ds.get("category_label")
+            raw_mounts = ds.get("mounts")
+            raw_mount_versions = ds.get("mount_versions")
+            legacy_apps = ds.get("apps") if isinstance(ds.get("apps"), list) else []
+            if not raw_mounts and legacy_apps:
+                mounts_out = {str(app): "symlink_ok" for app in legacy_apps if app}
+            else:
+                mounts_out = raw_mounts or {}
+            if not raw_mount_versions and legacy_apps:
+                mount_versions_out = {
+                    str(app): {"sha": ds.get("content_sha_short"), "mtime": ds.get("mtime")}
+                    for app in legacy_apps
+                    if app
+                }
+            else:
+                mount_versions_out = raw_mount_versions or {}
+            by_device[d["device"]["id"]] = {
+                "installed": True,
+                "content_sha_short": ds.get("content_sha_short"),
+                "mtime": ds.get("mtime"),
+                "github_synced": bool(ds.get("github_synced")),
+                "mounts": mounts_out,
+                "mount_versions": mount_versions_out,
+            }
+
+        if not cat:
+            cat, cat_label = classify_skill_category(name, desc)
+
+        # Authoritative baseline
+        c_sha = origin_ref["sha"] if (origin_ref and scope != "local_only") else None
+        c_at = origin_ref["at"] if (origin_ref and scope != "local_only") else None
+        c_source = "origin/main" if c_sha else "local_device"
+        gh_synced = bool(origin_ref and scope != "local_only")
+        if c_sha:
+            for dinfo in by_device.values():
+                if (
+                    dinfo.get("content_sha_short")
+                    and dinfo["content_sha_short"] != c_sha
+                    and not dinfo.get("github_synced")
+                    and _iso_key(dinfo.get("mtime")) > _iso_key(c_at)
+                ):
+                    c_sha = dinfo["content_sha_short"]
+                    c_at = dinfo.get("mtime")
+                    c_source = "device_ahead"
+                    gh_synced = False
+        else:
+            latest_dev = max(by_device.values(), key=lambda x: _iso_key(x.get("mtime")), default={})
+            c_sha = latest_dev.get("content_sha_short")
+            c_at = latest_dev.get("mtime")
+
+        unified_skills.append(
+            {
+                "name": name,
+                "description": desc or "技能",
+                "category": cat,
+                "category_label": cat_label,
+                "scope": scope,
+                "sensitivity": sensitivity,
+                "github_synced": gh_synced,
+                "github_at": origin_ref["at"] if origin_ref else None,
+                "origin_sha_short": origin_ref["sha"] if origin_ref else None,
+                "origin_at": origin_ref["at"] if origin_ref else None,
+                "canonical_sha_short": c_sha,
+                "canonical_at": c_at,
+                "canonical_source": c_source,
+                "local": local_s,
+                "by_device": by_device,
+            }
+        )
+
+    board_origin = cfg.get("board_origin") or DEFAULT_BOARD_ORIGIN
+    return {
+        "generated_at": now_local_iso(),
+        "runtime_mode": "local_helper",
+        "data_source": "github_live" if is_github_mode else "local_live",
+        "cross_device_enabled": cross_device_enabled,
+        "github_enabled": is_github_mode,
+        "board_origin": board_origin,
+        "repo": local_dev["repo"],
+        "local_device": local_dev,
+        "devices": all_devices,
+        "cross_device_diff": {
+            "rules_baseline": {
+                "canonical_sha_short": r_canon_sha,
+                "canonical_at": r_canon_at,
+                "canonical_source": r_canon_source,
+                "origin_sha_short": origin_rules_sha,
+                "origin_at": origin_rules_at,
+                "in_origin_main": bool(origin_rules_sha),
+            },
+            "rules_versions": rules_versions,
+            "unified_skills": unified_skills,
+        },
+        "prompts": build_user_prompts(board_origin=board_origin, github_repo=local_dev["repo"].get("name")),
+    }
+
+
+def build_user_prompts(*, board_origin: str = DEFAULT_BOARD_ORIGIN, github_repo: str | None = None) -> dict[str, str]:
+    origin = board_origin.rstrip("/")
+    install_prompt = "\n".join(
+        [
+            "请帮我安装 Agent Sync 本机看板（免费使用，纯本地运行，本机脚本透明可读，不需要 GitHub 也不需要设密码）：",
+            "",
+            f"1. 运行官方一键安装命令：`curl -fsSL {origin}/install/install.py | python3 - --base-url {origin}`",
+            "   - 仅使用系统自带 Python 3，安装开机自启的本机只读扫描与同步服务（仅监听 127.0.0.1:4392）；",
+            "   - 自动发现本机已安装的 AI 工具（Claude Code、Cursor、Codex、Antigravity、WorkBuddy、OpenClaw、Hermes、OpenCode、Windsurf），不修改或覆盖任何现有文件；",
+            "   - 自动识别含内网地址、凭据或内部声明的技能，默认保护为「仅本机保留」。",
+            "2. 安装完成后用默认浏览器打开 `http://127.0.0.1:4392`，并简短告诉我检测到哪些 AI 工具和技能数量。",
+        ]
+    )
+    enable_github_prompt = "\n".join(
+        [
+            "请帮我为 Agent Sync 开启跨电脑 GitHub 同步（仅使用我自己账号下的私有仓库，数据不经过任何第三方服务器）：",
+            "",
+            "1. 检查本机是否已登录 GitHub CLI（`gh auth status`）；若未登录，引导我在浏览器完成一次 `gh auth login` 确认。",
+            "2. 在我自己的 GitHub 账号下创建一个私有仓库（默认名 `agent-sync-data`，若已有同步库则复用），并运行：",
+            "   `python3 ~/.agent-sync/bin/agent_sync_helper.py --bind-github <我的GitHub用户名>/agent-sync-data`",
+            "3. 绑定完成后刷新 `http://127.0.0.1:4392`，并把「接入第 2 台电脑」所需的仓库名告诉我。",
+            "4. 注意：被识别为「仅本机保留」的内部技能默认绝不会上传到 GitHub。",
+        ]
+    )
+    repo_placeholder = github_repo or "<你的GitHub用户名>/agent-sync-data"
+    second_device_prompt = "\n".join(
+        [
+            f"请把这台电脑接入我的 Agent Sync 跨电脑同步看板（我的私有仓库 `{repo_placeholder}`）：",
+            "",
+            f"1. 若本机未安装 Agent Sync，先运行：`curl -fsSL {origin}/install/install.py | python3 - --base-url {origin}`",
+            f"2. 确认 `gh auth status` 已登录我的 GitHub 账号后，执行绑定：`python3 ~/.agent-sync/bin/agent_sync_helper.py --bind-github {repo_placeholder}`",
+            "3. 完成后打开 `http://127.0.0.1:4392`，简短告诉我这台电脑已检测到的 AI 工具、独有技能和同步状态（不会自动覆盖本机已有文件）。",
+        ]
+    )
+    uninstall_cmd = f"python3 ~/.agent-sync/bin/uninstall_helper.py"
+    return {
+        "install_single": install_prompt,
+        "enable_cross_device": enable_github_prompt,
+        "join_second_device": second_device_prompt,
+        "uninstall_command": uninstall_cmd,
+    }
+
+
+def get_item_detail(kind: str, item_id: str, *, home: Path | None = None, repo_dir: Path | None = None) -> dict[str, Any] | None:
+    home_path = (home or Path.home()).expanduser()
+    cfg = load_config(home_path)
+    repo = get_active_repo_dir(home_path, cfg, explicit_repo=repo_dir)
+    adapters = get_all_adapters(cfg)
+
+    if kind == "rule" and item_id == "global-rules":
+        cpath, ctext, cmtime = resolve_canonical_rules(home_path, cfg, adapters, repo)
+        if not ctext:
+            return {
+                "title": "全局协作规则",
+                "subtitle": "尚未检测到全局规则文件",
+                "updated_at": None,
+                "markdown": "当前电脑上还没有检测到已配置的全局规则文件。\n\n你可以在任意 AI 工具（如 `~/.claude/CLAUDE.md` 或 `~/.codex/AGENTS.md`）中创建全局规则，或写入 `~/.agent-sync/store/rules.md` 后在看板一键对齐到所有已安装工具。",
+                "files": [],
+                "file_count": 0,
+            }
+        return {
+            "title": "全局协作规则",
+            "subtitle": f"基准源：{scrub_home_path(str(cpath), home_path)}（同步时保留各工具独有内容）",
+            "updated_at": cmtime,
+            "markdown": ctext,
+            "files": [scrub_home_path(str(cpath), home_path)],
+            "file_count": 1,
+        }
+
+    if kind == "skill":
+        sdir = find_best_local_skill_dir(home_path, cfg, adapters, repo, item_id)
+        if sdir:
+            sk_md = sdir / "SKILL.md"
+            md = sk_md.read_text(encoding="utf-8", errors="replace") if sk_md.is_file() else "暂无 SKILL.md 正文"
+            files = [rel for rel, _ in read_skill_dir_files(sdir)]
+            _, mtime = skill_hash_and_mtime(sdir)
+            sens = classify_skill_sensitivity(
+                item_id,
+                sdir,
+                local_only_overrides=set(cfg.get("local_only_skills") or []),
+                sync_allowed_overrides=set(cfg.get("sync_allowed_skills") or []),
+            )
+            return {
+                "title": item_id,
+                "subtitle": extract_skill_description(sdir),
+                "updated_at": mtime,
+                "markdown": scrub_home_path(md, home_path),
+                "files": files[:40],
+                "file_count": len(files),
+                "scope": "local_only" if sens["local_only"] else "shared",
+                "sensitivity": sens,
+            }
+        # Check origin/main if skill exists only on GitHub
+        if repo:
+            raw_md = git_read_ref_blob(repo, "origin/main", f"skills/{item_id}/SKILL.md")
+            if raw_md:
+                md = raw_md.decode("utf-8", errors="replace")
+                blobs = list_git_tree_blobs(repo, "origin/main", f"skills/{item_id}")
+                return {
+                    "title": item_id,
+                    "subtitle": "来自 GitHub 私有库（本机尚未安装）",
+                    "updated_at": git_last_commit_iso(repo, f"skills/{item_id}", ref="origin/main"),
+                    "markdown": md,
+                    "files": [rel for rel, _, _ in blobs[:40]],
+                    "file_count": len(blobs),
+                    "scope": "shared",
+                    "sensitivity": {"local_only": False, "auto_detected": False, "reasons": [], "reason_summary": ""},
+                }
+        return None
+
+    if kind == "task":
+        autos = collect_automations(home_path)
+        a = next((x for x in autos if x["id"] == item_id), None)
+        if not a:
+            return None
+        status_text = "运行中" if a["status"] == "ACTIVE" else "已暂停"
+        return {
+            "title": a["short_name"] or a["name"],
+            "subtitle": f"{a['agent_label']} · {a['schedule_human']}",
+            "updated_at": a.get("last_run_at"),
+            "markdown": (
+                f"### 任务概览\n\n{a['short_desc']}\n\n"
+                f"- 当前状态：{status_text}\n"
+                f"- 所属工具：{a['agent_label']}\n"
+                f"- 执行周期：{a['schedule_human']}\n"
+                f"- 隐私保护：看板仅展示任务元信息，不读取或上传完整提示词正文与凭据。"
+            ),
+            "files": [],
+            "file_count": 0,
+        }
+
+    return None
+
+
+def find_best_local_skill_dir(
+    home: Path,
+    cfg: dict[str, Any],
+    adapters: list[dict[str, Any]],
+    repo: Path | None,
+    skill_name: str,
+) -> Path | None:
+    candidates: list[tuple[str, Path]] = []
+    for adapter in adapters:
+        if not is_adapter_installed(home, adapter):
+            continue
+        for sdir in discover_client_skill_dirs(home, adapter):
+            found = scan_skills_in_dir(sdir, nested=bool(adapter.get("nested_skills")))
+            if skill_name in found:
+                _, mt = skill_hash_and_mtime(found[skill_name])
+                candidates.append((mt or "", found[skill_name]))
+    store_candidate = get_store_dir(home, cfg) / "skills" / skill_name
+    if store_candidate.is_dir() and (store_candidate / "SKILL.md").is_file():
+        _, mt = skill_hash_and_mtime(store_candidate)
+        candidates.append((mt or "", store_candidate))
+    if not candidates:
+        return None
+    candidates.sort(key=lambda x: x[0], reverse=True)
+    return candidates[0][1]
+
+
+# ---------------------------------------------------------------------------
+# Sync Actions: Single-Machine Local Align + Cross-Device Pull / Push
+# ---------------------------------------------------------------------------
+
+
+def backup_item(src: Path, backup_root: Path, rel_name: str) -> None:
+    if not os.path.lexists(src):
+        return
+    dst = backup_root / rel_name
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    if src.is_symlink():
+        dst.with_suffix(dst.suffix + ".symlink.txt").write_text(str(os.readlink(src)) + "\n", encoding="utf-8")
+    elif src.is_dir():
+        shutil.copytree(src, dst, symlinks=True, dirs_exist_ok=True)
+    else:
+        shutil.copy2(src, dst)
+
+
+def copy_skill_to_store(src: Path, store_skill_dir: Path, backup_root: Path) -> None:
+    if src.resolve() == store_skill_dir.resolve():
+        return
+    if store_skill_dir.exists():
+        backup_item(store_skill_dir, backup_root, f"store-skills/{store_skill_dir.name}")
+        shutil.rmtree(store_skill_dir)
+    store_skill_dir.mkdir(parents=True, exist_ok=True)
+    for rel, raw in read_skill_dir_files(src):
+        out_p = store_skill_dir / rel
+        out_p.parent.mkdir(parents=True, exist_ok=True)
+        out_p.write_bytes(raw)
+        orig = src.resolve() / rel
+        if orig.is_file() and os.access(orig, os.X_OK):
+            os.chmod(out_p, 0o755)
+
+
+def align_skill_symlinks_local(
+    home: Path,
+    adapters: list[dict[str, Any]],
+    source_skill_dir: Path,
+    skill_name: str,
+    backup_root: Path,
+    target_client_id: str | None = None,
+) -> list[str]:
+    linked: list[str] = []
+    source_resolved = source_skill_dir.resolve()
+    for adapter in adapters:
+        cid = adapter["id"]
+        if target_client_id and cid != target_client_id:
+            continue
+        if not is_adapter_installed(home, adapter):
+            continue
+        primary_raw = adapter.get("primary_skill_dir")
+        if not primary_raw:
+            continue
+        skills_root = expand_path(primary_raw, home)
+        skills_root.mkdir(parents=True, exist_ok=True)
+        target = skills_root / skill_name
+        try:
+            if target.is_symlink() and target.resolve() == source_resolved:
+                linked.append(adapter["name"])
+                continue
+        except OSError:
+            pass
+        if os.path.lexists(target):
+            backup_item(target, backup_root, f"clients/{cid}/{skill_name}")
+            if target.is_symlink() or target.is_file():
+                target.unlink()
+            else:
+                shutil.rmtree(target)
+        os.symlink(str(source_resolved), str(target))
+        linked.append(adapter["name"])
+    return linked
+
+
+def preview_action_plan(
+    *,
+    home: Path,
+    repo: Path | None,
+    action: str,
+    kind: str,
+    item_id: str,
+    target_client: str | None = None,
+) -> dict[str, Any] | None:
+    cfg = load_config(home)
+    adapters = get_all_adapters(cfg)
+    store_dir = get_store_dir(home, cfg)
+
+    # 1. Single-machine local alignment (no GitHub needed!)
+    if action == "align_local":
+        if kind == "skill":
+            src = find_best_local_skill_dir(home, cfg, adapters, repo, item_id)
+            if not src:
+                return None
+            src_sha, src_mtime = skill_hash_and_mtime(src)
+            targets = [
+                a["name"]
+                for a in adapters
+                if is_adapter_installed(home, a) and (not target_client or a["id"] == target_client)
+            ]
+            return {
+                "action": "align_local",
+                "kind": "skill",
+                "id": item_id,
+                "target_client": target_client,
+                "title": f"本机对齐 Skill「{item_id}」",
+                "target": "、".join(targets) or "已安装 AI 工具",
+                "action_label": "确认本机对齐",
+                "summary": f"以本机最新版本（{src_mtime or src_sha}）为基准，先自动备份旧副本，再软链对齐到目标 AI 工具（全程纯本地，不上传云端）。",
+                "files": [f"{scrub_home_path(str(src), home)} → {', '.join(targets)}"],
+                "steps": [
+                    "先在 ~/.agent-sync/backups/ 完整备份现有不同版本副本",
+                    f"将最新版本整理到本机共享目录，并软链挂载到：{', '.join(targets)}",
+                    "刷新看板确认全部已对齐",
+                ],
+                "read_only_plan": False,
+            }
+
+        if kind == "rule" and item_id == "global-rules":
+            cpath, ctext, _ = resolve_canonical_rules(home, cfg, adapters, repo)
+            if not ctext:
+                return None
+            diff_preview: list[str] = []
+            target_files: list[str] = []
+            for adapter in adapters:
+                if not is_adapter_installed(home, adapter):
+                    continue
+                if target_client and adapter["id"] != target_client:
+                    continue
+                for rpath, fmt in discover_client_rule_paths(home, adapter):
+                    existing = rpath.read_text(encoding="utf-8", errors="replace") if rpath.is_file() else ""
+                    if is_rule_target_synced(existing, ctext):
+                        continue
+                    desired = build_synced_rule_content(existing, ctext, fmt=fmt)
+                    target_files.append(f"{adapter['name']}: {scrub_home_path(str(rpath), home)}")
+                    if not diff_preview:
+                        diff_preview = build_short_diff(existing, desired, rpath.name, max_lines=32)
+            if not target_files:
+                return {
+                    "action": "align_local",
+                    "kind": "rule",
+                    "id": "global-rules",
+                    "title": "本机全局规则已全部对齐",
+                    "target": "无需改动",
+                    "action_label": "已对齐",
+                    "summary": "所有已安装 AI 工具均已包含最新全局规则。",
+                    "files": [],
+                    "steps": [],
+                    "read_only_plan": True,
+                }
+            return {
+                "action": "align_local",
+                "kind": "rule",
+                "id": "global-rules",
+                "target_client": target_client,
+                "title": "本机无损对齐「全局协作规则」",
+                "target": f"{len(target_files)} 个 AI 工具规则文件",
+                "action_label": "确认无损对齐",
+                "summary": "使用独立标记块同步公共规则，自动保留各工具原有个人记忆与专属设定，写入前自动备份。",
+                "files": target_files,
+                "diff_preview": diff_preview,
+                "steps": [
+                    "先在 ~/.agent-sync/backups/ 备份原有规则文件",
+                    "仅更新标记块内的公共协作规则，完整保留各工具独有内容",
+                    "刷新看板核对所有工具状态",
+                ],
+                "read_only_plan": False,
+            }
+        return None
+
+    # 2. Cross-device GitHub pull / push
+    if not repo:
+        return {
+            "action": action,
+            "kind": kind,
+            "id": item_id,
+            "title": "尚未开启跨电脑 GitHub 同步",
+            "target": "请先绑定你的私有 GitHub 仓库",
+            "action_label": "不可用",
+            "summary": "当前为单机模式，请先点击右上角「开启跨电脑同步」绑定你自己的 GitHub 私有库。",
+            "files": [],
+            "steps": [],
+            "read_only_plan": True,
+        }
+
+    repo_name = cfg.get("github_repo") or "GitHub 私有库"
+
+    if action == "pull":
+        run_cmd(["git", "-c", "http.version=HTTP/1.1", "fetch", "--no-tags", "origin", "main"], cwd=repo, timeout=15.0)
+        if kind == "skill":
+            blobs = list_git_tree_blobs(repo, "origin/main", f"skills/{item_id}")
+            if not blobs:
+                return None
+            return {
+                "action": "pull",
+                "kind": "skill",
+                "id": item_id,
+                "title": f"从 GitHub 同步 Skill「{item_id}」到本机",
+                "target": f"{repo_name}（main）→ 本机已安装 AI 工具",
+                "action_label": "确认同步到本机",
+                "summary": f"拉取远端最新版本的 {len(blobs)} 个文件，先备份本机旧版，再对齐到本机所有已安装 AI 工具。",
+                "files": [f"skills/{item_id}/{rel}" for rel, _, _ in blobs[:30]],
+                "steps": [
+                    "自动备份本机现有旧版本到 ~/.agent-sync/backups/",
+                    f"写入最新 skills/{item_id}/ 并软链到本机已安装 AI 工具",
+                    "更新 sync-ledger 并刷新看板",
+                ],
+                "read_only_plan": False,
+            }
+        if kind == "rule" and item_id == "global-rules":
+            rb = git_read_ref_blob(repo, "origin/main", "rules/AGENTS.global.md")
+            if rb is None:
+                return None
+            remote_text = rb.decode("utf-8", errors="replace")
+            _, local_text, _ = resolve_canonical_rules(home, cfg, adapters, repo)
+            return {
+                "action": "pull",
+                "kind": "rule",
+                "id": "global-rules",
+                "title": "从 GitHub 同步最新「全局协作规则」",
+                "target": f"{repo_name}（main）→ 本机所有 AI 工具",
+                "action_label": "确认同步到本机",
+                "summary": "拉取远端全局规则并无损对齐到本机所有已安装 AI 工具，保留各工具独有内容。",
+                "files": ["rules/AGENTS.global.md"],
+                "diff_preview": build_short_diff(local_text, remote_text, "rules/AGENTS.global.md", max_lines=32),
+                "steps": [
+                    "自动备份本机原有规则文件",
+                    "写入最新全局规则并无损对齐到本机已安装 AI 工具",
+                    "更新 sync-ledger 并刷新看板",
+                ],
+                "read_only_plan": False,
+            }
+        return None
+
+    if action == "push":
+        if kind == "skill":
+            src = find_best_local_skill_dir(home, cfg, adapters, repo, item_id)
+            if not src:
+                return None
+            sens = classify_skill_sensitivity(
+                item_id,
+                src,
+                local_only_overrides=set(cfg.get("local_only_skills") or []),
+                sync_allowed_overrides=set(cfg.get("sync_allowed_skills") or []),
+            )
+            if sens["local_only"]:
+                return {
+                    "action": "push",
+                    "kind": "skill",
+                    "id": item_id,
+                    "title": f"已保护：Skill「{item_id}」仅本机保留",
+                    "target": "默认禁止上传至 GitHub",
+                    "action_label": "已拦截",
+                    "summary": f"自动隐私保护已拦截上传（原因：{sens['reason_summary']}）。若确认无敏感内容，可在技能详情中切换为允许同步。",
+                    "files": [f"skills/{item_id}/"],
+                    "steps": ["该技能仍可在本机不同 AI 工具之间安全对齐，不会上传到云端"],
+                    "read_only_plan": True,
+                }
+            file_pairs = read_skill_dir_files(src)
+            secret_hits = scan_content_for_secrets(file_pairs)
+            if secret_hits:
+                return {
+                    "action": "push",
+                    "kind": "skill",
+                    "id": item_id,
+                    "title": f"隐私守卫拦截上传「{item_id}」",
+                    "target": "安全拦截",
+                    "action_label": "已拦截",
+                    "summary": f"检测到疑似敏感信息或绝对本机路径：{secret_hits[0]}",
+                    "files": [f"skills/{item_id}/{rel}" for rel, _ in file_pairs[:15]],
+                    "steps": ["请脱敏后重试"],
+                    "read_only_plan": True,
+                }
+            remote_md = (git_read_ref_blob(repo, "origin/main", f"skills/{item_id}/SKILL.md") or b"").decode("utf-8", errors="replace")
+            local_md = next((b.decode("utf-8", errors="replace") for rel, b in file_pairs if rel == "SKILL.md"), "")
+            return {
+                "action": "push",
+                "kind": "skill",
+                "id": item_id,
+                "title": f"上传 Skill「{item_id}」到 GitHub",
+                "target": f"{repo_name}（main 分支）",
+                "action_label": "确认提交并推送",
+                "summary": f"仅提交 skills/{item_id}/ 下的 {len(file_pairs)} 个文件，通过隐私守卫后推送至你的私有仓库。",
+                "files": [f"skills/{item_id}/{rel}" for rel, _ in file_pairs[:30]],
+                "diff_preview": build_short_diff(remote_md, local_md, f"skills/{item_id}/SKILL.md", max_lines=32),
+                "steps": [
+                    f"将本机最新版本整理到仓库 skills/{item_id}/",
+                    "仅暂存该技能目录，安全 rebase 后推送到 origin/main",
+                    "更新 sync-ledger，其他电脑刷新后即可一键拉取",
+                ],
+                "read_only_plan": False,
+            }
+
+        if kind == "rule" and item_id == "global-rules":
+            _, local_text, _ = resolve_canonical_rules(home, cfg, adapters, repo)
+            if not local_text:
+                return None
+            secret_hits = scan_content_for_secrets([("rules/AGENTS.global.md", local_text.encode("utf-8"))])
+            if secret_hits:
+                return {
+                    "action": "push",
+                    "kind": "rule",
+                    "id": "global-rules",
+                    "title": "隐私守卫拦截上传「全局协作规则」",
+                    "target": "安全拦截",
+                    "action_label": "已拦截",
+                    "summary": f"检测到疑似敏感信息或绝对路径：{secret_hits[0]}",
+                    "files": ["rules/AGENTS.global.md"],
+                    "steps": ["请将绝对路径改为 `~` 或脱敏后重试"],
+                    "read_only_plan": True,
+                }
+            remote_text = (git_read_ref_blob(repo, "origin/main", "rules/AGENTS.global.md") or b"").decode("utf-8", errors="replace")
+            return {
+                "action": "push",
+                "kind": "rule",
+                "id": "global-rules",
+                "title": "上传「全局协作规则」到 GitHub",
+                "target": f"{repo_name}（main 分支）",
+                "action_label": "确认提交并推送",
+                "summary": f"将本机最新全局协作规则（{len(local_text.splitlines())} 行）写入仓库并推送到你的私有库。",
+                "files": ["rules/AGENTS.global.md"],
+                "diff_preview": build_short_diff(remote_text, local_text, "rules/AGENTS.global.md", max_lines=32),
+                "steps": [
+                    "写入 rules/AGENTS.global.md 并通过隐私守卫校验",
+                    "提交并安全推送至 origin/main",
+                    "更新 sync-ledger 供其他电脑同步",
+                ],
+                "read_only_plan": False,
+            }
+
+        if kind == "bundle" and item_id == "all-local":
+            snap = collect_device_snapshot(home=home, repo_dir=repo, cfg=cfg)
+            files: list[str] = []
+            steps: list[str] = []
+            for s in snap.get("skills", []):
+                if s.get("scope") == "local_only":
+                    continue
+                if not s.get("github_synced") and s.get("apps"):
+                    files.append(f"skills/{s['name']}/")
+                    steps.append(f"上传 Skill：{s['name']}")
+            if (snap.get("rules", {}).get("canonical_source") or {}).get("sha256_short") and not snap["rules"]["canonical_source"].get("in_git_repo"):
+                files.append("rules/AGENTS.global.md")
+                steps.append("上传全局协作规则：rules/AGENTS.global.md")
+            if not files:
+                return None
+            return {
+                "action": "push",
+                "kind": "bundle",
+                "id": "all-local",
+                "title": "将本机共享更新全部上传到 GitHub",
+                "target": f"{repo_name}（main 分支）",
+                "action_label": "确认全部推送",
+                "summary": f"共 {len(files)} 项共享更新（自动跳过所有「仅本机保留」内部技能）。",
+                "files": files,
+                "steps": steps,
+                "read_only_plan": False,
+            }
+
+    return None
+
+
+def execute_action(
+    *,
+    home: Path,
+    repo: Path | None,
+    action: str,
+    kind: str,
+    item_id: str,
+    target_client: str | None = None,
+) -> dict[str, Any]:
+    cfg = load_config(home)
+    adapters = get_all_adapters(cfg)
+    plan = preview_action_plan(home=home, repo=repo, action=action, kind=kind, item_id=item_id, target_client=target_client)
+    if not plan:
+        return {"ok": False, "status": HTTPStatus.NOT_FOUND, "error": "找不到对应的待同步项目"}
+    if plan.get("read_only_plan"):
+        return {"ok": False, "status": HTTPStatus.FORBIDDEN, "error": plan.get("summary") or "该操作已被安全策略拦截"}
+
+    backup_root = agent_sync_dir(home) / "backups" / f"{datetime.now().strftime('%Y%m%d-%H%M%S-%f')}-{action}-{kind}-{slugify_id(item_id, 'item')}"
+    store_dir = get_store_dir(home, cfg)
+
+    if action == "align_local":
+        if kind == "skill":
+            src = find_best_local_skill_dir(home, cfg, adapters, repo, item_id)
+            if not src:
+                return {"ok": False, "status": HTTPStatus.NOT_FOUND, "error": f"找不到本机技能：{item_id}"}
+            store_skill = store_dir / "skills" / item_id
+            copy_skill_to_store(src, store_skill, backup_root)
+            linked = align_skill_symlinks_local(home, adapters, store_skill, item_id, backup_root, target_client_id=target_client)
+            return {
+                "ok": True,
+                "action": "align_local",
+                "kind": "skill",
+                "id": item_id,
+                "linked_apps": linked,
+                "message": f"已将「{item_id}」本机对齐到：{'、'.join(linked) or '已更新'}",
+            }
+        if kind == "rule" and item_id == "global-rules":
+            _, ctext, _ = resolve_canonical_rules(home, cfg, adapters, repo)
+            if not ctext:
+                return {"ok": False, "status": HTTPStatus.NOT_FOUND, "error": "未找到全局协作规则源"}
+            store_rules = agent_sync_dir(home) / "store/rules.md"
+            atomic_write(store_rules, ctext.strip() + "\n")
+            updated_apps: list[str] = []
+            for adapter in adapters:
+                if not is_adapter_installed(home, adapter):
+                    continue
+                if target_client and adapter["id"] != target_client:
+                    continue
+                for rpath, fmt in discover_client_rule_paths(home, adapter):
+                    existing = rpath.read_text(encoding="utf-8", errors="replace") if rpath.is_file() else ""
+                    if is_rule_target_synced(existing, ctext):
+                        continue
+                    backup_item(rpath, backup_root, f"rules/{adapter['id']}/{rpath.name}")
+                    desired = build_synced_rule_content(existing, ctext, fmt=fmt)
+                    atomic_write(rpath, desired)
+                    if adapter["name"] not in updated_apps:
+                        updated_apps.append(adapter["name"])
+            return {
+                "ok": True,
+                "action": "align_local",
+                "kind": "rule",
+                "id": "global-rules",
+                "updated_apps": updated_apps,
+                "message": f"已无损对齐全局协作规则至：{'、'.join(updated_apps) or '已对齐'}",
+            }
+        return {"ok": False, "status": HTTPStatus.BAD_REQUEST, "error": "不支持的本机对齐类型"}
+
+    if not repo:
+        return {"ok": False, "status": HTTPStatus.BAD_REQUEST, "error": "尚未绑定 GitHub 同步仓库"}
+
+    if action == "pull":
+        if kind == "skill":
+            blobs = list_git_tree_blobs(repo, "origin/main", f"skills/{item_id}")
+            if not blobs:
+                return {"ok": False, "status": HTTPStatus.NOT_FOUND, "error": f"远端未找到技能：{item_id}"}
+            target_dir = repo / "skills" / item_id
+            if target_dir.exists():
+                backup_item(target_dir, backup_root, f"repo-skills/{item_id}")
+                shutil.rmtree(target_dir)
+            target_dir.mkdir(parents=True, exist_ok=True)
+            for rel, mode, blob_sha in blobs:
+                proc = subprocess.run(["git", "cat-file", "blob", blob_sha], cwd=str(repo), capture_output=True, timeout=10.0)
+                if proc.returncode != 0:
+                    return {"ok": False, "status": HTTPStatus.BAD_GATEWAY, "error": f"读取远端文件失败：{rel}"}
+                out_p = target_dir / rel
+                out_p.parent.mkdir(parents=True, exist_ok=True)
+                out_p.write_bytes(proc.stdout)
+                if mode == "100755":
+                    os.chmod(out_p, 0o755)
+            linked = align_skill_symlinks_local(home, adapters, target_dir, item_id, backup_root)
+            ledger_res = publish_snapshot_to_ledger(home=home, repo_dir=repo, force=True, fetch_main=False)
+            return {
+                "ok": True,
+                "action": "pull",
+                "kind": "skill",
+                "id": item_id,
+                "linked_apps": linked,
+                "ledger": ledger_res,
+                "message": f"已从 GitHub 同步「{item_id}」到本机（{'、'.join(linked) or '已更新'}）",
+            }
+        if kind == "rule" and item_id == "global-rules":
+            rb = git_read_ref_blob(repo, "origin/main", "rules/AGENTS.global.md")
+            if rb is None:
+                return {"ok": False, "status": HTTPStatus.NOT_FOUND, "error": "远端未找到 rules/AGENTS.global.md"}
+            remote_text = rb.decode("utf-8", errors="replace").strip() + "\n"
+            repo_rules = repo / "rules/AGENTS.global.md"
+            if repo_rules.is_file():
+                backup_item(repo_rules, backup_root, "repo-rules/AGENTS.global.md")
+            atomic_write(repo_rules, remote_text)
+            atomic_write(agent_sync_dir(home) / "store/rules.md", remote_text)
+            for adapter in adapters:
+                if not is_adapter_installed(home, adapter):
+                    continue
+                for rpath, fmt in discover_client_rule_paths(home, adapter):
+                    existing = rpath.read_text(encoding="utf-8", errors="replace") if rpath.is_file() else ""
+                    backup_item(rpath, backup_root, f"rules/{adapter['id']}/{rpath.name}")
+                    atomic_write(rpath, build_synced_rule_content(existing, remote_text, fmt=fmt))
+            ledger_res = publish_snapshot_to_ledger(home=home, repo_dir=repo, force=True, fetch_main=False)
+            return {
+                "ok": True,
+                "action": "pull",
+                "kind": "rule",
+                "id": "global-rules",
+                "ledger": ledger_res,
+                "message": "已从 GitHub 同步最新全局协作规则并无损对齐本机工具",
+            }
+        return {"ok": False, "status": HTTPStatus.BAD_REQUEST, "error": "不支持的拉取类型"}
+
+    # action == "push"
+    staged = run_cmd(["git", "diff", "--cached", "--name-only"], cwd=repo, timeout=5.0).stdout.strip()
+    if staged:
+        return {"ok": False, "status": HTTPStatus.CONFLICT, "error": "仓库暂存区已有其他未提交改动，已中止避免误提交"}
+
+    scoped_paths: list[str] = []
+    if kind == "skill":
+        src = find_best_local_skill_dir(home, cfg, adapters, repo, item_id)
+        if not src:
+            return {"ok": False, "status": HTTPStatus.NOT_FOUND, "error": f"找不到本机技能：{item_id}"}
+        repo_skill = repo / "skills" / item_id
+        copy_skill_to_store(src, repo_skill, backup_root)
+        align_skill_symlinks_local(home, adapters, repo_skill, item_id, backup_root)
+        scoped_paths = [f"skills/{item_id}"]
+        commit_msg = f"Sync skill: {item_id}"
+    elif kind == "rule" and item_id == "global-rules":
+        _, ctext, _ = resolve_canonical_rules(home, cfg, adapters, repo)
+        if not ctext:
+            return {"ok": False, "status": HTTPStatus.NOT_FOUND, "error": "未找到全局规则"}
+        atomic_write(repo / "rules/AGENTS.global.md", ctext.strip() + "\n")
+        scoped_paths = ["rules/AGENTS.global.md"]
+        commit_msg = "Sync global collaboration rules"
+    elif kind == "bundle" and item_id == "all-local":
+        for rel in plan.get("files", []):
+            clean_rel = rel.rstrip("/")
+            if clean_rel.startswith("skills/"):
+                sname = clean_rel.split("/", 1)[1]
+                src = find_best_local_skill_dir(home, cfg, adapters, repo, sname)
+                if not src:
+                    continue
+                sens = classify_skill_sensitivity(
+                    sname,
+                    src,
+                    local_only_overrides=set(cfg.get("local_only_skills") or []),
+                    sync_allowed_overrides=set(cfg.get("sync_allowed_skills") or []),
+                )
+                if sens["local_only"] or scan_content_for_secrets(read_skill_dir_files(src)):
+                    continue
+                repo_skill = repo / "skills" / sname
+                copy_skill_to_store(src, repo_skill, backup_root)
+                scoped_paths.append(f"skills/{sname}")
+            elif clean_rel == "rules/AGENTS.global.md":
+                _, ctext, _ = resolve_canonical_rules(home, cfg, adapters, repo)
+                if ctext and not scan_content_for_secrets([("rules/AGENTS.global.md", ctext.encode("utf-8"))]):
+                    atomic_write(repo / "rules/AGENTS.global.md", ctext.strip() + "\n")
+                    scoped_paths.append("rules/AGENTS.global.md")
+        if not scoped_paths:
+            return {"ok": False, "status": HTTPStatus.CONFLICT, "error": "没有可通过隐私校验的共享改动"}
+        commit_msg = "Sync local skills and global rules"
+    else:
+        return {"ok": False, "status": HTTPStatus.BAD_REQUEST, "error": "不支持的上传类型"}
+
+    add_proc = run_cmd(["git", "add", "--", *scoped_paths], cwd=repo, timeout=10.0)
+    if add_proc.returncode != 0:
+        return {"ok": False, "status": HTTPStatus.CONFLICT, "error": f"暂存文件失败：{(add_proc.stderr or add_proc.stdout).strip()}"}
+
+    if run_cmd(["git", "diff", "--cached", "--quiet"], cwd=repo, timeout=5.0).returncode != 0:
+        git_name = run_cmd(["git", "config", "user.name"], cwd=repo, timeout=3.0).stdout.strip() or "Agent Sync"
+        git_email = run_cmd(["git", "config", "user.email"], cwd=repo, timeout=3.0).stdout.strip() or "agent-sync@users.noreply.github.com"
+        cm = run_cmd(
+            ["git", "-c", f"user.name={git_name}", "-c", f"user.email={git_email}", "commit", "-m", commit_msg, "--", *scoped_paths],
+            cwd=repo,
+            timeout=15.0,
+        )
+        if cm.returncode != 0:
+            run_cmd(["git", "reset", "-q", "HEAD", "--", *scoped_paths], cwd=repo, timeout=5.0)
+            return {"ok": False, "status": HTTPStatus.CONFLICT, "error": f"提交失败：{(cm.stderr or cm.stdout).strip()}"}
+
+    run_cmd(["git", "-c", "http.version=HTTP/1.1", "fetch", "--no-tags", "origin", "main"], cwd=repo, timeout=15.0)
+    ab_raw = run_cmd(["git", "rev-list", "--left-right", "--count", "HEAD...origin/main"], cwd=repo, timeout=5.0).stdout.strip()
+    behind = int(ab_raw.split()[1]) if len(ab_raw.split()) == 2 and ab_raw.split()[1].isdigit() else 0
+    if behind > 0:
+        rb = run_cmd(["git", "-c", "http.version=HTTP/1.1", "pull", "--rebase", "--autostash", "origin", "main"], cwd=repo, timeout=20.0)
+        if rb.returncode != 0:
+            run_cmd(["git", "rebase", "--abort"], cwd=repo, timeout=8.0)
+            return {"ok": False, "status": HTTPStatus.CONFLICT, "error": "远端 main 与本机改动存在冲突，已自动中止避免覆盖"}
+
+    push_proc = run_cmd(["git", "-c", "http.version=HTTP/1.1", "push", "origin", "HEAD:main"], cwd=repo, timeout=25.0)
+    if push_proc.returncode != 0:
+        return {"ok": False, "status": HTTPStatus.BAD_GATEWAY, "error": f"推送至 GitHub 失败：{(push_proc.stderr or push_proc.stdout).strip()}"}
+
+    head_sha = run_cmd(["git", "rev-parse", "--short=7", "HEAD"], cwd=repo, timeout=5.0).stdout.strip()
+    ledger_res = publish_snapshot_to_ledger(home=home, repo_dir=repo, force=True, fetch_main=False)
+    return {
+        "ok": True,
+        "action": "push",
+        "kind": kind,
+        "id": item_id,
+        "commit_sha": head_sha,
+        "ledger": ledger_res,
+        "message": f"已提交并推送到 GitHub（{head_sha}）",
+    }
+
+
+def sanitize_snapshot_for_ledger(snap: dict[str, Any], home: Path) -> dict[str, Any]:
+    """Strip local-only skill details & scrub paths before writing to sync-ledger."""
+    clean = json.loads(json.dumps(snap, ensure_ascii=False))
+    # Never upload sensitive internal skill metadata/descriptions to remote ledger
+    filtered_skills = []
+    for s in clean.get("skills") or []:
+        if s.get("scope") == "local_only":
+            continue
+        filtered_skills.append(s)
+    clean["skills"] = filtered_skills
+
+    def scrub_val(v: Any) -> Any:
+        if isinstance(v, str):
+            return scrub_home_path(v, home)
+        if isinstance(v, list):
+            return [scrub_val(i) for i in v]
+        if isinstance(v, dict):
+            return {k: scrub_val(val) for k, val in v.items()}
+        return v
+
+    return scrub_val(clean)
+
+
+def publish_snapshot_to_ledger(
+    *,
+    home: Path | None = None,
+    repo_dir: Path | None = None,
+    force: bool = False,
+    dry_run: bool = False,
+    fetch_main: bool = True,
+) -> dict[str, Any]:
+    home_path = (home or Path.home()).expanduser()
+    cfg = load_config(home_path)
+    repo = get_active_repo_dir(home_path, cfg, explicit_repo=repo_dir)
+    if not repo:
+        return {"ok": True, "mode": "local", "changed": False, "pushed": False, "message": "单机模式无需上报云端"}
+
+    if fetch_main:
+        run_cmd(["git", "-c", "http.version=HTTP/1.1", "fetch", "--no-tags", "origin", "main"], cwd=repo, timeout=15.0)
+
+    raw_snap = collect_device_snapshot(home=home_path, repo_dir=repo, cfg=cfg)
+    snap = sanitize_snapshot_for_ledger(raw_snap, home_path)
+    findings = run_secret_guard(snap, home_path)
+    if findings:
+        return {"ok": False, "error": f"隐私守卫拦截上报：{findings[0]['rule']} ({findings[0]['path']})"}
+
+    device_id = snap["device"]["id"]
+    rel_file = f"devices/{device_id}.json"
+    # Semantic fingerprint ignores scanned_at timestamp
+    fp_obj = json.loads(json.dumps(snap))
+    fp_obj.pop("timestamps", None)
+    fp = hashlib.sha256(json.dumps(fp_obj, sort_keys=True, ensure_ascii=False).encode("utf-8")).hexdigest()[:16]
+
+    state_file = agent_sync_dir(home_path) / "ledger_state.json"
+    prev_state: dict[str, Any] = {}
+    if state_file.is_file():
+        try:
+            prev_state = json.loads(state_file.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            prev_state = {}
+
+    if not force and not dry_run and prev_state.get("fingerprint") == fp:
+        return {
+            "ok": True,
+            "changed": False,
+            "pushed": False,
+            "device_id": device_id,
+            "display_name": snap["device"]["display_name"],
+            "commit": prev_state.get("last_commit"),
+            "synced_at": prev_state.get("last_sync_at"),
+        }
+
+    payload_text = json.dumps(snap, ensure_ascii=False, indent=2) + "\n"
+    if dry_run:
+        return {
+            "ok": True,
+            "dry_run": True,
+            "device_id": device_id,
+            "bytes": len(payload_text.encode("utf-8")),
+            "secret_guard_passed": True,
+        }
+
+    fetch_proc = run_cmd(
+        ["git", "-c", "http.version=HTTP/1.1", "fetch", "--no-tags", "origin", "refs/heads/sync-ledger:refs/remotes/origin/sync-ledger"],
+        cwd=repo,
+        timeout=15.0,
+    )
+    remote_exists = fetch_proc.returncode == 0
+
+    with tempfile.TemporaryDirectory(prefix="agent-sync-ledger-") as tmp:
+        wt = Path(tmp) / "wt"
+        try:
+            if remote_exists:
+                run_cmd(["git", "worktree", "add", "--detach", str(wt), "refs/remotes/origin/sync-ledger"], cwd=repo)
+                run_cmd(["git", "checkout", "-B", "sync-ledger", "refs/remotes/origin/sync-ledger"], cwd=wt)
+            else:
+                run_cmd(["git", "worktree", "add", "--detach", str(wt)], cwd=repo)
+                run_cmd(["git", "checkout", "--orphan", "sync-ledger"], cwd=wt)
+                run_cmd(["git", "rm", "-rf", "."], cwd=wt)
+
+            readme_path = wt / "README.md"
+            if not readme_path.exists():
+                readme_path.write_text(LEDGER_README, encoding="utf-8")
+
+            target_path = wt / rel_file
+            target_path.parent.mkdir(parents=True, exist_ok=True)
+            target_path.write_text(payload_text, encoding="utf-8")
+
+            run_cmd(["git", "add", "README.md", rel_file], cwd=wt)
+            st = run_cmd(["git", "status", "--porcelain"], cwd=wt).stdout.strip()
+            if not st:
+                sha = run_cmd(["git", "rev-parse", "--short=7", "HEAD"], cwd=wt).stdout.strip()
+                now_s = now_local_iso()
+                atomic_write(state_file, json.dumps({"fingerprint": fp, "last_commit": sha, "last_sync_at": now_s}, indent=2) + "\n")
+                return {"ok": True, "changed": False, "pushed": False, "device_id": device_id, "commit": sha, "synced_at": now_s}
+
+            git_name = run_cmd(["git", "config", "user.name"], cwd=repo, timeout=3.0).stdout.strip() or "Agent Sync"
+            git_email = run_cmd(["git", "config", "user.email"], cwd=repo, timeout=3.0).stdout.strip() or "agent-sync@users.noreply.github.com"
+            cm = run_cmd(
+                ["git", "-c", f"user.name={git_name}", "-c", f"user.email={git_email}", "commit", "-m", f"Update sync ledger for {device_id}"],
+                cwd=wt,
+                timeout=15.0,
+            )
+            if cm.returncode != 0:
+                return {"ok": False, "error": f"提交 sync-ledger 失败：{(cm.stderr or cm.stdout).strip()}"}
+            if remote_exists:
+                run_cmd(["git", "-c", "http.version=HTTP/1.1", "pull", "--rebase", "origin", "sync-ledger"], cwd=wt, timeout=15.0)
+            push = run_cmd(["git", "-c", "http.version=HTTP/1.1", "push", "origin", "HEAD:refs/heads/sync-ledger"], cwd=wt, timeout=25.0)
+            if push.returncode != 0:
+                return {"ok": False, "error": f"推送 sync-ledger 失败：{(push.stderr or push.stdout).strip()}"}
+            sha = run_cmd(["git", "rev-parse", "--short=7", "HEAD"], cwd=wt).stdout.strip()
+            now_s = now_local_iso()
+            atomic_write(state_file, json.dumps({"fingerprint": fp, "last_commit": sha, "last_sync_at": now_s}, indent=2) + "\n")
+            return {
+                "ok": True,
+                "changed": True,
+                "pushed": True,
+                "device_id": device_id,
+                "display_name": snap["device"]["display_name"],
+                "commit": sha,
+                "synced_at": now_s,
+            }
+        finally:
+            run_cmd(["git", "worktree", "remove", "--force", str(wt)], cwd=repo)
+            run_cmd(["git", "worktree", "prune"], cwd=repo)
+
+
+def bind_github_repo(home: Path, repo_slug: str, *, local_repo_dir: Path | None = None) -> dict[str, Any]:
+    """Bind a user-owned private GitHub repo for cross-device sync."""
+    slug = repo_slug.strip().removeprefix("https://github.com/").removesuffix(".git").strip("/")
+    if not re.match(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$", slug):
+        return {"ok": False, "error": "仓库格式应为 `用户名/仓库名`，例如 `alice/agent-sync-data`"}
+
+    target_dir = (local_repo_dir or (agent_sync_dir(home) / "repo")).expanduser()
+    if not (target_dir / ".git").exists():
+        target_dir.parent.mkdir(parents=True, exist_ok=True)
+        # Try gh repo clone first, fallback to git clone
+        proc = run_cmd(["gh", "repo", "clone", slug, str(target_dir)], timeout=30.0)
+        if proc.returncode != 0:
+            proc2 = run_cmd(["git", "clone", f"https://github.com/{slug}.git", str(target_dir)], timeout=30.0)
+            if proc2.returncode != 0:
+                return {
+                    "ok": False,
+                    "error": f"克隆仓库失败，请先确认已登录 GitHub 且该私有仓库存在：{(proc.stderr or proc2.stderr).strip()}",
+                }
+
+    # Ensure initial main branch exists if repo was brand new empty
+    head_check = run_cmd(["git", "rev-parse", "--verify", "HEAD"], cwd=target_dir, timeout=5.0)
+    if head_check.returncode != 0:
+        (target_dir / "README.md").write_text("# Agent Sync Data\n\nPrivate sync repository for Agent Sync.\n", encoding="utf-8")
+        (target_dir / "skills").mkdir(exist_ok=True)
+        (target_dir / "rules").mkdir(exist_ok=True)
+        run_cmd(["git", "checkout", "-B", "main"], cwd=target_dir)
+        run_cmd(["git", "add", "README.md"], cwd=target_dir)
+        run_cmd(
+            ["git", "-c", "user.name=Agent Sync", "-c", "user.email=agent-sync@users.noreply.github.com", "commit", "-m", "Initialize Agent Sync repository"],
+            cwd=target_dir,
+        )
+        run_cmd(["git", "push", "-u", "origin", "main"], cwd=target_dir, timeout=25.0)
+
+    cfg = load_config(home)
+    cfg["mode"] = "github"
+    cfg["github_repo"] = slug
+    cfg["sync_repo_dir"] = str(target_dir)
+    save_config(home, cfg)
+
+    ledger_res = publish_snapshot_to_ledger(home=home, repo_dir=target_dir, force=True, fetch_main=True)
+    return {
+        "ok": True,
+        "github_repo": slug,
+        "sync_repo_dir": scrub_home_path(str(target_dir), home),
+        "ledger": ledger_res,
+    }
+
+
+def set_skill_scope(home: Path, skill_name: str, scope: str) -> dict[str, Any]:
+    if not skill_name or "/" in skill_name or ".." in skill_name:
+        return {"ok": False, "error": "无效的 Skill 名称"}
+    if scope not in ("local_only", "shared", "auto"):
+        return {"ok": False, "error": "scope 仅支持 local_only / shared / auto"}
+    cfg = load_config(home)
+    lo = set(cfg.get("local_only_skills") or [])
+    sa = set(cfg.get("sync_allowed_skills") or [])
+    lo.discard(skill_name)
+    sa.discard(skill_name)
+    if scope == "local_only":
+        lo.add(skill_name)
+    elif scope == "shared":
+        sa.add(skill_name)
+    cfg["local_only_skills"] = sorted(lo)
+    cfg["sync_allowed_skills"] = sorted(sa)
+    save_config(home, cfg)
+    return {"ok": True, "skill": skill_name, "scope": scope}
+
+
+# ---------------------------------------------------------------------------
+# Hardened Localhost HTTP Server (API + Built-in Local Web UI)
+# ---------------------------------------------------------------------------
+
+
+def build_allowed_origins(home: Path, cfg: dict[str, Any], port: int) -> set[str]:
+    origins = {
+        f"http://127.0.0.1:{port}",
+        f"http://localhost:{port}",
+        "http://127.0.0.1:4391",
+        "http://localhost:4391",
+        DEFAULT_BOARD_ORIGIN,
+        *EXTRA_BUILTIN_ORIGINS,
+    }
+    board_origin = str(cfg.get("board_origin") or "").strip().rstrip("/")
+    if board_origin.startswith(("http://", "https://")):
+        origins.add(board_origin)
+    for item in cfg.get("allowed_origins") or []:
+        if isinstance(item, str) and item.strip():
+            origins.add(item.strip().rstrip("/"))
+    for item in os.environ.get("AGENT_SYNC_ALLOWED_ORIGINS", "").split(","):
+        if item.strip():
+            origins.add(item.strip().rstrip("/"))
+    return origins
+
+
+def is_allowed_origin(origin: str | None, allowed_origins: set[str]) -> bool:
+    """Strictly allow ONLY exact configured origins (never wildcard `*.vercel.app`)."""
+    if not origin:
+        return True  # Non-browser local CLI requests have no Origin header
+    norm = origin.strip().rstrip("/")
+    return norm in allowed_origins
+
+
+def resolve_web_dir(home: Path) -> Path | None:
+    candidates = [
+        agent_sync_dir(home) / "web",
+        APP_ROOT_CANDIDATE / "public",
+        APP_ROOT_CANDIDATE / "cloud" / "public",
+    ]
+    for c in candidates:
+        if (c / "index.html").is_file():
+            return c
+    return None
+
+
+class HelperRuntime:
+    def __init__(self, home: Path, port: int, repo_override: Path | None = None) -> None:
+        self.home = home
+        self.port = port
+        self.repo_override = repo_override
+        self.cfg = load_config(home)
+        self.web_dir = resolve_web_dir(home)
+        self.lock = threading.Lock()
+        self.syncing = False
+        self.last_mono = 0.0
+        self.last_sync_at: str | None = None
+        self.last_error: str | None = None
+        self.last_result: dict[str, Any] = {}
+
+    def reload_config(self) -> dict[str, Any]:
+        self.cfg = load_config(self.home)
+        return self.cfg
+
+    def allowed_origins(self) -> set[str]:
+        return build_allowed_origins(self.home, self.cfg, self.port)
+
+    def active_repo(self) -> Path | None:
+        return get_active_repo_dir(self.home, self.cfg, explicit_repo=self.repo_override)
+
+    def health_payload(self, include_token: bool = False) -> dict[str, Any]:
+        cfg = self.reload_config()
+        repo = self.active_repo()
+        payload: dict[str, Any] = {
+            "ok": True,
+            "service": "agent-sync-helper",
+            "helper_version": HELPER_VERSION,
+            "mode": "github" if repo else "local",
+            "github_repo": cfg.get("github_repo"),
+            "board_origin": cfg.get("board_origin") or DEFAULT_BOARD_ORIGIN,
+            "capabilities": ["align_local", "scope_toggle", "sync", "pull", "push"] if repo else ["align_local", "scope_toggle"],
+            "device_id": cfg["device_id"],
+            "display_name": cfg["display_name"],
+            "platform": cfg["platform"],
+            "syncing": self.syncing,
+            "last_sync_at": self.last_sync_at,
+            "last_error": self.last_error,
+        }
+        if include_token:
+            payload["token"] = cfg["helper_token"]
+        return payload
+
+    def get_board(self, *, fetch_remote: bool = False) -> dict[str, Any]:
+        with self.lock:
+            self.reload_config()
+            return build_board_state(home=self.home, repo_dir=self.active_repo(), fetch_remote=fetch_remote)
+
+    def get_detail(self, kind: str, item_id: str) -> dict[str, Any] | None:
+        with self.lock:
+            self.reload_config()
+            return get_item_detail(kind, item_id, home=self.home, repo_dir=self.active_repo())
+
+    def preview(self, *, action: str, kind: str, item_id: str, target_client: str | None = None) -> dict[str, Any] | None:
+        with self.lock:
+            self.reload_config()
+            return preview_action_plan(
+                home=self.home,
+                repo=self.active_repo(),
+                action=action,
+                kind=kind,
+                item_id=item_id,
+                target_client=target_client,
+            )
+
+    def apply(self, *, action: str, kind: str, item_id: str, target_client: str | None = None) -> dict[str, Any]:
+        with self.lock:
+            self.syncing = True
+            try:
+                self.reload_config()
+                res = execute_action(
+                    home=self.home,
+                    repo=self.active_repo(),
+                    action=action,
+                    kind=kind,
+                    item_id=item_id,
+                    target_client=target_client,
+                )
+                if res.get("ok"):
+                    self.last_sync_at = now_local_iso()
+                    self.last_error = None
+                else:
+                    self.last_error = str(res.get("error") or "action failed")
+                return res
+            finally:
+                self.syncing = False
+
+    def sync_ledger(self, *, force: bool = False) -> dict[str, Any]:
+        with self.lock:
+            now_m = time.monotonic()
+            if not force and self.last_result and (now_m - self.last_mono) < SYNC_COOLDOWN_SECONDS:
+                return {**self.last_result, "coalesced": True}
+            self.syncing = True
+            try:
+                self.reload_config()
+                res = publish_snapshot_to_ledger(home=self.home, repo_dir=self.active_repo(), force=force)
+                self.last_mono = time.monotonic()
+                self.last_result = res
+                if res.get("ok"):
+                    self.last_sync_at = res.get("synced_at") or now_local_iso()
+                    self.last_error = None
+                else:
+                    self.last_error = str(res.get("error") or "sync failed")
+                return res
+            finally:
+                self.syncing = False
+
+
+def make_handler(runtime: HelperRuntime):
+    class HelperHandler(BaseHTTPRequestHandler):
+        def log_message(self, fmt: str, *args: Any) -> None:
+            return
+
+        def _check_origin(self) -> tuple[bool, str | None]:
+            origin = self.headers.get("Origin")
+            if not is_allowed_origin(origin, runtime.allowed_origins()):
+                return False, origin
+            return True, origin
+
+        def _cors_headers(self, origin: str | None) -> None:
+            if origin:
+                self.send_header("Access-Control-Allow-Origin", origin)
+                self.send_header("Vary", "Origin")
+                self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
+                self.send_header(
+                    "Access-Control-Allow-Headers",
+                    "Content-Type, X-Agent-Sync-Trigger, X-Agent-Sync-Confirm, X-Agent-Sync-Token",
+                )
+                self.send_header("Access-Control-Allow-Private-Network", "true")
+
+        def _send_json(self, payload: dict[str, Any], status: int = HTTPStatus.OK, origin: str | None = None) -> None:
+            body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+            self.send_response(status)
+            self._cors_headers(origin)
+            self.send_header("Content-Type", "application/json; charset=utf-8")
+            self.send_header("Content-Length", str(len(body)))
+            self.send_header("Cache-Control", "no-store, max-age=0")
+            self.end_headers()
+            if self.command != "HEAD":
+                self.wfile.write(body)
+
+        def _send_static(self, rel_path: str) -> None:
+            if not runtime.web_dir:
+                self._send_json({"ok": False, "error": "Local web assets not found"}, HTTPStatus.NOT_FOUND)
+                return
+            try:
+                target = (runtime.web_dir / rel_path).resolve()
+                root = runtime.web_dir.resolve()
+                if not str(target).startswith(str(root) + os.sep) or not target.is_file():
+                    self._send_json({"ok": False, "error": "Not found"}, HTTPStatus.NOT_FOUND)
+                    return
+                data = target.read_bytes()
+            except OSError:
+                self._send_json({"ok": False, "error": "Failed to read asset"}, HTTPStatus.INTERNAL_SERVER_ERROR)
+                return
+            ctype = MIME_TYPES.get(target.suffix.lower(), "application/octet-stream")
+            self.send_response(HTTPStatus.OK)
+            self.send_header("Content-Type", ctype)
+            self.send_header("Content-Length", str(len(data)))
+            self.send_header("Cache-Control", "no-store")
+            self.end_headers()
+            if self.command != "HEAD":
+                self.wfile.write(data)
+
+        def _read_json_body(self) -> dict[str, Any] | None:
+            try:
+                length = int(self.headers.get("Content-Length", "0"))
+                raw = self.rfile.read(min(max(length, 0), 16384))
+                return json.loads(raw.decode("utf-8")) if raw else {}
+            except (ValueError, json.JSONDecodeError):
+                return None
+
+        def _verify_write_token(self) -> bool:
+            expected = runtime.reload_config().get("helper_token", "")
+            supplied = (self.headers.get("X-Agent-Sync-Token") or "").strip()
+            if not expected or not supplied:
+                return False
+            return secrets.compare_digest(expected, supplied)
+
+        def do_OPTIONS(self) -> None:
+            ok, origin = self._check_origin()
+            if not ok:
+                self.send_response(HTTPStatus.FORBIDDEN)
+                self.end_headers()
+                return
+            self.send_response(HTTPStatus.NO_CONTENT)
+            self._cors_headers(origin)
+            self.send_header("Access-Control-Max-Age", "600")
+            self.end_headers()
+
+        def do_GET(self) -> None:
+            ok, origin = self._check_origin()
+            if not ok:
+                self._send_json({"ok": False, "error": "Origin not allowed"}, HTTPStatus.FORBIDDEN)
+                return
+            parsed = urlparse(self.path)
+            path = parsed.path
+            qs = parse_qs(parsed.query)
+
+            if path in ("/health", "/ping", "/api/health"):
+                # Return token only to strictly allowlisted origins or same-origin local UI
+                self._send_json(runtime.health_payload(include_token=True), HTTPStatus.OK, origin)
+                return
+
+            if path in ("/board", "/api/state"):
+                fetch_remote = qs.get("refresh", ["0"])[0] in ("1", "true")
+                self._send_json(runtime.get_board(fetch_remote=fetch_remote), HTTPStatus.OK, origin)
+                return
+
+            if path in ("/detail", "/api/detail"):
+                kind = qs.get("kind", [""])[0]
+                item_id = qs.get("id", [""])[0]
+                detail = runtime.get_detail(kind, item_id)
+                if not detail:
+                    self._send_json({"ok": False, "error": "Not found"}, HTTPStatus.NOT_FOUND, origin)
+                    return
+                self._send_json({"ok": True, "detail": detail}, HTTPStatus.OK, origin)
+                return
+
+            if path == "/action-plan":
+                action = qs.get("action", [""])[0]
+                kind = qs.get("kind", [""])[0]
+                item_id = qs.get("id", [""])[0]
+                target_client = qs.get("client", [None])[0] or None
+                plan = runtime.preview(action=action, kind=kind, item_id=item_id, target_client=target_client)
+                if not plan:
+                    self._send_json({"ok": False, "error": "找不到对应的同步预览项"}, HTTPStatus.NOT_FOUND, origin)
+                    return
+                status = HTTPStatus.FORBIDDEN if plan.get("read_only_plan") else HTTPStatus.OK
+                self._send_json({"ok": not plan.get("read_only_plan"), "plan": plan}, status, origin)
+                return
+
+            # Static UI served directly at http://127.0.0.1:4392/
+            if path in ("/", "/index.html"):
+                self._send_static("index.html")
+                return
+            rel = path.lstrip("/")
+            if rel in ("styles.css", "app.js", "favicon.svg"):
+                self._send_static(rel)
+                return
+
+            self._send_json({"ok": False, "error": "Not found"}, HTTPStatus.NOT_FOUND, origin)
+
+        def do_POST(self) -> None:
+            ok, origin = self._check_origin()
+            if not ok:
+                self._send_json({"ok": False, "error": "Origin not allowed"}, HTTPStatus.FORBIDDEN)
+                return
+            if not self._verify_write_token():
+                self._send_json({"ok": False, "error": "缺少或无效的本机授权令牌"}, HTTPStatus.FORBIDDEN, origin)
+                return
+
+            parsed = urlparse(self.path)
+            body = self._read_json_body()
+            if body is None:
+                self._send_json({"ok": False, "error": "无效请求体"}, HTTPStatus.BAD_REQUEST, origin)
+                return
+
+            if parsed.path == "/sync":
+                res = runtime.sync_ledger(force=bool(body.get("force")))
+                status = HTTPStatus.OK if res.get("ok") else HTTPStatus.BAD_GATEWAY
+                self._send_json(res, status, origin)
+                return
+
+            if parsed.path == "/apply-action":
+                if self.headers.get("X-Agent-Sync-Confirm") != "1" or body.get("confirmed") is not True:
+                    self._send_json({"ok": False, "error": "需用户点击确认后才执行同步"}, HTTPStatus.FORBIDDEN, origin)
+                    return
+                res = runtime.apply(
+                    action=str(body.get("action", "")),
+                    kind=str(body.get("kind", "")),
+                    item_id=str(body.get("id", "")),
+                    target_client=body.get("target_client") or None,
+                )
+                status = int(res.pop("status", HTTPStatus.OK if res.get("ok") else HTTPStatus.CONFLICT))
+                self._send_json(res, status, origin)
+                return
+
+            if parsed.path == "/config/skill-scope":
+                if self.headers.get("X-Agent-Sync-Confirm") != "1":
+                    self._send_json({"ok": False, "error": "缺少显式确认标识"}, HTTPStatus.FORBIDDEN, origin)
+                    return
+                res = set_skill_scope(runtime.home, str(body.get("skill", "")), str(body.get("scope", "")))
+                status = HTTPStatus.OK if res.get("ok") else HTTPStatus.BAD_REQUEST
+                self._send_json(res, status, origin)
+                return
+
+            self._send_json({"ok": False, "error": "Not found"}, HTTPStatus.NOT_FOUND, origin)
+
+        def do_HEAD(self) -> None:
+            self.do_GET()
+
+    return HelperHandler
+
+
+def create_helper_server(home: Path, port: int = DEFAULT_PORT, repo_override: Path | None = None) -> tuple[ThreadingHTTPServer, HelperRuntime]:
+    runtime = HelperRuntime(home=home, port=port, repo_override=repo_override)
+    server = ThreadingHTTPServer(("127.0.0.1", port), make_handler(runtime))
+    return server, runtime
+
+
+def serve_daemon(home: Path, port: int, watch_interval: int, repo_override: Path | None = None) -> int:
+    server, runtime = create_helper_server(home=home, port=port, repo_override=repo_override)
+
+    if watch_interval > 0:
+        def _watch() -> None:
+            while True:
+                time.sleep(watch_interval)
+                try:
+                    if runtime.active_repo():
+                        runtime.sync_ledger(force=False)
+                except Exception:
+                    pass
+
+        threading.Thread(target=_watch, name="agent-sync-watcher", daemon=True).start()
+
+    print(
+        json.dumps(
+            {
+                "ok": True,
+                "listening": f"http://127.0.0.1:{port}",
+                "mode": "github" if runtime.active_repo() else "local",
+                "web_ui_ready": runtime.web_dir is not None,
+            },
+            ensure_ascii=False,
+        ),
+        flush=True,
+    )
+    try:
+        server.serve_forever()
+    except KeyboardInterrupt:
+        pass
+    finally:
+        server.server_close()
+    return 0
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description="Agent Sync standalone local helper & board server.")
+    parser.add_argument("--serve", action="store_true", help="Run localhost API + web UI daemon on 127.0.0.1.")
+    parser.add_argument("--port", type=int, default=int(os.environ.get("AGENT_SYNC_HELPER_PORT", str(DEFAULT_PORT))))
+    parser.add_argument("--watch-interval", type=int, default=WATCH_INTERVAL_SECONDS)
+    parser.add_argument("--repo-dir", type=Path, default=None, help="Optional explicit GitHub sync repo directory.")
+    parser.add_argument("--sync-once", action="store_true", help="Publish sanitized ledger snapshot (GitHub mode).")
+    parser.add_argument("--force", action="store_true", help="Force ledger publish even if unchanged.")
+    parser.add_argument("--dry-run", action="store_true", help="Validate ledger payload without pushing.")
+    parser.add_argument("--bind-github", default=None, help="Bind a user-owned private GitHub repo (owner/repo).")
+    parser.add_argument("--scan", action="store_true", help="Print current board state JSON.")
+    args = parser.parse_args()
+
+    home = Path.home()
+    repo = args.repo_dir.expanduser() if args.repo_dir else None
+
+    if args.bind_github:
+        res = bind_github_repo(home, args.bind_github, local_repo_dir=repo)
+        print(json.dumps(res, ensure_ascii=False, indent=2))
+        return 0 if res.get("ok") else 1
+
+    if args.serve:
+        return serve_daemon(home, args.port, args.watch_interval, repo_override=repo)
+
+    if args.sync_once or args.dry_run:
+        res = publish_snapshot_to_ledger(home=home, repo_dir=repo, force=args.force, dry_run=args.dry_run)
+        print(json.dumps(res, ensure_ascii=False, indent=2))
+        return 0 if res.get("ok") else 1
+
+    if args.scan:
+        print(json.dumps(build_board_state(home=home, repo_dir=repo, fetch_remote=False), ensure_ascii=False, indent=2))
+        return 0
+
+    print(json.dumps(HelperRuntime(home, args.port, repo_override=repo).health_payload(include_token=False), ensure_ascii=False, indent=2))
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
