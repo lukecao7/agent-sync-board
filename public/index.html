@@ -17,7 +17,7 @@
         : (window.matchMedia && window.matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light");
     })();
   </script>
-  <link rel="stylesheet" href="/styles.css?v=7">
+  <link rel="stylesheet" href="/styles.css?v=8">
 </head>
 <body>
   <svg width="0" height="0" aria-hidden="true" style="position:absolute"><defs>
@@ -56,6 +56,7 @@
 <symbol id="i-Laptop" viewBox="0 0 24 24"><path d="M18 5a2 2 0 0 1 2 2v8.526a2 2 0 0 0 .212.897l1.068 2.127a1 1 0 0 1-.9 1.45H3.62a1 1 0 0 1-.9-1.45l1.068-2.127A2 2 0 0 0 4 15.526V7a2 2 0 0 1 2-2z"/><path d="M20.054 15.987H3.946"/></symbol>
 <symbol id="i-Monitor" viewBox="0 0 24 24"><rect width="20" height="14" x="2" y="3" rx="2"/><line x1="8" x2="16" y1="21" y2="21"/><line x1="12" x2="12" y1="17" y2="21"/></symbol>
 <symbol id="i-Plus" viewBox="0 0 24 24"><path d="M5 12h14"/><path d="M12 5v14"/></symbol>
+<symbol id="i-Pencil" viewBox="0 0 24 24"><path d="m15.5 5.5 3 3M3 21l4.3-.9L20.5 6.9a2.4 2.4 0 0 0-3.4-3.4L3.9 16.7Z"/></symbol>
 <symbol id="i-Sun" viewBox="0 0 24 24"><circle cx="12" cy="12" r="4"/><path d="M12 2v2"/><path d="M12 20v2"/><path d="m4.93 4.93 1.41 1.41"/><path d="m17.66 17.66 1.41 1.41"/><path d="M2 12h2"/><path d="M20 12h2"/><path d="m6.34 17.66-1.41 1.41"/><path d="m19.07 4.93-1.41 1.41"/></symbol>
 <symbol id="i-Moon" viewBox="0 0 24 24"><path d="M20.985 12.486a9 9 0 1 1-9.473-9.472c.405-.022.617.46.402.803a6 6 0 0 0 8.268 8.268c.344-.215.825-.004.803.401"/></symbol>
 <symbol id="i-Ellipsis" viewBox="0 0 24 24"><circle cx="12" cy="12" r="1"/><circle cx="19" cy="12" r="1"/><circle cx="5" cy="12" r="1"/></symbol>
@@ -114,10 +115,10 @@
   </defs></svg>
   <header id="top">
     <div class="wrap bar">
-      <div class="brand">
+      <a class="brand" href="/" aria-label="Agent Sync 首页">
         <img class="logo sync" src="/favicon.svg" width="36" height="36" alt="">
         <span>Agent Sync</span>
-      </div>
+      </a>
       <nav id="nav-strip" class="switch main-nav" aria-label="工作区" hidden></nav>
       <div class="actions">
         <button id="btn-open-board" class="link tour" type="button" hidden>我的看板</button>
@@ -141,7 +142,7 @@
     </div>
     <div id="modal-body" class="sheet-body"></div>
   </dialog>
-  <script src="/app.js?v=8"></script>
+  <script src="/app.js?v=9"></script>
   <!--
 LobeHub · @lobehub/icons-static-svg 1.107.0
 MIT License

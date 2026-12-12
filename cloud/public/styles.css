@@ -129,6 +129,7 @@ button {
 button:not(.lead):active {
   transform: scale(0.97);
 }
+.brand:focus-visible,
 button:focus-visible,
 input:focus-visible,
 textarea:focus-visible,
@@ -213,6 +214,8 @@ summary:focus-visible {
   position: relative;
 }
 .brand {
+  color: inherit;
+  text-decoration: none;
   gap: 11px;
   font-size: 21px;
   font-weight: 620;
@@ -739,6 +742,23 @@ aside h4 {
   margin: 5px 6px;
   border: 0;
   border-top: 1px solid var(--line);
+}
+.current-device {
+  display: grid;
+  grid-template-columns: 36px minmax(0, 1fr);
+  align-items: stretch;
+}
+.current-device .edit-device {
+  color: var(--blue);
+  padding-left: 4px;
+  border-radius: 12px;
+  outline-offset: -3px;
+}
+.current-device .edit-device:hover {
+  background: var(--rail);
+}
+.current-device .choice {
+  padding-left: 4px;
 }
 .choice {
   display: flex;
