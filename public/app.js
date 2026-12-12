@@ -1,5 +1,5 @@
 (() => {
-  const APP_VERSION = "2.1.0";
+  const APP_VERSION = "2.2.0";
   const params = new URLSearchParams(window.location.search);
   const initTab = params.get("tab");
   const DEFAULT_BOARD_ORIGIN = "https://agentsync.vip";
@@ -157,6 +157,7 @@
       align_local: "预览本机对齐，写入前自动备份",
       pull: "预览从 GitHub 同步到本机",
       push: "预览上传到 GitHub",
+      accept_delete: "预览从本机删除，确认前保留当前文件",
     };
     return `<button class="warn" type="button" data-sync-kind="${esc(kind)}" data-sync-id="${esc(id)}" data-sync-action="${esc(action)}" data-sync-client="${esc(client)}" title="${esc([note, hint[action]].filter(Boolean).join(" · "))}">${esc(label)}${svg("ChevronRight", 12)}</button>`;
   }
@@ -599,7 +600,7 @@
       ].join("\n"),
       enable_cross_device: [
         `请在当前 Mac 上开启 Agent Sync 跨电脑同步，使用我自己的 GitHub 私有仓库。`,
-        `1. 检查 http://127.0.0.1:4392/health 的 helper_version，不输出令牌。若未运行 2.1 或更高版本，先执行 \`curl -fsSL ${origin}/install/install.py | python3 - --base-url ${origin}\`。若启动权限受限，停下并给我「终端」命令。安装后须核实 ok 和 health_ok 均为 true。`,
+        `1. 检查 http://127.0.0.1:4392/health 的 helper_version，不输出令牌。若未运行 2.2 或更高版本，先执行 \`curl -fsSL ${origin}/install/install.py | python3 - --base-url ${origin}\`。若启动权限受限，停下并给我「终端」命令。安装后须核实 ok 和 health_ok 均为 true。`,
         `2. 检查 Git 和 GitHub CLI，缺少时协助安装。运行 gh auth status -h github.com，未登录时引导我用 gh auth login -h github.com --web 授权。不要索取密码或令牌。`,
         `3. 运行 \`python3 ~/.agent-sync/bin/agent_sync_helper.py --connect-github\`，自动识别账号，创建或复用 agent-sync-data 私有仓库。只同步设备状态。`,
         `4. 仅在返回 ok 和 ledger.ok 均为 true 后打开 ${origin}/board，告诉我仓库名，并提醒我点「添加电脑」复制另一台 Mac 的提示词。`,
@@ -607,7 +608,7 @@
       join_second_device: repoName
         ? [
             `请把这台 Mac 接入现有的 Agent Sync 私有仓库 ${repoName}。`,
-            `1. 检查 http://127.0.0.1:4392/health 的 helper_version，不输出令牌。若未运行 2.1 或更高版本，先执行 \`curl -fsSL ${origin}/install/install.py | python3 - --base-url ${origin}\`。若启动权限受限，停下并给我「终端」命令。安装后须核实 ok 和 health_ok 均为 true。`,
+            `1. 检查 http://127.0.0.1:4392/health 的 helper_version，不输出令牌。若未运行 2.2 或更高版本，先执行 \`curl -fsSL ${origin}/install/install.py | python3 - --base-url ${origin}\`。若启动权限受限，停下并给我「终端」命令。安装后须核实 ok 和 health_ok 均为 true。`,
             `2. 检查 Git 和 GitHub CLI，缺少时协助安装。运行 gh auth status -h github.com，未登录时引导我用 gh auth login -h github.com --web 授权。不要索取密码或令牌。 请使用仓库所有者的账号。`,
             `3. 执行 \`python3 ~/.agent-sync/bin/agent_sync_helper.py --join-github ${repoName}\`。不要另建仓库或覆盖本机技能和规则。`,
             `4. 仅在返回 ok、ledger.ok 均为 true 且 connected_peers 有其他设备后打开 ${origin}/board，告诉我已连接的设备名。失败时说明具体原因。`,
@@ -1095,7 +1096,7 @@
             at: u.canonical_at || pickLatestIso([u.origin_at, ...Object.values(byDevice).map((d) => d?.mtime)]),
           };
       const cells = [];
-      let issue = "";
+      let issue = u.pending_delete ? "GitHub 已删除 · 本机仍保留" : "";
       function gap(title, label, action, id, note) {
         issue ||= title + " · " + label;
         return gapMark(label, "skill", u.name, action, id, note);
@@ -1109,7 +1110,8 @@
           const title = clientTitle(g, id);
           const m = ds?.mounts?.[id];
           let cell;
-          if (localOnly && !g.isLocal) cell = dashMark("仅本机保留");
+          if (u.pending_delete && (!ds || !m || m === "missing")) cell = dashMark("本机或远程未安装");
+          else if (localOnly && !g.isLocal) cell = dashMark("仅本机保留");
           else if (!ds || ds.installed === false) cell = gap(title, "未安装", pull || align, id);
           else if (m === "not_installed") cell = dashMark("工具未安装");
           else if (!m || m === "missing") cell = gap(title, "未安装", (!matches && pull) || align, id);
@@ -1126,14 +1128,17 @@
         !single &&
         !localOnly &&
         !u.github_synced &&
+        !u.pending_delete &&
         canHelperAct("push") &&
         isDeviceSkillAligned(currentCopy, baseline);
       if (!single) {
-        const cell = localOnly
-          ? dashMark(u.sensitivity?.reason_summary || "仅本机保留，不上传 GitHub")
-          : u.github_synced
-            ? checkMark()
-            : gap("GitHub", "未上传", canPush ? "push" : null);
+        const cell = u.pending_delete
+          ? gap("GitHub", "同步删除", "accept_delete")
+          : localOnly
+            ? dashMark(u.sensitivity?.reason_summary || "仅本机保留，不上传 GitHub")
+            : u.github_synced
+              ? checkMark()
+              : gap("GitHub", "未上传", canPush ? "push" : null);
         cells.push({ id: "github", title: "GitHub 私有库", cell, split: true });
       }
       items.push({
@@ -1157,6 +1162,38 @@
     };
   }
 
+  function deletedNotice(records) {
+    if (!records?.length || !canHelperAct("restore")) return "";
+    const pending = records.filter((r) => r.pending).length;
+    const message = pending ? `GitHub 已删除 ${pending} 项技能，本机仍保留` : `已删除 ${records.length} 项技能`;
+    return `<div class="removed-notice">
+       <span>${svg("History", 16)}${esc(message)}</span>
+       ${command("deleted", (pending ? "查看待处理" : "查看和恢复") + svg("ChevronRight", 14), "link")}
+    </div>`;
+  }
+
+  function openDeletedSkills() {
+    const records = [...(ui.state?.deleted_skills || [])].sort((a, b) => Number(b.pending) - Number(a.pending));
+    const rows = records
+      .map((record) => {
+        const device = board.groups.find((g) => g.id === record.device_id);
+        const meta = [device ? deviceName(device) : "", fmtDate(record.deleted_at)].filter(Boolean).join(" · ");
+        const action = record.pending ? "accept_delete" : "restore";
+        const text = record.pending ? "同步删除" : "恢复";
+        const button =
+          record.pending || record.recoverable
+            ? `<button class="link ${record.pending ? "destructive" : ""}" data-sync-kind="skill" data-sync-action="${action}" data-sync-id="${esc(record.name)}">${text}</button>`
+            : '<span class="sub">历史版本不可用</span>';
+        return `<li><div><strong>${esc(record.name)}</strong>
+        <p class="sub">${esc(meta)}${record.pending ? " · 本机仍保留" : ""}</p></div>${button}</li>`;
+      })
+      .join("");
+    openModal(
+      "已删除的技能",
+      `<p class="compat-intro">其他电脑上的文件会保留到你确认删除。只要 GitHub 仍有删除前的版本，就能恢复到本机和仓库。</p><ul class="removed-list">${rows}</ul>`,
+    );
+  }
+
   function renderSkillsExhibit(data) {
     const count = board.pending;
     const status = !board.items.length ? "暂未发现技能" : count ? count + " 项待同步" : "已全部同步";
@@ -1168,6 +1205,7 @@
       : "";
     return (
       summary(filterTitles[ui.skillFilter], status, count > 0 || !board.items.length) +
+      deletedNotice(data.deleted_skills) +
       `<section class="panel skills">
      <div class="tools">
        <div class="bhead">${picker("category", "ListFilter", ui.category || "全部分类")}</div>
@@ -1189,6 +1227,7 @@
         [i.u.name, i.u.description, i.catLabel].join(" ").toLowerCase().includes(q),
     );
     if (!items.length) {
+      if (!board.items.length && ui.state.deleted_skills?.length) return '<div class="empty">暂无其他技能</div>';
       const msg = !board.items.length
         ? "暂未扫描到自定义技能"
         : q || ui.category
@@ -1465,12 +1504,14 @@
       const toggle = canHelperAct("scope_toggle")
         ? `<button id="btn-toggle-scope" class="link" type="button" data-next-scope="${localOnly ? "shared" : "local_only"}">${scope}${svg("ChevronsUpDown", 14)}</button>`
         : esc(scope);
+      const canDelete = item && !localOnly && item.u.local && item.u.origin_sha_short && canHelperAct("delete");
       const setting = !item
         ? ""
         : `<div class="setting">
         <div class="targets">${targets(item.cells)}</div>
         <div class="scope"><span class="cluster">${svg(localOnly ? "LockKeyhole" : "Cloud")}同步范围</span>${toggle}</div>
         ${localOnly ? `<p class="scope-reason">${esc(reason || "只在本机的工具间同步，不上传到 GitHub。")}</p>` : ""}
+        ${canDelete ? `<div class="scope"><span class="sub">删除将同步至 GitHub，其他电脑需手动确认。</span><button class="link destructive" data-sync-kind="skill" data-sync-action="delete" data-sync-id="${esc(id)}">删除技能</button></div>` : ""}
       </div>`;
       const raw = String(detail.markdown || "");
       const reading = kind === "skill" ? raw.replace(/^---\r?\n[\s\S]*?\r?\n---(?:\r?\n|$)/, "") : raw;
@@ -1632,6 +1673,9 @@
       align_local: "确认本机对齐",
       pull: "确认从 GitHub 同步到本机",
       push: "确认上传到 GitHub",
+      delete: "删除技能",
+      accept_delete: "同步删除",
+      restore: "恢复技能",
     };
     const version = openModal(titleMap[action] || "确认同步", '<div class="loading">正在生成改动预览…</div>');
     try {
@@ -1659,7 +1703,7 @@
           <div id="plan-msg" class="plan-msg" hidden></div>
           <div class="plan-actions">
             <button id="btn-plan-cancel" class="btn-outline" type="button">取消</button>
-            ${plan.read_only_plan ? "" : `<button id="btn-plan-confirm" class="btn-navy" type="button">${esc(plan.action_label)}</button>`}
+            ${plan.read_only_plan ? "" : `<button id="btn-plan-confirm" class="btn-navy ${["delete", "accept_delete"].includes(action) ? "confirm-delete" : ""}" type="button">${esc(plan.action_label)}</button>`}
           </div>
         </div>
       `;
@@ -1815,7 +1859,7 @@
         <div class="modal-meta"><div><strong>${stage}</strong><p>${repoName ? "把提示词发给新电脑上的 AI，按提示在浏览器授权。" : "把提示词发给本机 AI，授权后再点「添加电脑」。"}</p></div>
         <button id="btn-copy-cross" class="btn-navy" type="button">${svg("Copy", 16)}复制提示词</button></div>
         <pre class="prompt-pre">${esc(prompt)}</pre>
-        <p class="guide-note">设备名、工具、可共享技能的名称和说明、任务概况与版本状态会写入你的 GitHub 私有仓库。技能文件和全局规则需在看板确认后才同步。「仅本机」技能留在本机。</p>
+        <p class="guide-note">设备名、工具、可共享技能的名称和说明、任务概况与版本状态会写入你的 GitHub 私有仓库。技能文件和全局规则由你确认同步。移除已同步的技能会更新 GitHub，其他电脑需手动确认删除。「仅本机」技能留在本机。</p>
       `,
       );
       wireCopyBtn("btn-copy-cross", prompt, "copy_cross_device_prompt");
@@ -2142,6 +2186,8 @@
     switch (type) {
       case "home":
         return location.assign(getPublicBoardOrigin() + "/");
+      case "deleted":
+        return openDeletedSkills();
       case "rename":
         return editDeviceName();
       case "install":

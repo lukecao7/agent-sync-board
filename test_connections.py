@@ -127,6 +127,94 @@ class Connections(unittest.TestCase):
         action(b, "pull", "rule", "global-rules")
         self.assertIn("Confirm before publishing.", (b / ".claude/CLAUDE.md").read_text())
 
+    def _prepare_pair(self):
+        a, b = self.first, self.second
+        self.check(self.connect(a, first=True))
+        self.check(self.connect(b))
+        src = a / ".claude/skills/report-kit/SKILL.md"
+        src.parent.mkdir()
+        src.write_text("---\ndescription: weekly report\n---\nReport\n")
+        (src.parent / "模板.md").write_text("Weekly review")
+        for device, verb in ((a, "push"), (b, "pull")):
+            self.check(helper.execute_action(home=device, repo=device / ".agent-sync/repo", action=verb,
+                                             kind="skill", item_id="report-kit"))
+        return src, b / ".claude/skills/report-kit/SKILL.md"
+
+    def _confirm(self, home, action, name="report-kit"):
+        rt = helper.HelperRuntime(home, 0)
+        plan = rt.preview(action=action, kind="skill", item_id=name)
+        self.assertFalse(plan["read_only_plan"], plan.get("summary"))
+        return rt.apply(action=action, kind="skill", item_id=name, expected_revision=plan["revision"])
+
+    def test_confirmed_deletion_requires_manual_peer_and_can_restore(self):
+        a, b = self.first, self.second
+        source, peer = self._prepare_pair()
+        before = peer.read_bytes()
+        self.assertFalse(helper.HelperRuntime(a, 0).apply(action="delete", kind="skill", item_id="report-kit")["ok"])
+        self.assertTrue(source.exists())
+        self.fail = "refs/heads/main"
+        self.assertFalse(self._confirm(a, "delete")["ok"])
+        self.assertEqual(source.read_bytes(), before)
+        self.fail = ""
+        self.check(self._confirm(a, "delete"))
+        self.assertFalse(source.exists())
+        self.assertIsNone(helper.git_read_ref_blob(self.bare, "main", "skills/report-kit/SKILL.md"))
+        local = helper.build_board_state(home=a, fetch_remote=True)
+        self.assertEqual(len(local["deleted_skills"]), 1)
+        self.assertTrue(local["deleted_skills"][0]["recoverable"])
+        self.assertFalse(local["deleted_skills"][0]["pending"])
+        other = helper.build_board_state(home=b, fetch_remote=True)
+        self.assertTrue(other["deleted_skills"][0]["pending"])
+        self.assertEqual(peer.read_bytes(), before)
+        self.assertTrue(other["cross_device_diff"]["unified_skills"][0]["pending_delete"])
+        self.assertIsNotNone(other["cross_device_diff"]["unified_skills"][0]["local"])
+        self.assertTrue(helper.HelperRuntime(b, 0).preview(action="push", kind="skill", item_id="report-kit")["read_only_plan"])
+        self.assertIsNone(helper.HelperRuntime(b, 0).preview(action="push", kind="bundle", item_id="all-local"))
+        peer.write_text("my local changes")
+        self.assertTrue(helper.HelperRuntime(b, 0).preview(action="accept_delete", kind="skill", item_id="report-kit")["read_only_plan"])
+        self.assertEqual(peer.read_text(), "my local changes")
+        peer.write_bytes(before)
+        self.check(self._confirm(b, "accept_delete"))
+        self.assertFalse(peer.exists())
+        self.check(self._confirm(a, "restore"))
+        self.assertEqual(source.read_bytes(), before)
+        self.assertEqual((source.parent / "模板.md").read_text(), "Weekly review")
+        self.assertFalse(peer.exists())
+        self.assertFalse(helper.build_board_state(home=b, fetch_remote=True)["deleted_skills"])
+        self.check(helper.execute_action(home=b, repo=b / ".agent-sync/repo", action="pull",
+                                         kind="skill", item_id="report-kit"))
+        self.assertEqual(peer.read_bytes(), before)
+        self.assertFalse(helper.can_restore(self.bare, {"previous": "a"*40, "name": "report-kit"}, "main"))
+
+
+    def test_external_removal_requires_stable_evidence_and_skips_missing_root(self):
+        a, b = self.first, self.second
+        source, peer = self._prepare_pair()
+        target = source.parent.resolve()
+        parent = target.parent
+        saved = self.root / "detached"
+        parent.rename(saved)
+        self.check(helper.publish_snapshot_to_ledger(home=a, force=True))
+        saved.rename(parent)
+        receipt = helper.managed_receipt(a, "report-kit")
+        self.assertNotIn("missing_since", json.loads(receipt.read_text()))
+        target.rename(saved)
+        self.check(helper.publish_snapshot_to_ledger(home=a, force=True))
+        self.assertTrue(helper.git_read_ref_blob(self.bare, "main", "skills/report-kit/SKILL.md"))
+        saved.rename(target)
+        self.check(helper.publish_snapshot_to_ledger(home=a, force=True))
+        self.assertNotIn("missing_since", json.loads(receipt.read_text()))
+        target.rename(saved)
+        self.check(helper.publish_snapshot_to_ledger(home=a, force=True))
+        state = json.loads(receipt.read_text())
+        state["missing_since"] -= 31
+        receipt.write_text(json.dumps(state))
+        self.check(helper.publish_snapshot_to_ledger(home=a, force=True))
+        self.assertIsNone(helper.git_read_ref_blob(self.bare, "main", "skills/report-kit/SKILL.md"))
+        self.assertTrue(peer.exists())
+        self.check(self._confirm(a, "restore"))
+        self.assertEqual(source.read_bytes(), peer.read_bytes())
+
     def test_no_false_positive_or_wrong_account(self):
         self.assertFalse(self.connect(self.second)["ok"])
         self.assertFalse(self.bare.exists())
