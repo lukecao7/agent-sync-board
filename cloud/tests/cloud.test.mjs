@@ -299,6 +299,18 @@ test("public assets and install scripts stay synced and free of personal leaks o
 });
 
 
+test("both entry routes serve the app and upgrade prompts target the published helper", () => {
+  const { rewrites } = JSON.parse(fs.readFileSync("vercel.json", "utf8"));
+  for (const route of ["/board", "/start"]) {
+    assert.equal(rewrites.find((rule) => rule.source === route)?.destination, "/index.html");
+  }
+  const helper = fs.readFileSync("public/install/agent_sync_helper.py", "utf8");
+  const version = helper.match(/^HELPER_VERSION = "(\d+\.\d+\.\d+)"$/m)?.[1];
+  assert.ok(version);
+  const app = fs.readFileSync("public/app.js", "utf8");
+  assert.equal(app.match(/const HELPER_RELEASE = "([^"]+)"/)?.[1], version);
+});
+
 test("installation, connecting and joining use separate prompts and the board route", () => {
   const prompts = buildPublicPrompts("https://sync.example.com");
   assert.match(prompts.install_single, /health_ok/);

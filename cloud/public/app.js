@@ -1,13 +1,16 @@
 (() => {
-  const APP_VERSION = "2.2.0";
+  const APP_VERSION = "2.2.1";
+  const HELPER_RELEASE = "2.2.0";
   const params = new URLSearchParams(window.location.search);
   const initTab = params.get("tab");
   const DEFAULT_BOARD_ORIGIN = "https://agentsync.vip";
   const HELPER_PORT = "4392";
   const isLocalHostOrigin =
     window.location.protocol === "http:" && ["127.0.0.1", "localhost"].includes(window.location.hostname);
-  // The public guide never probes loopback or unlocks stored GitHub credentials.
-  const guide = params.get("demo") === "1" || (!isLocalHostOrigin && !/^\/board\/?$/.test(location.pathname));
+  // Only the bare public domain chooses a destination. Explicit guides never contact the helper.
+  const publicRoot = !isLocalHostOrigin && location.pathname === "/";
+  let guide = params.get("demo") === "1" || (publicRoot && params.get("guide") === "install")
+    || (!isLocalHostOrigin && !publicRoot && !/^\/board\/?$/.test(location.pathname));
   const remoteOnly = !guide && params.get("remote") === "1";
   const DEFAULT_HELPER_BASE = `http://127.0.0.1:${HELPER_PORT}`;
   let HELPER_BASE = isLocalHostOrigin ? window.location.origin : DEFAULT_HELPER_BASE;
@@ -591,16 +594,25 @@
 
   function buildDefaultPrompts(repoName = null) {
     const origin = getPublicBoardOrigin();
+    const install = `curl -fsSL ${origin}/install/install.py | python3 - --base-url ${origin}`;
+    const prepare = `1. 检查 ${DEFAULT_HELPER_BASE}/health 的 helper_version，不输出令牌。若未运行 ${HELPER_RELEASE} 或更高版本，先执行 \`${install}\`。若启动权限受限，停下并给我「终端」命令。安装后须核实 ok 和 health_ok 均为 true。`;
     return {
       install_single: [
         `请安装或覆盖升级 Agent Sync，保留本机配置并保持跨端连接。`,
-        `1. 确认有 Python 3 后运行 \`curl -fsSL ${origin}/install/install.py | python3 - --base-url ${origin}\`。`,
+        `1. 确认有 Python 3 后运行 \`${install}\`。`,
         `2. 若启动权限受限，停下并给我「终端」命令。安装后须核实 ok 和 health_ok 均为 true。`,
         `3. 打开 ${origin}/board，报告设备名、工具和技能数。保留现有技能与规则。`,
       ].join("\n"),
+      upgrade: [
+        `请将这台 Mac 上的 Agent Sync 本机助手升级到 ${HELPER_RELEASE} 或更高版本。保留设备标识、名称、现有同步配置、技能、全局规则和备份。`,
+        `1. 先读取 ${DEFAULT_HELPER_BASE}/health 的 helper_version、device_id 和 mode，仅在本机比对，不输出令牌。如果已达到目标版本，直接验证。`,
+        `2. 需要升级时，确认 Python 3 可用，执行 \`${install}\`。若 macOS 限制启动权限，请停下并给我可在「终端」执行的原命令。`,
+        `3. 升级后核实安装结果 ok 和 health_ok 均为 true，重新检查运行中的版本、设备标识和同步模式，确认 ${DEFAULT_HELPER_BASE}/board 能读取本机数据。`,
+        `4. 验证通过后打开 ${origin}/board，告诉我升级前后的版本。若验证失败，请说明原因和下一步。`,
+      ].join("\n"),
       enable_cross_device: [
         `请在当前 Mac 上开启 Agent Sync 跨电脑同步，使用我自己的 GitHub 私有仓库。`,
-        `1. 检查 http://127.0.0.1:4392/health 的 helper_version，不输出令牌。若未运行 2.2 或更高版本，先执行 \`curl -fsSL ${origin}/install/install.py | python3 - --base-url ${origin}\`。若启动权限受限，停下并给我「终端」命令。安装后须核实 ok 和 health_ok 均为 true。`,
+        prepare,
         `2. 检查 Git 和 GitHub CLI，缺少时协助安装。运行 gh auth status -h github.com，未登录时引导我用 gh auth login -h github.com --web 授权。不要索取密码或令牌。`,
         `3. 运行 \`python3 ~/.agent-sync/bin/agent_sync_helper.py --connect-github\`，自动识别账号，创建或复用 agent-sync-data 私有仓库。只同步设备状态。`,
         `4. 仅在返回 ok 和 ledger.ok 均为 true 后打开 ${origin}/board，告诉我仓库名，并提醒我点「添加电脑」复制另一台 Mac 的提示词。`,
@@ -608,7 +620,7 @@
       join_second_device: repoName
         ? [
             `请把这台 Mac 接入现有的 Agent Sync 私有仓库 ${repoName}。`,
-            `1. 检查 http://127.0.0.1:4392/health 的 helper_version，不输出令牌。若未运行 2.2 或更高版本，先执行 \`curl -fsSL ${origin}/install/install.py | python3 - --base-url ${origin}\`。若启动权限受限，停下并给我「终端」命令。安装后须核实 ok 和 health_ok 均为 true。`,
+            prepare,
             `2. 检查 Git 和 GitHub CLI，缺少时协助安装。运行 gh auth status -h github.com，未登录时引导我用 gh auth login -h github.com --web 授权。不要索取密码或令牌。 请使用仓库所有者的账号。`,
             `3. 执行 \`python3 ~/.agent-sync/bin/agent_sync_helper.py --join-github ${repoName}\`。不要另建仓库或覆盖本机技能和规则。`,
             `4. 仅在返回 ok、ledger.ok 均为 true 且 connected_peers 有其他设备后打开 ${origin}/board，告诉我已连接的设备名。失败时说明具体原因。`,
@@ -659,7 +671,13 @@
     }
     if (!info) {
       HELPER_BASE = DEFAULT_HELPER_BASE;
-      info = await probeHelperEndpoint(HELPER_BASE, 750);
+      // On the first visit the browser may wait for local-network permission.
+      const firstVisit = !ui.lastLoadedAt && !isLocalHostOrigin;
+      const hint = firstVisit ? setTimeout(() => {
+        elApp.innerHTML = `<div class="wrap loading" role="status">正在连接本机助手…<br>已安装的用户请允许浏览器访问本地网络。<br><a class="link" href="/start">首次使用？查看新手指南</a></div>`;
+      }, 600) : undefined;
+      info = await probeHelperEndpoint(HELPER_BASE, firstVisit ? 10000 : 1500);
+      clearTimeout(hint);
     }
     if (!info) {
       ui.helperConnected = false;
@@ -718,15 +736,17 @@
   // Main Data Loader (Local Helper -> BYO-GitHub -> Public Demo / Optional Passcode)
   // -------------------------------------------------------------------------
 
-  function showDisconnected(reason = "") {
+  function showDisconnected(reason = "", upgrade = false) {
     resetChrome();
     ui.helperConnected = false;
     ui.state = null;
     board = null;
     elApp.innerHTML = `<div class="wrap"><section class="auth-gate disconnected">
-    <span class="tile">${svg("Laptop", 22)}</span><h1 class="auth-title">未连接本机助手</h1>
+    <span class="tile">${svg("Laptop", 22)}</span><h1 class="auth-title">${upgrade ? "无法读取本机看板" : "未连接本机助手"}</h1>
     <p class="auth-sub">${esc(reason || "请确认本机助手正在运行，并允许浏览器访问本地网络。首次使用请先安装助手。")}</p>
-    <div class="ctas">${command("refresh", "重新连接", "primary")}<a class="link" href="${esc(getPublicBoardOrigin())}/?guide=install">查看安装指南</a></div>
+    <div class="ctas">${upgrade
+      ? upgradeButton() + command("refresh", "重新连接", "link")
+      : command("refresh", "重新连接", "primary") + `<a class="link" href="${esc(getPublicBoardOrigin())}/start">首次使用？开始安装</a>`}</div>
     <div class="recovery"><a class="link" href="${DEFAULT_HELPER_BASE}/">打开本机看板</a>${command("remote", "远程只读查看", "link")}</div>
     </section></div>`;
   }
@@ -736,6 +756,11 @@
     ui.loadingInFlight = true;
     try {
       const helperInfo = await probeLocalHelper();
+      if (publicRoot && location.pathname === "/") {
+        guide = !helperInfo && !remoteOnly;
+        // Keep query parameters and reuse this probe. Back should leave the site, not reroute.
+        history.replaceState(history.state, "", (guide ? "/start" : "/board") + location.search + location.hash);
+      }
 
       // 1. Local Helper connected -> real local/cross-device board!
       if (helperInfo) {
@@ -761,8 +786,8 @@
       }
 
       // 2. Browser BYO-GitHub Remote View (if user configured on this browser)
-      const byo = readByoConfig();
-      if (!guide && byo) {
+      const byo = !guide && readByoConfig();
+      if (byo) {
         if (byo.encrypted && !ui.byoUnlockedToken) {
           renderByoUnlockGate(byo);
           return;
@@ -806,7 +831,8 @@
       render();
     } catch (err) {
       if (!guide && (!silent || !ui.state)) {
-        showDisconnected(err.message + "。请检查连接后重试。");
+        const upgrade = ui.helperConnected && needsUpgrade(ui.helperVersion);
+        showDisconnected(upgrade ? `已检测到本机助手 ${ui.helperVersion}。请复制升级指令词，发给这台 Mac 上的 Agent，升级后重新连接。` : err.message + "。请检查连接后重试。", upgrade);
       } else if (!silent || !ui.state) {
         elApp.innerHTML = `<div class="wrap"><div class="loading">读取失败：${esc(err.message)}</div></div>`;
       }
@@ -1046,6 +1072,28 @@
     );
   }
 
+  function needsUpgrade(version) {
+    if (typeof version !== "string" || !/^v?\d+\.\d+(?:\.\d+)?$/.test(version)) return false;
+    const current = version.replace(/^v/, "").split(".").map(Number);
+    const target = HELPER_RELEASE.split(".").map(Number);
+    for (let i = 0; i < target.length; i++) {
+      const part = current[i] ?? 0;
+      if (part !== target[i]) return part < target[i];
+    }
+    return false;
+  }
+  function upgradeButton() {
+    return command("upgrade", svg("Copy", 15) + '<span aria-live="polite">复制升级指令词</span>', "primary upgrade-copy");
+  }
+  function upgradeNotice() {
+    if (!ui.helperConnected || !needsUpgrade(ui.helperVersion)) return "";
+    return `<section class="upgrade" aria-label="本机助手升级">
+      ${svg("ArrowDownToLine", 19)}
+      <div><strong>本机助手可升级</strong> <span>${esc(ui.helperVersion)} → ${HELPER_RELEASE}</span>
+        <p>将指令词发给这台 Mac 上的 Codex 或 Claude Code。</p></div>
+      ${upgradeButton()}
+    </section>`;
+  }
   const installLabel = "复制指令词，发给你的 Agent";
   function landing() {
     return `<section class="hero setup"><div class="intro"><h1>在 Mac 上同步 AI 工具</h1>
@@ -1067,7 +1115,7 @@
     }
     const time = fmtDate(ui.state.generated_at);
     const label = local ? time.slice(-5) + " 扫描" : time + " 更新";
-    return `<div class="alt-summary"><h1>${esc(title)}</h1><div class="meta"><span class="lights ${attention ? "attention" : ""}">${svg(attention ? "CircleAlert" : "CircleCheck", 16)}${esc(status)}</span><span>·</span>${count}<span>·</span><span title="${esc(time)}">${esc(label)}</span>${command("refresh", svg("RefreshCw", 14), "round refresh", "刷新看板")}</div></div>`;
+    return `<div class="alt-summary"><h1>${esc(title)}</h1><div class="meta"><span class="lights ${attention ? "attention" : ""}">${svg(attention ? "CircleAlert" : "CircleCheck", 16)}${esc(status)}</span><span>·</span>${count}<span>·</span><span title="${esc(time)}">${esc(label)}</span>${command("refresh", svg("RefreshCw", 14), "round refresh", "刷新看板")}</div></div>${upgradeNotice()}`;
   }
   function targets(list) {
     return list
@@ -1581,13 +1629,10 @@
   function editDeviceName() {
     if (!ui.helperConnected) return;
     if (!canHelperAct("rename_device")) {
-      const origin = getPublicBoardOrigin();
-      const update = `curl -fsSL ${origin}/install/install.py | python3 - --base-url ${origin}`;
       openModal(
-        "更新后可修改设备名称",
-        `<p class="auth-sub">当前助手版本较早。请在这台 Mac 的「终端」中运行以下命令，更新后刷新看板。已有设备和仓库连接会保留。</p><pre class="prompt-pre">${esc(update)}</pre><div class="plan-actions"><button class="primary" id="copy-update">复制更新命令</button></div>`,
+        "升级后可修改设备名称",
+        `<p class="auth-sub">把升级指令词发给这台 Mac 上的 Agent。升级会保留现有设备和仓库连接。</p><div class="plan-actions">${upgradeButton()}</div>`,
       );
-      wireCopyBtn("copy-update", update);
       return;
     }
     const version = openModal(
@@ -1763,6 +1808,27 @@
     }
   }
 
+  async function copyAgentPrompt(button, upgrade = false) {
+    const prompts = buildDefaultPrompts();
+    const text = upgrade ? prompts.upgrade : prompts.install_single;
+    try {
+      await navigator.clipboard.writeText(text);
+      const label = button.querySelector("span") || button;
+      const original = label.textContent;
+      if (original.startsWith("已复制")) return;
+      label.textContent = upgrade ? "已复制，发给 Agent" : "已复制，粘贴给你的 Agent";
+      trackEvent(upgrade ? "copy_upgrade_prompt" : "copy_install_prompt", { os: ENV_INFO.os });
+      setTimeout(() => (label.textContent = original), 2800);
+    } catch {
+      openModal(upgrade ? "复制升级指令词" : "复制安装指令词",
+        `<p class="auth-sub">浏览器未允许自动复制。请手动复制以下内容，发给这台 Mac 上的 Agent。</p><pre class="prompt-pre">${esc(text)}</pre>`);
+      const range = document.createRange();
+      range.selectNodeContents(elModalBody.querySelector("pre"));
+      window.getSelection()?.removeAllRanges();
+      window.getSelection()?.addRange(range);
+    }
+  }
+
   function wireCopyBtn(btnId, text, eventName) {
     const btn = document.getElementById(btnId);
     if (!btn) return;
@@ -1794,9 +1860,9 @@
             <div><strong>发给哪个 Agent？</strong><p>打开这台 Mac 上能执行终端命令的 AI 助手，例如 Codex 或 Claude Code。把指令词粘贴到对话框并发送。</p></div>
             <button id="btn-copy-install" class="btn-navy" type="button">复制指令词</button>
           </div>
-          <pre class="prompt-pre">${esc(prompts.install_single)}</pre>
+          <details><summary>查看完整安装指令词</summary><pre class="prompt-pre">${esc(prompts.install_single)}</pre></details>
           <div class="guide-note">
-            安装成功后，打开「我的看板」查看本机数据。如果没有合适的 Agent 或启动权限受限，请切到「终端命令与卸载」，在 Mac 的「终端」执行安装命令。
+            安装完成后，打开「我的看板」并允许浏览器访问本地网络。如果没有合适的 Agent 或启动权限受限，请切到「终端命令与卸载」，在 Mac 的「终端」执行安装命令。
             ${
               ENV_INFO.isSafari
                 ? `<br><strong>Safari 用户提示：</strong>装完后直接访问 <a href="http://127.0.0.1:${HELPER_PORT}" target="_blank" rel="noopener">http://127.0.0.1:${HELPER_PORT}</a> 即可离线使用。`
@@ -1830,7 +1896,8 @@
       elModalBody
         .querySelectorAll("[data-otab]")
         .forEach((b) => b.addEventListener("click", () => mount(b.getAttribute("data-otab"))));
-      wireCopyBtn("btn-copy-install", prompts.install_single, "copy_install_prompt");
+      const copy = document.getElementById("btn-copy-install");
+      if (copy) copy.onclick = () => copyAgentPrompt(copy);
       wireCopyBtn("btn-copy-cmd", cmdLine, "copy_install_cmd");
     }
     mount(initialTab);
@@ -2091,18 +2158,7 @@
       }
     }
     const prompt = document.getElementById("btn-hero-copy-prompt");
-    if (prompt)
-      prompt.onclick = async () => {
-        try {
-          await navigator.clipboard.writeText(buildDefaultPrompts().install_single);
-          const label = prompt.querySelector("span");
-          label.textContent = "已复制，粘贴给你的 Agent";
-          trackEvent("copy_install_prompt", { source: "hero", os: ENV_INFO.os });
-          setTimeout(() => (label.textContent = installLabel), 2000);
-        } catch {
-          openOnboardModal();
-        }
-      };
+    if (prompt) prompt.onclick = () => copyAgentPrompt(prompt);
   }
   function optionsFor(key) {
     if (key === "category")
@@ -2185,7 +2241,7 @@
     const [type, id] = key.split("-");
     switch (type) {
       case "home":
-        return location.assign(getPublicBoardOrigin() + "/");
+        return location.assign(getPublicBoardOrigin() + "/start");
       case "deleted":
         return openDeletedSkills();
       case "rename":
@@ -2241,7 +2297,7 @@
     }
     render();
   }
-  elBtnOpenBoard.onclick = () => location.assign("/board");
+  elBtnOpenBoard.onclick = () => location.assign(isLocalHostOrigin ? "/" : "/board");
   elBtnHelperStatus.dataset.menu = "devices";
   document.getElementById("btn-more").dataset.menu = "more";
   document.getElementById("btn-close-modal").onclick = closeModal;
@@ -2259,6 +2315,7 @@
     const data = btn?.dataset || {};
     if (data.menu) return openMenu(btn, optionsFor(data.menu));
     closeMenu();
+    if (data.action === "upgrade") return copyAgentPrompt(btn, true);
     if (data.action) return runCommand(data.action);
     if (data.syncKind) return openSyncPlanModal(data.syncKind, data.syncId, data.syncAction, data.syncClient || "");
     if (data.tab || data.filter) {

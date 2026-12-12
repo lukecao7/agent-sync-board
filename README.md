@@ -15,7 +15,9 @@
 curl -fsSL https://agentsync.vip/install/install.py | python3 - --base-url https://agentsync.vip
 ```
 
-[首页](https://agentsync.vip/)展示安装提示词和示例数据。[我的看板](https://agentsync.vip/board)连接本机助手。浏览器无法访问本地网络时，可以直接打开 <http://127.0.0.1:4392/>。
+[首页](https://agentsync.vip/)会检查本机助手。检测成功后进入[我的看板](https://agentsync.vip/board)，未检测到或浏览器未授权时进入[新手页](https://agentsync.vip/start)。直接打开新手页只展示安装入口和示例数据。已安装的用户可以点击「我的看板」重新连接，或直接打开 <http://127.0.0.1:4392/>。
+
+看板检测到本机助手有新版时会显示当前版本和目标版本。点击「复制升级指令词」，把内容发给这台 Mac 上能运行终端命令的 Agent。升级完成后刷新看板，提示会自动消失。
 
 若 macOS 拒绝 AI 工具管理开机启动项，请在系统「终端」执行上面的安装命令。安装器会检查运行版本、设备编号、页面资源和看板数据。返回 `ok` 与 `health_ok` 均为 `true` 才表示已启动。
 

@@ -1,7 +1,10 @@
 {
   "$schema": "https://openapi.vercel.sh/vercel.json",
   "outputDirectory": "public",
-  "rewrites": [{ "source": "/board", "destination": "/index.html" }],
+  "rewrites": [
+    { "source": "/board", "destination": "/index.html" },
+    { "source": "/start", "destination": "/index.html" }
+  ],
   "headers": [
     {
       "source": "/(.*)",
