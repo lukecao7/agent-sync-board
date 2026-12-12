@@ -182,14 +182,16 @@
     if (same) return;
     popupAnchor = anchor;
     anchor.setAttribute("aria-expanded", "true");
+    const devices = anchor.dataset.menu === "devices";
     popup.innerHTML = options
-      .map(([key, icon, text, on]) =>
-        command(
-          key,
-          svg(icon) + `<span>${esc(text)}</span>` + (on ? '<span class="tick">' + svg("Check", 16) + "</span>" : ""),
-          "choice",
-        ),
-      )
+      .map(([key, icon, text, on]) => {
+        const label = `<span>${esc(text)}</span>` + (on ? '<span class="tick">' + svg("Check", 16) + "</span>" : "");
+        if (devices && on) {
+          const edit = command("rename", svg("Pencil", 17), "edit-device", "修改本机名称");
+          return `<div class="current-device">${edit}${command(key, label, "choice", text)}</div>`;
+        }
+        return (devices && key === "cross" ? "<hr>" : "") + command(key, svg(icon) + label, "choice");
+      })
       .join("");
     popup.hidden = false;
     const box = anchor.getBoundingClientRect();
@@ -202,7 +204,7 @@
         ),
       ) + "px";
     popup.style.top = Math.max(8, Math.min(box.bottom + 7, innerHeight - popup.offsetHeight - 8)) + "px";
-    popup.querySelector("button")?.focus({ preventScroll: true });
+    popup.querySelector(".choice")?.focus({ preventScroll: true });
   }
   function resetChrome() {
     closeMenu();
@@ -757,10 +759,13 @@
     ui.loadingInFlight = true;
     try {
       const helperInfo = await probeLocalHelper();
-      if (publicRoot && location.pathname === "/") {
+      if (publicRoot && !ui.lastLoadedAt && location.pathname === "/") {
         guide = !helperInfo && !remoteOnly;
-        // Keep query parameters and reuse this probe. Back should leave the site, not reroute.
-        history.replaceState(history.state, "", (guide ? "/start" : "/board") + location.search + location.hash);
+        // Keep the clean homepage URL on a return from the app. Direct visits still get a shareable route.
+        const returningHome = !location.search && !location.hash && document.referrer.startsWith(location.origin + "/");
+        if (!returningHome) {
+          history.replaceState(history.state, "", (guide ? "/start" : "/board") + location.search + location.hash);
+        }
       }
 
       // 1. Local Helper connected -> real local/cross-device board!
@@ -1051,7 +1056,7 @@
     const link = isDemo()
       ? command("compat", "查看兼容列表" + svg("ChevronRight", 14), "link")
       : ui.helperConnected
-        ? command("cross", svg("Plus", 16) + (ui.state.github_enabled ? "添加电脑" : "开启跨电脑同步"), "link")
+        ? ""
         : ui.viewMode === "byo_github"
           ? command("logout", "退出远程查看", "link")
           : command("remote", "远程只读查看", "link");
@@ -2189,7 +2194,7 @@
         deviceName(g),
         task ? g.device === getActiveTaskDevice(ui.state) : here(g),
       ]);
-      if (!task) choices.push(["rename", "Laptop", "修改本机名称"], ["cross", "Plus", "添加电脑"]);
+      if (!task) choices.push(["cross", "Plus", "添加电脑"]);
       return choices;
     }
     if (key === "appearance")
