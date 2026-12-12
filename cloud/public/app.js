@@ -14,7 +14,8 @@
 
   const LS_DEVICE_KEY = "agent_sync_current_device_id";
   const LS_BYO_KEY = "agent_sync_byo_github_v1";
-  const LS_THEME_KEY = "agent_sync_theme";
+  // Old quick toggles saved an indefinite override. Only pin an explicit choice in Appearance.
+  const LS_THEME_KEY = "agent_sync_theme_mode";
   const AUTO_REFRESH_DEBOUNCE_MS = 5000;
   const TAB_STALE_MS = 15000;
   const HELPER_COOLDOWN_MS = 12000;
@@ -205,40 +206,50 @@
     elNavStrip.replaceChildren();
   }
 
-  function getActiveTheme() {
-    const cur = document.documentElement.dataset.theme;
-    if (cur === "dark" || cur === "light") return cur;
-    const saved = readStorage(LS_THEME_KEY);
-    if (saved === "dark" || saved === "light") return saved;
-    return window.matchMedia && window.matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light";
+  const browserTheme = window.matchMedia?.("(prefers-color-scheme: dark)");
+  const themeNames = { auto: "跟随系统", light: "浅色", dark: "深色" };
+  function readThemeMode() {
+    const value = readStorage(LS_THEME_KEY);
+    return value === "light" || value === "dark" ? value : "auto";
   }
-
-  function applyTheme(theme, { persist = false } = {}) {
-    const next = theme === "dark" ? "dark" : "light";
-    document.documentElement.dataset.theme = next;
-    if (persist) writeStorage(LS_THEME_KEY, next);
-    if (elBtnTheme) {
-      elBtnTheme.innerHTML = next === "dark" ? SVG_SUN : SVG_MOON;
-      const lbl = next === "dark" ? "切换浅色模式" : "切换暗夜模式";
-      elBtnTheme.setAttribute("aria-label", lbl);
-      elBtnTheme.setAttribute("title", lbl);
-    }
+  let themeMode = readThemeMode();
+  function applyTheme(temporary) {
+    const theme = temporary || (themeMode === "auto" ? (browserTheme?.matches ? "dark" : "light") : themeMode);
+    document.documentElement.dataset.theme = theme;
+    elBtnTheme.innerHTML = theme === "dark" ? SVG_SUN : SVG_MOON;
+    const label = (themeMode === "auto" ? "临时切换至" : "切换至") + (theme === "dark" ? "浅色模式" : "深色模式");
+    elBtnTheme.setAttribute("aria-label", label);
+    elBtnTheme.title = label;
   }
-
-  applyTheme(getActiveTheme(), { persist: false });
-  elBtnTheme?.addEventListener("click", () => {
-    const next = getActiveTheme() === "dark" ? "light" : "dark";
-    applyTheme(next, { persist: true });
-    trackEvent("toggle_theme", { theme: next });
+  function chooseTheme(mode) {
+    themeMode = mode;
+    writeStorage(LS_THEME_KEY, mode === "auto" ? null : mode);
+    applyTheme();
+    trackEvent("toggle_theme", { theme: mode });
+  }
+  function followBrowser() {
+    if (themeMode === "auto") applyTheme();
+  }
+  applyTheme();
+  elBtnTheme.addEventListener("click", () => {
+    const next = document.documentElement.dataset.theme === "dark" ? "light" : "dark";
+    if (themeMode === "auto") applyTheme(next);
+    else chooseTheme(next);
   });
-  if (window.matchMedia) {
-    const mq = window.matchMedia("(prefers-color-scheme: dark)");
-    mq.addEventListener?.("change", (e) => {
-      if (!readStorage(LS_THEME_KEY)) {
-        applyTheme(e.matches ? "dark" : "light", { persist: false });
-      }
-    });
-  }
+  if (browserTheme?.addEventListener) browserTheme.addEventListener("change", followBrowser);
+  else browserTheme?.addListener?.(followBrowser);
+  window.addEventListener("storage", (e) => {
+    if (e.key === LS_THEME_KEY || e.key === null) {
+      themeMode = readThemeMode();
+      applyTheme();
+    }
+  });
+  window.addEventListener("pageshow", (e) => {
+    if (e.persisted) {
+      themeMode = readThemeMode();
+      applyTheme();
+    }
+  });
 
   function esc(v) {
     return String(v ?? "")
@@ -714,7 +725,7 @@
     elApp.innerHTML = `<div class="wrap"><section class="auth-gate disconnected">
     <span class="tile">${svg("Laptop", 22)}</span><h1 class="auth-title">未连接本机助手</h1>
     <p class="auth-sub">${esc(reason || "请确认本机助手正在运行，并允许浏览器访问本地网络。首次使用请先安装助手。")}</p>
-    <div class="ctas">${command("refresh", "重新连接", "primary")}<a class="link" href="${esc(getPublicBoardOrigin())}/">查看安装指南</a></div>
+    <div class="ctas">${command("refresh", "重新连接", "primary")}<a class="link" href="${esc(getPublicBoardOrigin())}/?guide=install">查看安装指南</a></div>
     <div class="recovery"><a class="link" href="${DEFAULT_HELPER_BASE}/">打开本机看板</a>${command("remote", "远程只读查看", "link")}</div>
     </section></div>`;
   }
@@ -1003,7 +1014,7 @@
   }
   function footer() {
     const source = {
-      demo: "本机使用免登录，支持 9 款 AI 工具",
+      demo: `本机使用免登录，支持 ${Object.keys(APP_DISPLAY).length} 款 AI 工具`,
       local_single: "单机模式 · 数据仅保存在本机",
       local_multi: "跨电脑同步 · " + (ui.state.repo?.name || "GitHub 私有库"),
       byo_github: "远程只读 · " + ui.byoRepo,
@@ -1018,12 +1029,28 @@
           : command("remote", "远程只读查看", "link");
     return `<footer class="foot"><span>${svg("ShieldCheck", 16)}${esc(source)}</span>${link}</footer>`;
   }
+  function openCompatibility() {
+    const apps = Object.entries(APP_DISPLAY).sort((a, b) => a[1].localeCompare(b[1], "en"));
+    openModal(
+      "兼容的 AI 工具",
+      `
+      <p class="compat-intro">以下 ${apps.length} 款工具都支持同步 Skills 和全局规则。</p>
+      <ul class="compat">${apps.map(([id, name]) => `<li class="cluster">${logo(id)}<span>${esc(name)}</span></li>`).join("")}</ul>
+      <div class="compat-extra">
+        <h3>${svg("Clock3", 16)}定时任务</h3>
+        <p>可查看 Antigravity、Codex、Hermes、OpenClaw 和 WorkBuddy 的任务。</p>
+        <h3>${svg("Layers", 16)}Orca</h3>
+        <p>Orca 共用 Claude Code、Codex 或 OpenCode 的配置，同步对应工具即可。</p>
+      </div>`,
+    );
+  }
+
+  const installLabel = "复制指令词，发给你的 Agent";
   function landing() {
     return `<section class="hero setup"><div class="intro"><h1>在 Mac 上同步 AI 工具</h1>
       <p>同步 Skills 和全局规则，集中查看定时任务。<br>单机免登录，跨电脑同步需要 GitHub。</p>
-      <div class="ctas"><button class="primary" id="btn-hero-copy-prompt">${svg("Copy", 17)}<span>复制安装提示词</span></button>${command("install", "安装指南" + svg("ChevronRight", 15), "link")}</div></div>
-      <section class="install-preview"><h2>${svg("SquareTerminal", 17)}安装提示词<span>发给这台 Mac 上的 Codex 或 Claude Code</span></h2>
-      <pre>${esc(buildDefaultPrompts().install_single)}</pre></section></section>
+      <div class="ctas"><button class="primary" id="btn-hero-copy-prompt">${svg("Copy", 17)}<span aria-live="polite">${installLabel}</span></button>${command("install", "安装指南" + svg("ChevronRight", 15), "link")}</div>
+      </div></section>
       ${ENV_INFO.isSafari && location.protocol === "https:" ? `<p class="guide-note">已安装助手的 Safari 用户可直接打开 <a href="http://127.0.0.1:${HELPER_PORT}" target="_blank" rel="noopener">本机看板</a>。</p>` : ""}
       <div class="demohead"><nav class="switch main-nav" aria-label="示例看板">${navTabs()}</nav>
       <span>${svg("Eye", 16)}示例数据${picker("layout", "Columns2", board.single ? "单机视图" : "多电脑视图")}</span></div>`;
@@ -1720,12 +1747,12 @@
       if (tab === "prompt") {
         return `
           <div class="modal-meta">
-            <span>发给这台 Mac 上能执行命令的 AI 工具，例如 Codex 或 Claude Code。</span>
-            <button id="btn-copy-install" class="btn-navy" type="button">复制提示词</button>
+            <div><strong>发给哪个 Agent？</strong><p>打开这台 Mac 上能执行终端命令的 AI 助手，例如 Codex 或 Claude Code。把指令词粘贴到对话框并发送。</p></div>
+            <button id="btn-copy-install" class="btn-navy" type="button">复制指令词</button>
           </div>
           <pre class="prompt-pre">${esc(prompts.install_single)}</pre>
           <div class="guide-note">
-            单机版在本机运行，无需 GitHub。若 AI 工具没有开机启动权限，请切换到「终端命令与卸载」，在 Mac 的「终端」中执行安装命令。
+            安装成功后，打开「我的看板」查看本机数据。如果没有合适的 Agent 或启动权限受限，请切到「终端命令与卸载」，在 Mac 的「终端」执行安装命令。
             ${
               ENV_INFO.isSafari
                 ? `<br><strong>Safari 用户提示：</strong>装完后直接访问 <a href="http://127.0.0.1:${HELPER_PORT}" target="_blank" rel="noopener">http://127.0.0.1:${HELPER_PORT}</a> 即可离线使用。`
@@ -1742,16 +1769,16 @@
         <pre class="prompt-pre">${esc(cmdLine)}</pre>
         <div class="guide-note">
           <strong>一键卸载命令：</strong><code>${esc(uninstallCmd)}</code>（停止开机自启服务并移除助手程序，完整保留所有 AI 工具原有文件与备份）。<br>
-          <strong>已适配 AI 工具：</strong>Claude Code、Cursor、Codex、Antigravity、WorkBuddy、OpenClaw、Hermes、OpenCode、Windsurf（Orca 自动复用 Claude Code / Codex / OpenCode 目录；其他小众工具支持在 <code>~/.agent-sync/config.json</code> 的 <code>custom_clients</code> 中自定义添加）。
+          ${command("compat", "查看兼容列表" + svg("ChevronRight", 14), "link")}
         </div>
       `;
     }
 
-    openModal("安装 Agent Sync", "");
+    openModal("安装指南", "");
     function mount(tab) {
       elModalBody.innerHTML = `
         <div class="modal-tabs">
-          <button class="modal-tab ${tab === "prompt" ? "active" : ""}" type="button" data-otab="prompt">安装提示词</button>
+          <button class="modal-tab ${tab === "prompt" ? "active" : ""}" type="button" data-otab="prompt">安装指令词</button>
           <button class="modal-tab ${tab === "manual" ? "active" : ""}" type="button" data-otab="manual">终端命令与卸载</button>
         </div>
         ${renderTab(tab)}
@@ -2025,9 +2052,9 @@
         try {
           await navigator.clipboard.writeText(buildDefaultPrompts().install_single);
           const label = prompt.querySelector("span");
-          label.textContent = "已复制提示词";
+          label.textContent = "已复制，粘贴给你的 Agent";
           trackEvent("copy_install_prompt", { source: "hero", os: ENV_INFO.os });
-          setTimeout(() => (label.textContent = "复制安装提示词"), 2000);
+          setTimeout(() => (label.textContent = installLabel), 2000);
         } catch {
           openOnboardModal();
         }
@@ -2064,11 +2091,17 @@
       if (!task) choices.push(["rename", "Laptop", "修改本机名称"], ["cross", "Plus", "添加电脑"]);
       return choices;
     }
+    if (key === "appearance")
+      return [
+        ["auto", "Monitor"],
+        ["light", "Sun"],
+        ["dark", "Moon"],
+      ].map(([mode, icon]) => ["theme-" + mode, icon, themeNames[mode], themeMode === mode]);
     const menu = [
       [
-        "theme",
-        getActiveTheme() === "dark" ? "Sun" : "Moon",
-        getActiveTheme() === "dark" ? "切换浅色模式" : "切换深色模式",
+        "appearance",
+        themeMode === "auto" ? "Monitor" : themeMode === "dark" ? "Moon" : "Sun",
+        "外观 · " + themeNames[themeMode],
       ],
       ...(guide
         ? [
@@ -2114,15 +2147,17 @@
       case "install":
         return openOnboardModal();
       case "compat":
-        return openOnboardModal("manual");
+        return openCompatibility();
       case "remote":
         return openCrossDeviceModal("remote");
       case "cross":
         return openCrossDeviceModal("computer");
       case "feedback":
         return openFeedbackModal();
+      case "appearance":
+        return openMenu(document.getElementById("btn-more"), optionsFor("appearance"));
       case "theme":
-        return elBtnTheme.click();
+        return chooseTheme(id);
       case "logout":
         return logout();
       case "refresh":
@@ -2234,5 +2269,7 @@
     if (document.visibilityState === "visible") scheduleAutoRefresh("visibility");
   });
   window.addEventListener("focus", () => scheduleAutoRefresh("focus"));
-  load();
+  load().then(() => {
+    if (guide && params.get("guide") === "install") openOnboardModal();
+  });
 })();
