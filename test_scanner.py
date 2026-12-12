@@ -471,6 +471,109 @@ class TestAgentSyncV1(unittest.TestCase):
             self.assertTrue((home / ".agent-sync/backups/keep.txt").is_file())
             self.assertTrue((home / ".claude/CLAUDE.md").is_file())
 
+    def test_reinstall_cleans_stale_files_and_preserves_cross_device_connection(self) -> None:
+        """Reinstalling over V1 legacy plist or V2 GitHub config cleans stale files and keeps remote peer connected."""
+        import plistlib
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            bare = root / "remote.git"
+            subprocess.run(["git", "init", "--bare", "-b", "main", str(bare)], check=True, capture_output=True)
+
+            # Seed main + sync-ledger with a remote peer device
+            seed = root / "seed"
+            subprocess.run(["git", "clone", str(bare), str(seed)], check=True, capture_output=True)
+            self._write(seed / "README.md", "# Sync\n")
+            subprocess.run(["git", "add", "."], cwd=seed, check=True)
+            subprocess.run(
+                ["git", "-c", "user.name=Test", "-c", "user.email=t@example.com", "commit", "-m", "init"],
+                cwd=seed,
+                check=True,
+                capture_output=True,
+            )
+            subprocess.run(["git", "push", "-u", "origin", "main"], cwd=seed, check=True, capture_output=True)
+            subprocess.run(["git", "checkout", "--orphan", "sync-ledger"], cwd=seed, check=True, capture_output=True)
+            subprocess.run(["git", "rm", "-rf", "."], cwd=seed, check=True, capture_output=True)
+            peer = {
+                "schema_version": "2.0",
+                "device": {"id": "remote-office-mac", "display_name": "Office Mac", "platform": "macOS"},
+                "clients": [{"id": "claude_code", "name": "Claude Code", "installed": True, "rules_status": "synced"}],
+                "skills": [],
+                "automations": [],
+            }
+            self._write(seed / "devices/remote-office-mac.json", json.dumps(peer))
+            subprocess.run(["git", "add", "devices/remote-office-mac.json"], cwd=seed, check=True)
+            subprocess.run(
+                ["git", "-c", "user.name=Test", "-c", "user.email=t@example.com", "commit", "-m", "peer"],
+                cwd=seed,
+                check=True,
+                capture_output=True,
+            )
+            subprocess.run(["git", "push", "origin", "HEAD:refs/heads/sync-ledger"], cwd=seed, check=True, capture_output=True)
+
+            # Simulate a machine running legacy V1 LaunchAgent with `--repo-dir` + legacy device.json + obsolete plist
+            home = root / "home"
+            legacy_repo = home / "my-sync-repo"
+            subprocess.run(["git", "clone", str(bare), str(legacy_repo)], check=True, capture_output=True)
+            subprocess.run(["git", "fetch", "origin", "refs/heads/sync-ledger:refs/remotes/origin/sync-ledger"], cwd=legacy_repo, check=True, capture_output=True)
+            subprocess.run(["git", "remote", "set-url", "origin", "https://github.com/alice/my-sync-repo.git"], cwd=legacy_repo, check=True)
+
+            legacy_state = home / ".local/state/old-sync"
+            self._write(legacy_state / "device.json", json.dumps({"id": "home-laptop", "display_name": "Home Laptop"}))
+
+            la_dir = home / "Library/LaunchAgents"
+            la_dir.mkdir(parents=True, exist_ok=True)
+            with (la_dir / "com.agentsync.helper.plist").open("wb") as fh:
+                plistlib.dump(
+                    {
+                        "Label": "com.agentsync.helper",
+                        "ProgramArguments": ["python3", "/old/agent_sync_helper.py", "--serve", "--port", "4392", "--repo-dir", str(legacy_repo)],
+                        "StandardOutPath": str(legacy_state / "helper.log"),
+                    },
+                    fh,
+                )
+            with (la_dir / "com.legacy.agentsync.plist").open("wb") as fh:
+                plistlib.dump(
+                    {
+                        "Label": "com.legacy.agentsync",
+                        "ProgramArguments": ["python3", "/old/agent_sync_helper.py", "--serve"],
+                    },
+                    fh,
+                )
+
+            # Also seed stale files in bin/ and web/
+            self._write(home / ".agent-sync/bin/obsolete_old.py", "# old\n")
+            self._write(home / ".agent-sync/bin/__pycache__/stale.pyc", "bad")
+            self._write(home / ".agent-sync/web/legacy_bundle.js", "old")
+
+            # Run idempotent reinstall/upgrade
+            res = install_helper.install_helper(home=home, base_url="https://agentsync.vip", skip_launchctl=True)
+            self.assertTrue(res["ok"])
+            self.assertTrue(res["upgraded"])
+            self.assertEqual(res["mode"], "github")
+            self.assertEqual(res["github_repo"], "alice/my-sync-repo")
+            self.assertEqual(res["migrated_legacy_repo"], "alice/my-sync-repo")
+            self.assertEqual(res["device"]["id"], "home-laptop")
+            self.assertEqual(res["device"]["display_name"], "Home Laptop")
+            self.assertIn("Office Mac", res["connected_peers"])
+
+            # Verify stale files & obsolete plist cleaned up
+            self.assertFalse((home / ".agent-sync/bin/obsolete_old.py").exists())
+            self.assertFalse((home / ".agent-sync/bin/__pycache__/stale.pyc").exists())
+            self.assertFalse((home / ".agent-sync/web/legacy_bundle.js").exists())
+            self.assertFalse((la_dir / "com.legacy.agentsync.plist").exists())
+
+            # Second V2 reinstall preserves user overrides (`local_only_skills`) & remote connection
+            cfg = helper.load_config(home)
+            cfg["local_only_skills"] = ["my-private-tool"]
+            helper.save_config(home, cfg)
+            res2 = install_helper.install_helper(home=home, base_url="https://agentsync.vip", skip_launchctl=True)
+            self.assertTrue(res2["upgraded"])
+            self.assertEqual(res2["mode"], "github")
+            self.assertEqual(res2["github_repo"], "alice/my-sync-repo")
+            self.assertIn("Office Mac", res2["connected_peers"])
+            self.assertEqual(helper.load_config(home)["local_only_skills"], ["my-private-tool"])
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -1,22 +1,34 @@
 #!/usr/bin/env python3
-"""Standalone one-step installer for Agent Sync Helper (macOS).
+"""Standalone idempotent installer & upgrader for Agent Sync Helper (macOS).
 
 Works in two ways:
 1. Piped directly from the board website (no Git, no GitHub, no VPN needed):
    curl -fsSL https://agentsync.vip/install/install.py | python3 - --base-url https://agentsync.vip
 2. Executed directly from a cloned local repository:
    python3 helper/install_helper.py
+
+Upgrade / Reinstall guarantees:
+- Atomically stages and replaces `~/.agent-sync/bin/` and `~/.agent-sync/web/`
+  (cleaning stale bytecode caches and obsolete assets).
+- Automatically stops obsolete Agent Sync LaunchAgents / stale listeners on the target port.
+- Preserves existing `~/.agent-sync/config.json` (GitHub cross-device repo binding,
+  device identity, local-only overrides, custom clients) and migrates legacy V1
+  LaunchAgent `--repo-dir` / `device.json` bindings seamlessly so remote peers stay connected.
 """
 from __future__ import annotations
 
 import argparse
+import importlib
 import json
 import os
 from pathlib import Path
 import plistlib
+import re
 import shutil
+import signal
 import subprocess
 import sys
+import tempfile
 import time
 from urllib.error import URLError
 from urllib.request import ProxyHandler, Request, build_opener, urlopen
@@ -45,49 +57,157 @@ def _resolve_local_source_root() -> Path | None:
     return None
 
 
-def _install_files(*, home: Path, base_url: str, local_root: Path | None) -> tuple[Path, Path]:
+def _extract_github_slug(repo_dir: Path) -> str | None:
+    try:
+        proc = subprocess.run(
+            ["git", "remote", "get-url", "origin"],
+            cwd=str(repo_dir),
+            capture_output=True,
+            text=True,
+            timeout=5.0,
+        )
+        if proc.returncode != 0:
+            return None
+        url = proc.stdout.strip()
+        m = re.search(r"github\.com[:/]([^/]+/[^/.]+?)(?:\.git)?$", url)
+        return m.group(1) if m else None
+    except Exception:
+        return None
+
+
+def _inspect_existing_launchagents(home: Path) -> dict:
+    """Detect existing or legacy Agent Sync LaunchAgents to migrate repo binding & clean obsolete plists."""
+    la_dir = home / "Library/LaunchAgents"
+    info: dict = {
+        "found_existing": False,
+        "legacy_repo_dir": None,
+        "legacy_github_repo": None,
+        "legacy_device_id": None,
+        "legacy_display_name": None,
+        "obsolete_plists": [],
+    }
+    if not la_dir.is_dir():
+        return info
+
+    for plist_path in sorted(la_dir.glob("*.plist")):
+        try:
+            with plist_path.open("rb") as fh:
+                pl = plistlib.load(fh)
+        except Exception:
+            continue
+        label = str(pl.get("Label") or plist_path.stem)
+        args = [str(a) for a in (pl.get("ProgramArguments") or [])]
+        is_agent_sync_helper = label == LABEL or any("agent_sync_helper.py" in a for a in args)
+        if not is_agent_sync_helper:
+            continue
+
+        info["found_existing"] = True
+        if label != LABEL:
+            info["obsolete_plists"].append((label, plist_path))
+
+        # Recover legacy `--repo-dir <path>` binding if present
+        if not info["legacy_repo_dir"]:
+            for idx, arg in enumerate(args):
+                if arg == "--repo-dir" and idx + 1 < len(args):
+                    cand = Path(args[idx + 1]).expanduser()
+                    if (cand / ".git").exists():
+                        info["legacy_repo_dir"] = str(cand)
+                        info["legacy_github_repo"] = _extract_github_slug(cand)
+                        break
+
+        # Recover legacy device identity from state dir next to old log file if available
+        if not info["legacy_device_id"]:
+            for log_key in ("StandardOutPath", "StandardErrorPath"):
+                raw_log = pl.get(log_key)
+                if not raw_log:
+                    continue
+                dev_json = Path(str(raw_log)).expanduser().parent / "device.json"
+                if dev_json.is_file():
+                    try:
+                        dev_data = json.loads(dev_json.read_text(encoding="utf-8"))
+                        if dev_data.get("id"):
+                            info["legacy_device_id"] = str(dev_data["id"])
+                        if dev_data.get("display_name"):
+                            info["legacy_display_name"] = str(dev_data["display_name"])
+                        break
+                    except (OSError, json.JSONDecodeError):
+                        pass
+
+    return info
+
+
+def _install_files(*, home: Path, base_url: str, local_root: Path | None) -> tuple[Path, Path, bool]:
+    """Atomically stage and replace `~/.agent-sync/bin` and `~/.agent-sync/web`, clearing stale artifacts."""
     sync_root = home / ".agent-sync"
     bin_dir = sync_root / "bin"
     web_dir = sync_root / "web"
-    bin_dir.mkdir(parents=True, exist_ok=True)
-    web_dir.mkdir(parents=True, exist_ok=True)
+    sync_root.mkdir(parents=True, exist_ok=True)
+    had_prev = (bin_dir / "agent_sync_helper.py").is_file()
 
-    helper_dst = bin_dir / "agent_sync_helper.py"
-    uninstall_dst = bin_dir / "uninstall_helper.py"
+    with tempfile.TemporaryDirectory(prefix=".agent-sync-stage-", dir=str(sync_root)) as tmp:
+        stage = Path(tmp)
+        stage_bin = stage / "bin"
+        stage_web = stage / "web"
+        stage_bin.mkdir(parents=True, exist_ok=True)
+        stage_web.mkdir(parents=True, exist_ok=True)
 
-    if local_root and (local_root / "helper/agent_sync_helper.py").is_file():
-        shutil.copy2(local_root / "helper/agent_sync_helper.py", helper_dst)
-        if (local_root / "helper/uninstall_helper.py").is_file():
-            shutil.copy2(local_root / "helper/uninstall_helper.py", uninstall_dst)
-        pub_src = local_root / "public"
-        if not (pub_src / "index.html").is_file():
-            pub_src = local_root / "cloud/public"
-        for asset in WEB_ASSETS:
-            if (pub_src / asset).is_file():
-                shutil.copy2(pub_src / asset, web_dir / asset)
-    else:
-        origin = base_url.rstrip("/")
-        helper_dst.write_bytes(_download_bytes(f"{origin}/install/agent_sync_helper.py"))
-        try:
-            uninstall_dst.write_bytes(_download_bytes(f"{origin}/install/uninstall.py"))
-        except Exception:
-            pass
-        for asset in WEB_ASSETS:
-            (web_dir / asset).write_bytes(_download_bytes(f"{origin}/{asset}"))
+        helper_stage = stage_bin / "agent_sync_helper.py"
+        uninstall_stage = stage_bin / "uninstall_helper.py"
 
-    os.chmod(helper_dst, 0o755)
-    if uninstall_dst.is_file():
-        os.chmod(uninstall_dst, 0o755)
-    return helper_dst, web_dir
+        if local_root and (local_root / "helper/agent_sync_helper.py").is_file():
+            shutil.copy2(local_root / "helper/agent_sync_helper.py", helper_stage)
+            if (local_root / "helper/uninstall_helper.py").is_file():
+                shutil.copy2(local_root / "helper/uninstall_helper.py", uninstall_stage)
+            pub_src = local_root / "public"
+            if not (pub_src / "index.html").is_file():
+                pub_src = local_root / "cloud/public"
+            for asset in WEB_ASSETS:
+                if (pub_src / asset).is_file():
+                    shutil.copy2(pub_src / asset, stage_web / asset)
+        else:
+            origin = base_url.rstrip("/")
+            helper_stage.write_bytes(_download_bytes(f"{origin}/install/agent_sync_helper.py"))
+            try:
+                uninstall_stage.write_bytes(_download_bytes(f"{origin}/install/uninstall.py"))
+            except Exception:
+                pass
+            for asset in WEB_ASSETS:
+                (stage_web / asset).write_bytes(_download_bytes(f"{origin}/{asset}"))
+
+        os.chmod(helper_stage, 0o755)
+        if uninstall_stage.is_file():
+            os.chmod(uninstall_stage, 0o755)
+
+        # Cleanly replace bin/ and web/ (removing old __pycache__ and stale files)
+        for target_dir, staged_dir in ((bin_dir, stage_bin), (web_dir, stage_web)):
+            if target_dir.exists():
+                shutil.rmtree(target_dir)
+            shutil.move(str(staged_dir), str(target_dir))
+
+    return bin_dir / "agent_sync_helper.py", web_dir, had_prev
 
 
-def _update_config(home: Path, base_url: str, device_id: str | None, display_name: str | None) -> dict:
-    bin_dir = home / ".agent-sync/bin"
-    if str(bin_dir) not in sys.path:
-        sys.path.insert(0, str(bin_dir))
-    import agent_sync_helper as helper  # noqa: E402
+def _load_installed_helper(home: Path):
+    bin_dir = str(home / ".agent-sync/bin")
+    if bin_dir in sys.path:
+        sys.path.remove(bin_dir)
+    sys.path.insert(0, bin_dir)
+    if "agent_sync_helper" in sys.modules:
+        del sys.modules["agent_sync_helper"]
+    return importlib.import_module("agent_sync_helper")
 
+
+def _update_config(
+    home: Path,
+    base_url: str,
+    device_id: str | None,
+    display_name: str | None,
+    legacy_info: dict,
+) -> tuple[dict, str | None]:
+    helper = _load_installed_helper(home)
+    cfg_existed = helper.config_path(home).is_file()
     cfg = helper.load_config(home)
+
     origin = base_url.rstrip("/")
     if origin.startswith(("http://", "https://")):
         cfg["board_origin"] = origin
@@ -95,12 +215,78 @@ def _update_config(home: Path, base_url: str, device_id: str | None, display_nam
         if origin not in allowed:
             allowed.append(origin)
         cfg["allowed_origins"] = allowed
+
+    # Preserve existing V2 config; migrate legacy V1 device identity & repo binding when upgrading
+    migrated_repo: str | None = None
+    if not cfg_existed:
+        if not device_id and legacy_info.get("legacy_device_id"):
+            cfg["device_id"] = legacy_info["legacy_device_id"]
+        if not display_name and legacy_info.get("legacy_display_name"):
+            cfg["display_name"] = legacy_info["legacy_display_name"]
+
+    if not cfg.get("sync_repo_dir") and legacy_info.get("legacy_repo_dir"):
+        cfg["mode"] = "github"
+        cfg["sync_repo_dir"] = legacy_info["legacy_repo_dir"]
+        if legacy_info.get("legacy_github_repo"):
+            cfg["github_repo"] = legacy_info["legacy_github_repo"]
+        migrated_repo = cfg.get("github_repo") or cfg["sync_repo_dir"]
+
     if device_id:
         cfg["device_id"] = helper.slugify_id(device_id)
     if display_name:
         cfg["display_name"] = display_name.strip()
+
     helper.save_config(home, cfg)
-    return cfg
+    return cfg, migrated_repo
+
+
+def _stop_existing_daemons(home: Path, port: int, obsolete_plists: list[tuple[str, Path]]) -> list[str]:
+    """Stop old LaunchAgents and any stray agent_sync_helper process occupying the port."""
+    cleaned: list[str] = []
+    uid = os.getuid()
+    domain = f"gui/{uid}"
+    main_plist = home / "Library/LaunchAgents" / f"{LABEL}.plist"
+
+    # Unload current & obsolete LaunchAgents before replacing files
+    subprocess.run(["launchctl", "bootout", f"{domain}/{LABEL}"], capture_output=True, text=True)
+    if main_plist.exists():
+        subprocess.run(["launchctl", "unload", str(main_plist)], capture_output=True, text=True)
+
+    for old_label, old_plist in obsolete_plists:
+        subprocess.run(["launchctl", "bootout", f"{domain}/{old_label}"], capture_output=True, text=True)
+        subprocess.run(["launchctl", "unload", str(old_plist)], capture_output=True, text=True)
+        try:
+            old_plist.unlink(missing_ok=True)
+            cleaned.append(str(old_plist))
+        except OSError:
+            pass
+
+    # If a stray manual `agent_sync_helper.py` process is still listening on `port`, terminate it cleanly
+    try:
+        lsof = subprocess.run(
+            ["lsof", "-nP", "-t", f"-iTCP:{port}", "-sTCP:LISTEN"],
+            capture_output=True,
+            text=True,
+            timeout=3.0,
+        )
+        if lsof.returncode == 0 and lsof.stdout.strip():
+            for pid_str in lsof.stdout.strip().splitlines():
+                if not pid_str.isdigit():
+                    continue
+                pid = int(pid_str)
+                if pid == os.getpid():
+                    continue
+                ps = subprocess.run(["ps", "-p", str(pid), "-o", "command="], capture_output=True, text=True, timeout=2.0)
+                if "agent_sync_helper.py" in (ps.stdout or ""):
+                    try:
+                        os.kill(pid, signal.SIGTERM)
+                    except OSError:
+                        pass
+    except Exception:
+        pass
+
+    time.sleep(0.35)
+    return cleaned
 
 
 def install_helper(
@@ -114,14 +300,23 @@ def install_helper(
 ) -> dict:
     if sys.platform != "darwin" and not skip_launchctl:
         raise RuntimeError(
-            "Agent Sync V1 开机自启安装程序当前仅支持 macOS。"
+            "Agent Sync 开机自启安装程序当前仅支持 macOS。"
             "Windows / Linux 用户请使用 `python3 ~/.agent-sync/bin/agent_sync_helper.py --serve` 前台运行，或在看板反馈中留言催更。"
         )
 
     home_path = (home or Path.home()).expanduser()
     local_root = _resolve_local_source_root()
-    helper_script, web_dir = _install_files(home=home_path, base_url=base_url, local_root=local_root)
-    cfg = _update_config(home_path, base_url, device_id, display_name)
+
+    # 1. Inspect existing LaunchAgents BEFORE overwriting so legacy `--repo-dir` & device ID are preserved
+    legacy_info = _inspect_existing_launchagents(home_path)
+
+    # 2. Atomically install/overwrite helper & static web assets (cleaning stale cache/files)
+    helper_script, web_dir, had_prev_v2 = _install_files(home=home_path, base_url=base_url, local_root=local_root)
+    upgraded = bool(had_prev_v2 or legacy_info.get("found_existing"))
+
+    # 3. Merge/preserve config & migrate legacy V1 cross-device repo binding if detected
+    cfg, migrated_repo = _update_config(home_path, base_url, device_id, display_name, legacy_info)
+    helper = _load_installed_helper(home_path)
 
     state_dir = home_path / ".agent-sync/logs"
     state_dir.mkdir(parents=True, exist_ok=True)
@@ -130,8 +325,10 @@ def install_helper(
 
     plist_path = home_path / "Library/LaunchAgents" / f"{LABEL}.plist"
     health = None
+    cleaned_plists: list[str] = []
 
     if not skip_launchctl:
+        cleaned_plists = _stop_existing_daemons(home_path, port, legacy_info.get("obsolete_plists") or [])
         plist_path.parent.mkdir(parents=True, exist_ok=True)
         path_env = ":".join(
             [
@@ -167,7 +364,6 @@ def install_helper(
 
         uid = os.getuid()
         domain = f"gui/{uid}"
-        subprocess.run(["launchctl", "bootout", f"{domain}/{LABEL}"], capture_output=True, text=True)
         boot = subprocess.run(["launchctl", "bootstrap", domain, str(plist_path)], capture_output=True, text=True)
         if boot.returncode != 0:
             subprocess.run(["launchctl", "unload", str(plist_path)], capture_output=True, text=True)
@@ -176,27 +372,53 @@ def install_helper(
                 raise RuntimeError(f"launchctl failed: {(boot.stderr or load_res.stderr).strip()}")
 
         local_opener = build_opener(ProxyHandler({}))
-        for _ in range(24):
+        for _ in range(28):
             time.sleep(0.25)
             try:
                 with local_opener.open(f"http://127.0.0.1:{port}/health", timeout=1.5) as resp:
                     if resp.status == 200:
-                        health = json.loads(resp.read().decode("utf-8"))
-                        break
+                        cand = json.loads(resp.read().decode("utf-8"))
+                        if cand.get("ok") and cand.get("service") == "agent-sync-helper":
+                            health = cand
+                            break
             except (URLError, OSError, json.JSONDecodeError):
                 continue
 
         if not health or not health.get("ok"):
             err_tail = err_path.read_text(encoding="utf-8", errors="replace")[-600:] if err_path.is_file() else ""
             raise RuntimeError(f"本机助手未能在 127.0.0.1:{port} 启动。stderr={err_tail}")
+    else:
+        for _, old_plist in legacy_info.get("obsolete_plists") or []:
+            try:
+                old_plist.unlink(missing_ok=True)
+                cleaned_plists.append(str(old_plist))
+            except OSError:
+                pass
 
-    import agent_sync_helper as helper  # noqa: E402
+    # If cross-device GitHub mode is bound, refresh remote peer list cleanly on reinstall/upgrade
+    ledger_sync_ok = None
+    if not skip_launchctl and cfg.get("mode") == "github":
+        try:
+            lres = helper.publish_snapshot_to_ledger(home=home_path, force=False, fetch_main=True)
+            ledger_sync_ok = bool(lres.get("ok"))
+        except Exception:
+            ledger_sync_ok = False
 
-    snap = helper.collect_device_snapshot(home=home_path)
+    board = helper.build_board_state(home=home_path, fetch_remote=not skip_launchctl)
+    snap = board["local_device"]
+    peers = [d["device"]["display_name"] for d in board["devices"][1:]]
+
     return {
         "ok": True,
+        "upgraded": upgraded,
+        "helper_version": helper.HELPER_VERSION,
         "local_url": f"http://127.0.0.1:{port}",
         "mode": snap["meta"]["mode"],
+        "github_repo": cfg.get("github_repo"),
+        "migrated_legacy_repo": migrated_repo,
+        "connected_peers": peers,
+        "ledger_sync_ok": ledger_sync_ok,
+        "cleaned_obsolete_plists": cleaned_plists,
         "device": {
             "id": cfg["device_id"],
             "display_name": cfg["display_name"],
@@ -212,7 +434,7 @@ def install_helper(
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description="Install and start Agent Sync local helper.")
+    parser = argparse.ArgumentParser(description="Install or seamlessly upgrade Agent Sync local helper.")
     parser.add_argument("--port", type=int, default=DEFAULT_PORT)
     parser.add_argument("--base-url", default=DEFAULT_BASE_URL)
     parser.add_argument("--device-id", default=None)

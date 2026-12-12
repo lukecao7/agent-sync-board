@@ -48,6 +48,8 @@ test("public V1 defaults to zero-login interactive demo with dynamic request ori
     assert.equal(payload.auth_enabled, false);
     assert.equal(payload.board_origin, "https://sync.example.com");
     assert.ok(payload.prompts.install_single.includes("https://sync.example.com/install/install.py"));
+    assert.ok(payload.prompts.install_single.includes("覆盖升级"));
+    assert.ok(payload.prompts.install_single.includes("保持跨端连接"));
 
     const localOnlyDemo = payload.cross_device_diff.unified_skills.find((s) => s.scope === "local_only");
     assert.ok(localOnlyDemo, "demo must showcase automatic local-only sensitive skill protection");

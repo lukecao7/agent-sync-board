@@ -14,13 +14,13 @@ export function buildPublicPrompts(boardOrigin = DEFAULT_BOARD_ORIGIN, repoName 
   const repoPlaceholder = repoName || "<你的GitHub用户名>/agent-sync-data";
   return {
     install_single: [
-      "请帮我安装 Agent Sync 本机看板（免费使用，纯本地运行，本机脚本透明可读，不需要 GitHub 也不需要设密码）：",
+      "请帮我安装或覆盖升级 Agent Sync 本机看板（免费使用，纯本地运行，本机脚本透明可读，新用户不需要 GitHub 也不需要设密码）：",
       "",
-      `1. 运行官方一键安装命令：\`curl -fsSL ${origin}/install/install.py | python3 - --base-url ${origin}\``,
-      "   - 仅使用系统自带 Python 3，安装开机自启的本机扫描与对齐服务（仅监听 127.0.0.1:4392），不上传任何提示词或密钥；",
-      "   - 自动发现本机已安装的 AI 工具（Claude Code、Cursor、Codex、Antigravity、WorkBuddy、OpenClaw、Hermes、OpenCode、Windsurf）；",
-      "   - 自动识别含内网地址、凭据或内部声明的技能，默认设为「仅本机保留」。",
-      "2. 安装完成后用浏览器打开 `http://127.0.0.1:4392`，并简短告诉我检测到哪些 AI 工具和技能数量。",
+      `1. 运行官方一键安装 / 升级命令：\`curl -fsSL ${origin}/install/install.py | python3 - --base-url ${origin}\``,
+      "   - 若本机已安装过旧版，会自动停止旧服务、清理旧版脚本与前端缓存并覆盖升级到最新版，同时完整保留原有跨电脑 GitHub 仓库绑定、设备标识与仅本机规则（原本已连远程电脑的重装后自动保持跨端连接）；",
+      "   - 仅使用系统自带 Python 3，安装开机自启服务（仅监听 127.0.0.1:4392），不上传任何提示词正文或密钥；",
+      "   - 自动发现本机已安装的 AI 工具（Claude Code、Cursor、Codex、Antigravity、WorkBuddy、OpenClaw、Hermes、OpenCode、Windsurf），自动保护含内网地址、凭据或内部依赖的技能为「仅本机保留」，不修改任何现有文件。",
+      "2. 完成后用浏览器打开 `http://127.0.0.1:4392`，简短告诉我是否完成旧版覆盖升级、当前模式（单机 / 跨电脑）、已连接的远程电脑，以及检测到的 AI 工具和技能数量。",
     ].join("\n"),
     enable_cross_device: [
       "请帮我为 Agent Sync 开启跨电脑 GitHub 同步（仅使用我自己账号下的私有仓库，无需部署 Vercel）：",
