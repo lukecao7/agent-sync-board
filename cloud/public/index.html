@@ -3,7 +3,7 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
-  <title>Agent Sync · AI 工具同步看板</title>
+  <title>Agent Sync</title>
   <meta name="description" content="免费的本地 AI 工具同步看板：一眼对齐 Claude Code、Cursor、Codex、Antigravity、OpenClaw、Hermes 等客户端的 Skills、全局规则与定时任务。纯本地运行，敏感技能自动隔离。">
   <link rel="icon" type="image/svg+xml" href="/favicon.svg?v=frequency-1">
   <script>
@@ -17,7 +17,7 @@
       } catch (e) {}
     })();
   </script>
-  <link rel="stylesheet" href="/styles.css?v=3">
+  <link rel="stylesheet" href="/styles.css?v=4">
 </head>
 <body>
   <svg width="0" height="0" aria-hidden="true" style="position:absolute"><defs>
@@ -120,8 +120,7 @@
       </div>
       <nav id="nav-strip" class="switch main-nav" aria-label="工作区" hidden></nav>
       <div class="actions">
-        <button id="btn-remote-view" class="link tour" type="button" hidden>远程查看</button>
-        <button id="btn-onboard" class="link tour" type="button" hidden>接入本机</button>
+        <button id="btn-open-board" class="link tour" type="button" hidden>我的看板</button>
         <button id="btn-helper-status" class="dev" type="button" aria-haspopup="true" title="设备与连接" hidden></button>
         <span class="divider"></span>
         <button id="btn-theme" class="round appearance" type="button" aria-label="切换深浅色模式"></button>
@@ -142,7 +141,7 @@
     </div>
     <div id="modal-body" class="sheet-body"></div>
   </dialog>
-  <script src="/app.js?v=3"></script>
+  <script src="/app.js?v=4"></script>
   <!--
 LobeHub · @lobehub/icons-static-svg 1.107.0
 MIT License

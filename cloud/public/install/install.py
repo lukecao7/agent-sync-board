@@ -26,6 +26,7 @@ import plistlib
 import re
 import shutil
 import signal
+import socket
 import subprocess
 import sys
 import tempfile
@@ -174,6 +175,9 @@ def _install_files(*, home: Path, base_url: str, local_root: Path | None) -> tup
             for asset in WEB_ASSETS:
                 (stage_web / asset).write_bytes(_download_bytes(f"{origin}/{asset}"))
 
+        compile(helper_stage.read_bytes(), str(helper_stage), "exec")
+        if not all((stage_web / asset).is_file() and (stage_web / asset).stat().st_size for asset in WEB_ASSETS):
+            raise RuntimeError("看板资源下载不完整，已停止安装。")
         os.chmod(helper_stage, 0o755)
         if uninstall_stage.is_file():
             os.chmod(uninstall_stage, 0o755)
@@ -223,6 +227,7 @@ def _update_config(
             cfg["device_id"] = legacy_info["legacy_device_id"]
         if not display_name and legacy_info.get("legacy_display_name"):
             cfg["display_name"] = legacy_info["legacy_display_name"]
+            cfg["use_computer_name"] = False
 
     if not cfg.get("sync_repo_dir") and legacy_info.get("legacy_repo_dir"):
         cfg["mode"] = "github"
@@ -235,6 +240,7 @@ def _update_config(
         cfg["device_id"] = helper.slugify_id(device_id)
     if display_name:
         cfg["display_name"] = display_name.strip()
+        cfg["use_computer_name"] = False
 
     helper.save_config(home, cfg)
     return cfg, migrated_repo
@@ -289,6 +295,63 @@ def _stop_existing_daemons(home: Path, port: int, obsolete_plists: list[tuple[st
     return cleaned
 
 
+def _preflight(plist: Path, port: int, base_url: str) -> None:
+    """Fail before replacing files or unloading the active helper, including in a sandboxed AI shell."""
+    try:
+        plist.parent.mkdir(parents=True, exist_ok=True)
+        with tempfile.NamedTemporaryFile(dir=plist.parent, prefix=".agent-sync-check-") as probe:
+            probe.write(b"check")
+            probe.flush()
+        if plist.exists():
+            with plist.open("r+b"):
+                pass
+    except PermissionError as exc:
+        raise RuntimeError(
+            "macOS 未允许当前工具管理开机启动项，原服务和配置保持不变。"
+            "请在 Mac 的「终端」中运行下面这条命令，完成前请留在引导页。\\n"
+            f"curl -fsSL {base_url.rstrip('/')}/install/install.py | python3 - --base-url {base_url.rstrip('/')} --port {port}"
+        ) from exc
+    with socket.socket() as sock:
+        sock.settimeout(0.5)
+        if sock.connect_ex(("127.0.0.1", port)) != 0:
+            return
+    # Only replace a recognized Agent Sync service. Never shut down an unrelated port owner.
+    try:
+        with build_opener(ProxyHandler({})).open(f"http://127.0.0.1:{port}/health", timeout=2) as resp:
+            if json.load(resp).get("service") == "agent-sync-helper":
+                return
+    except (OSError, URLError, ValueError, AttributeError):
+        pass
+    raise RuntimeError(f"本机端口 {port} 已被其他程序占用。请先释放端口，再重试安装。")
+
+
+def _verify_running(port: int, helper, cfg: dict, web_dir: Path, attempts: int = 28) -> dict:
+    opener = build_opener(ProxyHandler({}))
+    origin = f"http://127.0.0.1:{port}"
+    reason = "未收到启动响应"
+    for _ in range(attempts):
+        try:
+            with opener.open(origin + "/health", timeout=1.5) as resp:
+                health = json.load(resp)
+            if not (health.get("ok") and health.get("service") == "agent-sync-helper"
+                    and health.get("helper_version") == helper.HELPER_VERSION
+                    and health.get("device_id") == cfg["device_id"]):
+                raise ValueError("端口仍由旧版服务占用")
+            for name in WEB_ASSETS:
+                path = "/" if name == "index.html" else "/" + name
+                with opener.open(origin + path, timeout=2) as resp:
+                    if resp.read() != (web_dir / name).read_bytes():
+                        raise ValueError("本机看板文件与安装版本不一致")
+            with opener.open(origin + "/board", timeout=15) as resp:
+                if json.load(resp).get("local_device", {}).get("device", {}).get("id") != cfg["device_id"]:
+                    raise ValueError("未能读取当前设备的看板数据")
+            return health
+        except (OSError, ValueError, URLError, AttributeError) as exc:
+            reason = str(exc)
+            time.sleep(0.25)
+    raise RuntimeError(f"本机助手未通过启动检查（{reason}）。请在 Mac 的「终端」中重新运行安装命令。")
+
+
 def install_helper(
     *,
     port: int = DEFAULT_PORT,
@@ -307,6 +370,10 @@ def install_helper(
     home_path = (home or Path.home()).expanduser()
     local_root = _resolve_local_source_root()
 
+    plist_path = home_path / "Library/LaunchAgents" / f"{LABEL}.plist"
+    if not skip_launchctl:
+        _preflight(plist_path, port, base_url)
+
     # 1. Inspect existing LaunchAgents BEFORE overwriting so legacy `--repo-dir` & device ID are preserved
     legacy_info = _inspect_existing_launchagents(home_path)
 
@@ -323,13 +390,10 @@ def install_helper(
     log_path = state_dir / "helper.log"
     err_path = state_dir / "helper.err.log"
 
-    plist_path = home_path / "Library/LaunchAgents" / f"{LABEL}.plist"
     health = None
     cleaned_plists: list[str] = []
 
     if not skip_launchctl:
-        cleaned_plists = _stop_existing_daemons(home_path, port, legacy_info.get("obsolete_plists") or [])
-        plist_path.parent.mkdir(parents=True, exist_ok=True)
         path_env = ":".join(
             [
                 str(home_path / ".local/bin"),
@@ -359,8 +423,14 @@ def install_helper(
             "StandardOutPath": str(log_path),
             "StandardErrorPath": str(err_path),
         }
-        with plist_path.open("wb") as fh:
+        # Install a complete plist before unloading the old service.
+        with tempfile.NamedTemporaryFile(dir=plist_path.parent, prefix=".agent-sync-", delete=False) as fh:
             plistlib.dump(plist_data, fh)
+        try:
+            os.replace(fh.name, plist_path)
+        finally:
+            Path(fh.name).unlink(missing_ok=True)
+        cleaned_plists = _stop_existing_daemons(home_path, port, legacy_info.get("obsolete_plists") or [])
 
         uid = os.getuid()
         domain = f"gui/{uid}"
@@ -369,24 +439,9 @@ def install_helper(
             subprocess.run(["launchctl", "unload", str(plist_path)], capture_output=True, text=True)
             load_res = subprocess.run(["launchctl", "load", "-w", str(plist_path)], capture_output=True, text=True)
             if load_res.returncode != 0:
-                raise RuntimeError(f"launchctl failed: {(boot.stderr or load_res.stderr).strip()}")
+                raise RuntimeError("macOS 未能启动助手。请在 Mac 的「终端」中重新运行安装命令。")
 
-        local_opener = build_opener(ProxyHandler({}))
-        for _ in range(28):
-            time.sleep(0.25)
-            try:
-                with local_opener.open(f"http://127.0.0.1:{port}/health", timeout=1.5) as resp:
-                    if resp.status == 200:
-                        cand = json.loads(resp.read().decode("utf-8"))
-                        if cand.get("ok") and cand.get("service") == "agent-sync-helper":
-                            health = cand
-                            break
-            except (URLError, OSError, json.JSONDecodeError):
-                continue
-
-        if not health or not health.get("ok"):
-            err_tail = err_path.read_text(encoding="utf-8", errors="replace")[-600:] if err_path.is_file() else ""
-            raise RuntimeError(f"本机助手未能在 127.0.0.1:{port} 启动。stderr={err_tail}")
+        health = _verify_running(port, helper, cfg, web_dir)
     else:
         for _, old_plist in legacy_info.get("obsolete_plists") or []:
             try:

@@ -7,7 +7,7 @@
 - **公司敏感技能自动保护**：基于内网域名、私有 IP、凭据特征与内部声明等通用规则，自动将内部技能设为「仅本机保留」——支持在本机不同 AI 工具间安全对齐，默认彻底禁止上传至 GitHub。
 - **渐进式跨电脑同步**：有双机需求时再绑定自己的 GitHub 私有库，无需自己部署 Vercel；也支持手机或未装助手的浏览器直连自己的 GitHub 只读查看（凭据仅存浏览器本地，可选本机口令加密）。
 
-## 快速安装（macOS · 仅需系统自带 Python 3）
+## 快速安装（macOS 和 Python 3）
 
 直接把下面命令（或网页上的安装 Prompt）交给任意 AI 工具，或在终端执行：
 
@@ -15,9 +15,11 @@
 curl -fsSL https://agentsync.vip/install/install.py | python3 - --base-url https://agentsync.vip
 ```
 
-安装完成后打开 <http://127.0.0.1:4392> 即可查看本机真实看板。
+[首页](https://agentsync.vip/)展示安装提示词和示例数据。[我的看板](https://agentsync.vip/board)连接本机助手。浏览器无法访问本地网络时，可以直接打开 <http://127.0.0.1:4392/>。
 
-### 一键彻底卸载
+若 macOS 拒绝 AI 工具管理开机启动项，请在系统「终端」执行上面的安装命令。安装器会检查运行版本、设备编号、页面资源和看板数据。返回 `ok` 与 `health_ok` 均为 `true` 才表示已启动。
+
+### 卸载助手
 
 ```sh
 python3 ~/.agent-sync/bin/uninstall_helper.py
@@ -27,11 +29,13 @@ python3 ~/.agent-sync/bin/uninstall_helper.py
 
 ## 开启跨电脑同步（可选）
 
-两台电脑都安装助手后，在自己账号下准备一个私有 GitHub 仓库并执行绑定：
+单机使用无需 GitHub。每台参与同步的 Mac 都需要 Git、GitHub CLI 和同一个 GitHub 账号。首次连接时在浏览器授权即可，聊天中无需提供密码或令牌。
 
-```sh
-python3 ~/.agent-sync/bin/agent_sync_helper.py --bind-github <你的GitHub用户名>/agent-sync-data
-```
+1. 在第一台 Mac 的个人看板点击「添加电脑」，把提示词交给本机 AI。助手运行 `python3 ~/.agent-sync/bin/agent_sync_helper.py --connect-github`，识别账号并创建或复用私有仓库 `agent-sync-data`。
+2. 连接成功后再点「添加电脑」。把新提示词发给另一台 Mac 的 AI。它会按需安装或升级助手，执行 `--join-github` 并带上第一台电脑的仓库名。只有核实本机写入并读到其他设备的记录后，才报告接入成功。
+3. 在设备菜单中选择「修改本机名称」。默认跟随 Mac 电脑名，可随时改名或恢复默认。每台电脑在自己的看板上修改，设备编号保持不变。
+
+设备名、工具、任务概况及可共享技能的名称、说明和版本等状态会自动写入 GitHub 私有仓库。技能文件和全局规则由用户预览确认后上传或拉取。定时任务只展示状态。「仅本机」技能不进入设备记录。需要在未安装助手的浏览器查看状态时，可在连接页选择「远程只读查看」。
 
 ## 站长部署与站内反馈配置（Vercel）
 

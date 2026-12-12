@@ -5,6 +5,7 @@ import test from "node:test";
 
 import { clearSessionCookie, isAuthenticated, isAuthEnabled, signSessionToken, verifyPasscode, verifySessionToken } from "../api/_lib/auth.mjs";
 import { buildMergedCloudState, classifySkillCategory, computeSkillDirHash, toShanghaiIso } from "../api/_lib/github-live.mjs";
+import { buildPublicPrompts } from "../api/_lib/demo-data.mjs";
 import stateHandler from "../api/state.mjs";
 import detailHandler from "../api/detail.mjs";
 import authHandler from "../api/auth.mjs";
@@ -295,4 +296,18 @@ test("public assets and install scripts stay synced and free of personal leaks o
   assert.ok(indexHtml.includes('id="btn-theme"'));
   assert.ok(indexHtml.includes('src="/favicon.svg"'));
   assert.ok(stylesCss.includes(':root[data-theme="dark"]'));
+});
+
+
+test("installation, connecting and joining use separate prompts and the board route", () => {
+  const prompts = buildPublicPrompts("https://sync.example.com");
+  assert.match(prompts.install_single, /health_ok/);
+  assert.match(prompts.install_single, /sync\.example\.com\/board/);
+  assert.doesNotMatch(prompts.install_single, /--(join|connect)-github/);
+  assert.match(prompts.enable_cross_device, /--connect-github/);
+  assert.equal(prompts.join_second_device, "");
+  const join = buildPublicPrompts("https://sync.example.com", "alice/sync-data").join_second_device;
+  assert.match(join, /--join-github alice\/sync-data/);
+  assert.doesNotMatch(join, /--connect-github/);
+  assert.match(join, /connected_peers/);
 });

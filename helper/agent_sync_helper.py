@@ -41,7 +41,7 @@ import time
 from typing import Any
 from urllib.parse import parse_qs, urlparse
 
-HELPER_VERSION = "2.0.0"
+HELPER_VERSION = "2.1.0"
 DEFAULT_PORT = 4392
 WATCH_INTERVAL_SECONDS = 300
 SYNC_COOLDOWN_SECONDS = 8.0
@@ -334,8 +334,12 @@ def detect_macos_system_proxies() -> dict[str, str]:
     return dict(proxies)
 
 
-def run_cmd(args: list[str], cwd: Path | None = None, timeout: float = 25.0) -> subprocess.CompletedProcess[str]:
+def run_cmd(args: list[str], cwd: Path | None = None, timeout: float = 25.0, *, git_index: Path | None = None) -> subprocess.CompletedProcess[str]:
     env = dict(os.environ)
+    if git_index:
+        env["GIT_INDEX_FILE"] = str(git_index)
+    if args[0] == "git":
+        env["GIT_TERMINAL_PROMPT"] = "0"
     extra_paths = [
         str(Path.home() / ".local/bin"),
         "/opt/homebrew/bin",
@@ -396,12 +400,9 @@ def detect_default_device_identity(home: Path) -> dict[str, str]:
             local_host = p2.stdout.strip()
 
     host_fallback = socket.gethostname().split(".")[0]
-    slug_source = local_host or comp_name or host_fallback
-    device_id = slugify_id(slug_source, fallback="my-device")
     display_name = comp_name or local_host or host_fallback or "本机电脑"
-    # Avoid leaking macOS home username verbatim if ComputerName is generic
-    if home.name and home.name.lower() in display_name.lower() and "mac" in display_name.lower():
-        display_name = "My Mac"
+    # A computer's name isn't a unique or immutable identifier.
+    device_id = "mac-" + secrets.token_hex(10)
     plat = f"macOS · {platform.machine()}" if sys.platform == "darwin" else f"{platform.system()} · {platform.machine()}"
     return {"id": device_id, "display_name": display_name, "platform": plat}
 
@@ -422,9 +423,10 @@ def load_config(home: Path) -> dict[str, Any]:
     if not data.get("device_id"):
         data["device_id"] = default_dev["id"]
         changed = True
-    if not data.get("display_name"):
+    if not data.get("display_name") or data.get("use_computer_name") is True:
+        data["use_computer_name"] = True
+        changed = changed or data.get("display_name") != default_dev["display_name"]
         data["display_name"] = default_dev["display_name"]
-        changed = True
     if not data.get("platform"):
         data["platform"] = default_dev["platform"]
         changed = True
@@ -1274,11 +1276,11 @@ def git_read_ref_blob(repo: Path, ref: str, relpath: str) -> bytes | None:
 
 def list_git_tree_blobs(repo: Path, ref: str, dir_relpath: str) -> list[tuple[str, str, str]]:
     prefix = dir_relpath.rstrip("/") + "/"
-    proc = run_cmd(["git", "ls-tree", "-r", ref, "--", dir_relpath], cwd=repo, timeout=8.0)
+    proc = run_cmd(["git", "-c", "core.quotePath=false", "ls-tree", "-r", "-z", ref, "--", dir_relpath], cwd=repo, timeout=8.0)
     if proc.returncode != 0 or not proc.stdout.strip():
         return []
     out: list[tuple[str, str, str]] = []
-    for line in proc.stdout.splitlines():
+    for line in proc.stdout.split("\0"):
         if "\t" not in line:
             continue
         meta, path_str = line.split("\t", 1)
@@ -1297,8 +1299,6 @@ def list_git_tree_blobs(repo: Path, ref: str, dir_relpath: str) -> list[tuple[st
 
 def origin_skill_hash(repo: Path, skill_name: str, ref: str = "origin/main") -> str | None:
     blobs = list_git_tree_blobs(repo, ref, f"skills/{skill_name}")
-    if not blobs and ref != "HEAD":
-        blobs = list_git_tree_blobs(repo, "HEAD", f"skills/{skill_name}")
     if not blobs:
         return None
     h = hashlib.sha256()
@@ -1742,12 +1742,19 @@ def build_board_state(
     home_path = (home or Path.home()).expanduser()
     cfg = load_config(home_path)
     repo = get_active_repo_dir(home_path, cfg, explicit_repo=repo_dir)
+    refresh_error = None
+    if repo and fetch_remote:
+        refreshed = run_cmd(["git", "fetch", "--no-tags", "origin",
+                             "refs/heads/main:refs/remotes/origin/main",
+                             "refs/heads/sync-ledger:refs/remotes/origin/sync-ledger"], cwd=repo, timeout=20)
+        if refreshed.returncode:
+            refresh_error = "暂时无法更新 GitHub 数据，显示上次记录。"
     local_dev = collect_device_snapshot(home=home_path, repo_dir=repo, cfg=cfg)
     is_github_mode = repo is not None
 
     remote_devs: list[dict[str, Any]] = []
     if repo:
-        for r in read_remote_ledger_devices(repo, local_dev["device"]["id"], fetch=fetch_remote):
+        for r in read_remote_ledger_devices(repo, local_dev["device"]["id"]):
             # Normalize legacy V1 remote rules shape so frontend can render rules alignment cleanly
             r_rules = r.get("rules")
             if isinstance(r_rules, dict) and not r_rules.get("canonical_source") and r_rules.get("source_sha256_short"):
@@ -1797,7 +1804,7 @@ def build_board_state(
     # Unified skills matrix across origin/main + all devices
     origin_skills: dict[str, dict[str, Any]] = {}
     if repo:
-        ls = run_cmd(["git", "ls-tree", "--name-only", "origin/main", "--", "skills/"], cwd=repo, timeout=6.0)
+        ls = run_cmd(["git", "-c", "core.quotePath=false", "ls-tree", "--name-only", "origin/main", "--", "skills/"], cwd=repo, timeout=6.0)
         if ls.returncode == 0:
             for line in ls.stdout.splitlines():
                 parts = line.split("/")
@@ -1919,6 +1926,7 @@ def build_board_state(
     return {
         "generated_at": now_local_iso(),
         "runtime_mode": "local_helper",
+        "refresh_error": refresh_error,
         "data_source": "github_live" if is_github_mode else "local_live",
         "cross_device_enabled": cross_device_enabled,
         "github_enabled": is_github_mode,
@@ -1944,44 +1952,33 @@ def build_board_state(
 
 def build_user_prompts(*, board_origin: str = DEFAULT_BOARD_ORIGIN, github_repo: str | None = None) -> dict[str, str]:
     origin = board_origin.rstrip("/")
-    install_prompt = "\n".join(
-        [
-            "请帮我安装或覆盖升级 Agent Sync 本机看板（免费使用，纯本地运行，本机脚本透明可读，新用户不需要 GitHub 也不需要设密码）：",
-            "",
-            f"1. 运行官方一键安装 / 升级命令：`curl -fsSL {origin}/install/install.py | python3 - --base-url {origin}`",
-            "   - 若本机已安装过旧版，会自动停止旧服务、清理旧版脚本与前端缓存并覆盖升级到最新版，同时完整保留原有跨电脑 GitHub 仓库绑定、设备标识与仅本机规则（原本已连远程电脑的重装后自动保持跨端连接）；",
-            "   - 仅使用系统自带 Python 3，安装开机自启服务（仅监听 127.0.0.1:4392），不上传任何提示词正文或密钥；",
-            "   - 自动发现本机已安装的 AI 工具（Claude Code、Cursor、Codex、Antigravity、WorkBuddy、OpenClaw、Hermes、OpenCode、Windsurf），自动保护含内网地址、凭据或内部依赖的技能为「仅本机保留」，不修改任何现有文件。",
-            "2. 完成后用浏览器打开 `http://127.0.0.1:4392`，简短告诉我是否完成旧版覆盖升级、当前模式（单机 / 跨电脑）、已连接的远程电脑，以及检测到的 AI 工具和技能数量。",
-        ]
-    )
-    enable_github_prompt = "\n".join(
-        [
-            "请帮我为 Agent Sync 开启跨电脑 GitHub 同步（仅使用我自己账号下的私有仓库，数据不经过任何第三方服务器）：",
-            "",
-            "1. 检查本机是否已登录 GitHub CLI（`gh auth status`）；若未登录，引导我在浏览器完成一次 `gh auth login` 确认。",
-            "2. 在我自己的 GitHub 账号下创建一个私有仓库（默认名 `agent-sync-data`，若已有同步库则复用），并运行：",
-            "   `python3 ~/.agent-sync/bin/agent_sync_helper.py --bind-github <我的GitHub用户名>/agent-sync-data`",
-            "3. 绑定完成后刷新 `http://127.0.0.1:4392`，并把「接入第 2 台电脑」所需的仓库名告诉我。",
-            "4. 注意：被识别为「仅本机保留」的内部技能默认绝不会上传到 GitHub。",
-        ]
-    )
-    repo_placeholder = github_repo or "<你的GitHub用户名>/agent-sync-data"
-    second_device_prompt = "\n".join(
-        [
-            f"请把这台电脑接入我的 Agent Sync 跨电脑同步看板（我的私有仓库 `{repo_placeholder}`）：",
-            "",
-            f"1. 若本机未安装 Agent Sync，先运行：`curl -fsSL {origin}/install/install.py | python3 - --base-url {origin}`",
-            f"2. 确认 `gh auth status` 已登录我的 GitHub 账号后，执行绑定：`python3 ~/.agent-sync/bin/agent_sync_helper.py --bind-github {repo_placeholder}`",
-            "3. 完成后打开 `http://127.0.0.1:4392`，简短告诉我这台电脑已检测到的 AI 工具、独有技能和同步状态（不会自动覆盖本机已有文件）。",
-        ]
-    )
-    uninstall_cmd = f"python3 ~/.agent-sync/bin/uninstall_helper.py"
+    install = f"curl -fsSL {origin}/install/install.py | python3 - --base-url {origin}"
+    helper = "python3 ~/.agent-sync/bin/agent_sync_helper.py"
+    check = "若启动权限受限，停下并给我「终端」命令。安装后须核实 ok 和 health_ok 均为 true。"
+    login = "检查 Git 和 GitHub CLI，缺少时协助安装。运行 gh auth status -h github.com，未登录时引导我用 gh auth login -h github.com --web 授权。不要索取密码或令牌。"
+    prepare = f"检查 http://127.0.0.1:4392/health 的 helper_version，不输出令牌。若未运行 2.1 或更高版本，先执行 `{install}`。{check}"
     return {
-        "install_single": install_prompt,
-        "enable_cross_device": enable_github_prompt,
-        "join_second_device": second_device_prompt,
-        "uninstall_command": uninstall_cmd,
+        "install_single": "\n".join([
+            "请安装或覆盖升级 Agent Sync，保留本机配置并保持跨端连接。",
+            f"1. 确认有 Python 3 后运行 `{install}`。",
+            f"2. {check}",
+            f"3. 打开 {origin}/board，报告设备名、工具和技能数。保留现有技能与规则。",
+        ]),
+        "enable_cross_device": "\n".join([
+            "请在当前 Mac 上开启 Agent Sync 跨电脑同步，使用我自己的 GitHub 私有仓库。",
+            f"1. {prepare}",
+            f"2. {login}",
+            f"3. 运行 `{helper} --connect-github`，自动识别账号，创建或复用 agent-sync-data 私有仓库。只同步设备状态。",
+            f"4. 仅在返回 ok 和 ledger.ok 均为 true 后打开 {origin}/board，告诉我仓库名，并提醒我点「添加电脑」复制另一台 Mac 的提示词。",
+        ]),
+        "join_second_device": "\n".join([
+            f"请把这台 Mac 接入现有的 Agent Sync 私有仓库 {github_repo}。",
+            f"1. {prepare}",
+            f"2. {login} 请使用仓库所有者的账号。",
+            f"3. 执行 `{helper} --join-github {github_repo}`。不要另建仓库或覆盖本机技能和规则。",
+            f"4. 仅在返回 ok、ledger.ok 均为 true 且 connected_peers 有其他设备后打开 {origin}/board，告诉我已连接的设备名。失败时说明具体原因。",
+        ]) if github_repo else "",
+        "uninstall_command": "python3 ~/.agent-sync/bin/uninstall_helper.py",
     }
 
 
@@ -2287,8 +2284,10 @@ def preview_action_plan(
 
     repo_name = cfg.get("github_repo") or "GitHub 私有库"
 
+    if action in ("push", "pull"):
+        if run_cmd(["git", "fetch", "--no-tags", "origin", "main"], cwd=repo, timeout=15.0).returncode:
+            return {"read_only_plan": True, "summary": "无法读取最新版本，请检查网络后重试。", "title": "无法连接 GitHub"}
     if action == "pull":
-        run_cmd(["git", "-c", "http.version=HTTP/1.1", "fetch", "--no-tags", "origin", "main"], cwd=repo, timeout=15.0)
         if kind == "skill":
             blobs = list_git_tree_blobs(repo, "origin/main", f"skills/{item_id}")
             if not blobs:
@@ -2339,6 +2338,8 @@ def preview_action_plan(
             src = find_best_local_skill_dir(home, cfg, adapters, repo, item_id)
             if not src:
                 return None
+            if len(read_skill_dir_files(src, max_files=201)) > 200:
+                return {"read_only_plan": True, "summary": "技能文件超过 200 个，已停止上传，避免遗漏文件。", "title": "文件过多"}
             sens = classify_skill_sensitivity(
                 item_id,
                 src,
@@ -2387,7 +2388,7 @@ def preview_action_plan(
                 "diff_preview": build_short_diff(remote_md, local_md, f"skills/{item_id}/SKILL.md", max_lines=32),
                 "steps": [
                     f"将本机最新版本整理到仓库 skills/{item_id}/",
-                    "仅暂存该技能目录，安全 rebase 后推送到 origin/main",
+                    "仅上传该技能目录，远端版本变化时停止写入",
                     "更新 sync-ledger，其他电脑刷新后即可一键拉取",
                 ],
                 "read_only_plan": False,
@@ -2469,10 +2470,15 @@ def execute_action(
     kind: str,
     item_id: str,
     target_client: str | None = None,
+    expected_revision: str | None = None,
 ) -> dict[str, Any]:
     cfg = load_config(home)
     adapters = get_all_adapters(cfg)
     plan = preview_action_plan(home=home, repo=repo, action=action, kind=kind, item_id=item_id, target_client=target_client)
+    if repo and action in ("pull", "push"):
+        revision = run_cmd(["git", "rev-parse", "origin/main"], cwd=repo).stdout.strip()
+        if expected_revision and expected_revision != revision:
+            return {"ok": False, "status": HTTPStatus.CONFLICT, "error": "预览后仓库已更新，请刷新并重新确认。"}
     if not plan:
         return {"ok": False, "status": HTTPStatus.NOT_FOUND, "error": "找不到对应的待同步项目"}
     if plan.get("read_only_plan"):
@@ -2530,6 +2536,12 @@ def execute_action(
 
     if not repo:
         return {"ok": False, "status": HTTPStatus.BAD_REQUEST, "error": "尚未绑定 GitHub 同步仓库"}
+
+    if action == "push" and cfg.get("verified_github"):
+        try:
+            verify_private_repo(cfg["github_repo"], repo)
+        except (RuntimeError, ValueError) as exc:
+            return {"ok": False, "status": HTTPStatus.FORBIDDEN, "error": str(exc)}
 
     if action == "pull":
         if kind == "skill":
@@ -2617,7 +2629,7 @@ def execute_action(
             if clean_rel.startswith("skills/"):
                 sname = clean_rel.split("/", 1)[1]
                 src = find_best_local_skill_dir(home, cfg, adapters, repo, sname)
-                if not src:
+                if not src or len(read_skill_dir_files(src, max_files=201)) > 200:
                     continue
                 sens = classify_skill_sensitivity(
                     sname,
@@ -2641,36 +2653,44 @@ def execute_action(
     else:
         return {"ok": False, "status": HTTPStatus.BAD_REQUEST, "error": "不支持的上传类型"}
 
-    add_proc = run_cmd(["git", "add", "--", *scoped_paths], cwd=repo, timeout=10.0)
-    if add_proc.returncode != 0:
-        return {"ok": False, "status": HTTPStatus.CONFLICT, "error": f"暂存文件失败：{(add_proc.stderr or add_proc.stdout).strip()}"}
+    # A pull applies selected files, not every file on main. Build the next commit
+    # on the confirmed remote revision, independent of the working copy's older HEAD.
+    try:
+        with tempfile.TemporaryDirectory(prefix="agent-sync-main-") as tmp:
+            index = Path(tmp) / "index"
+            tree = Path(tmp) / "content"
+            for rel in scoped_paths:
+                src = repo / rel
+                dst = tree / rel
+                if src.is_dir():
+                    files = read_skill_dir_files(src, max_files=201)
+                    if len(files) > 200:
+                        raise RuntimeError("技能文件超过 200 个，已停止上传，避免遗漏文件。")
+                    for name, raw in files:
+                        dest = dst / name
+                        dest.parent.mkdir(parents=True, exist_ok=True)
+                        dest.write_bytes(raw)
+                        if os.access(src / name, os.X_OK):
+                            dest.chmod(0o755)
+                else:
+                    dst.parent.mkdir(parents=True, exist_ok=True)
+                    shutil.copy2(src, dst)
 
-    if run_cmd(["git", "diff", "--cached", "--quiet"], cwd=repo, timeout=5.0).returncode != 0:
-        git_name = run_cmd(["git", "config", "user.name"], cwd=repo, timeout=3.0).stdout.strip() or "Agent Sync"
-        git_email = run_cmd(["git", "config", "user.email"], cwd=repo, timeout=3.0).stdout.strip() or "agent-sync@users.noreply.github.com"
-        cm = run_cmd(
-            ["git", "-c", f"user.name={git_name}", "-c", f"user.email={git_email}", "commit", "-m", commit_msg, "--", *scoped_paths],
-            cwd=repo,
-            timeout=15.0,
-        )
-        if cm.returncode != 0:
-            run_cmd(["git", "reset", "-q", "HEAD", "--", *scoped_paths], cwd=repo, timeout=5.0)
-            return {"ok": False, "status": HTTPStatus.CONFLICT, "error": f"提交失败：{(cm.stderr or cm.stdout).strip()}"}
+            def git(*args: str) -> str:
+                return _checked(["git", "--literal-pathspecs", *args], "无法生成同步版本，未推送。", repo, index=index)
 
-    run_cmd(["git", "-c", "http.version=HTTP/1.1", "fetch", "--no-tags", "origin", "main"], cwd=repo, timeout=15.0)
-    ab_raw = run_cmd(["git", "rev-list", "--left-right", "--count", "HEAD...origin/main"], cwd=repo, timeout=5.0).stdout.strip()
-    behind = int(ab_raw.split()[1]) if len(ab_raw.split()) == 2 and ab_raw.split()[1].isdigit() else 0
-    if behind > 0:
-        rb = run_cmd(["git", "-c", "http.version=HTTP/1.1", "pull", "--rebase", "--autostash", "origin", "main"], cwd=repo, timeout=20.0)
-        if rb.returncode != 0:
-            run_cmd(["git", "rebase", "--abort"], cwd=repo, timeout=8.0)
-            return {"ok": False, "status": HTTPStatus.CONFLICT, "error": "远端 main 与本机改动存在冲突，已自动中止避免覆盖"}
-
-    push_proc = run_cmd(["git", "-c", "http.version=HTTP/1.1", "push", "origin", "HEAD:main"], cwd=repo, timeout=25.0)
-    if push_proc.returncode != 0:
-        return {"ok": False, "status": HTTPStatus.BAD_GATEWAY, "error": f"推送至 GitHub 失败：{(push_proc.stderr or push_proc.stdout).strip()}"}
-
-    head_sha = run_cmd(["git", "rev-parse", "--short=7", "HEAD"], cwd=repo, timeout=5.0).stdout.strip()
+            git("read-tree", revision)
+            git("--work-tree=" + str(tree), "add", "-A", "--", *scoped_paths)
+            new_tree = git("write-tree")
+            commit = revision
+            if new_tree != git("rev-parse", revision + "^{tree}"):
+                commit = git("-c", "user.name=Agent Sync", "-c", "user.email=agent-sync@users.noreply.github.com",
+                             "commit-tree", new_tree, "-p", revision, "-m", commit_msg)
+                _checked(["git", "push", "origin", f"{commit}:refs/heads/main"],
+                         "推送失败，仓库可能已更新。请刷新并检查权限后重试。", repo)
+            head_sha = commit[:7]
+    except RuntimeError as exc:
+        return {"ok": False, "status": HTTPStatus.CONFLICT, "error": str(exc)}
     ledger_res = publish_snapshot_to_ledger(home=home, repo_dir=repo, force=True, fetch_main=False)
     return {
         "ok": True,
@@ -2693,6 +2713,8 @@ def sanitize_snapshot_for_ledger(snap: dict[str, Any], home: Path) -> dict[str, 
             continue
         filtered_skills.append(s)
     clean["skills"] = filtered_skills
+    # Rule text is shared only by an explicit upload, never by device discovery.
+    clean.get("rules", {}).pop("digest", None)
 
     def scrub_val(v: Any) -> Any:
         if isinstance(v, str):
@@ -2713,15 +2735,18 @@ def publish_snapshot_to_ledger(
     force: bool = False,
     dry_run: bool = False,
     fetch_main: bool = True,
+    binding: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     home_path = (home or Path.home()).expanduser()
-    cfg = load_config(home_path)
+    cfg = binding or load_config(home_path)
     repo = get_active_repo_dir(home_path, cfg, explicit_repo=repo_dir)
+    if not repo and cfg.get("mode") == "github":
+        return {"ok": False, "error": "找不到已绑定的同步目录，请检查本机仓库。"}
     if not repo:
         return {"ok": True, "mode": "local", "changed": False, "pushed": False, "message": "单机模式无需上报云端"}
 
-    if fetch_main:
-        run_cmd(["git", "-c", "http.version=HTTP/1.1", "fetch", "--no-tags", "origin", "main"], cwd=repo, timeout=15.0)
+    if fetch_main and run_cmd(["git", "fetch", "--no-tags", "origin", "main"], cwd=repo, timeout=15).returncode:
+        return {"ok": False, "error": "无法读取 GitHub 主分支。请检查网络和仓库权限。"}
 
     raw_snap = collect_device_snapshot(home=home_path, repo_dir=repo, cfg=cfg)
     snap = sanitize_snapshot_for_ledger(raw_snap, home_path)
@@ -2744,7 +2769,8 @@ def publish_snapshot_to_ledger(
         except (OSError, json.JSONDecodeError):
             prev_state = {}
 
-    if not force and not dry_run and prev_state.get("fingerprint") == fp:
+    if (not force and not dry_run and prev_state.get("fingerprint") == fp
+            and prev_state.get("repo") == cfg.get("github_repo")):
         return {
             "ok": True,
             "changed": False,
@@ -2765,117 +2791,162 @@ def publish_snapshot_to_ledger(
             "secret_guard_passed": True,
         }
 
-    fetch_proc = run_cmd(
-        ["git", "-c", "http.version=HTTP/1.1", "fetch", "--no-tags", "origin", "refs/heads/sync-ledger:refs/remotes/origin/sync-ledger"],
-        cwd=repo,
-        timeout=15.0,
-    )
-    remote_exists = fetch_proc.returncode == 0
+    if not re.fullmatch(r"[A-Za-z0-9_.-]+", device_id):
+        return {"ok": False, "error": "设备编号无效"}
+    try:
+        if cfg.get("verified_github"):
+            verify_private_repo(cfg["github_repo"], repo)
+        sha = write_device_record(repo, rel_file, payload_text)
+    except RuntimeError as exc:
+        return {"ok": False, "error": str(exc)}
+    now_s = now_local_iso()
+    atomic_write(state_file, json.dumps({"fingerprint": fp, "last_commit": sha, "last_sync_at": now_s,
+                                        "repo": cfg.get("github_repo")}, indent=2) + "\n")
+    return {"ok": True, "changed": True, "pushed": True, "device_id": device_id,
+            "display_name": snap["device"]["display_name"], "commit": sha, "synced_at": now_s}
 
-    with tempfile.TemporaryDirectory(prefix="agent-sync-ledger-") as tmp:
-        wt = Path(tmp) / "wt"
-        try:
-            if remote_exists:
-                run_cmd(["git", "worktree", "add", "--detach", str(wt), "refs/remotes/origin/sync-ledger"], cwd=repo)
-                run_cmd(["git", "checkout", "-B", "sync-ledger", "refs/remotes/origin/sync-ledger"], cwd=wt)
+
+def _checked(args: list[str], message: str, cwd: Path | None = None, *, index: Path | None = None) -> str:
+    result = run_cmd(args, cwd=cwd, timeout=30, git_index=index)
+    if result.returncode:
+        raise RuntimeError(message)
+    return result.stdout.strip()
+
+
+def write_device_record(repo: Path, rel_file: str, payload: str) -> str:
+    """Replace only our record. A concurrent writer causes a fresh merge and a normal, non-forced push."""
+    ref = "refs/heads/sync-ledger"
+    tracking = "refs/remotes/origin/sync-ledger"
+    with tempfile.TemporaryDirectory(prefix="agent-sync-ledger-") as temp:
+        index = Path(temp) / "index"
+
+        def git(*args: str) -> str:
+            return _checked(["git", *args], f"设备状态写入失败（{args[0]}），请检查 GitHub 连接和权限。", repo, index=index)
+
+        def put(name: str, content: str) -> None:
+            file = Path(temp) / "blob"
+            file.write_text(content, encoding="utf-8")
+            blob = git("hash-object", "-w", str(file))
+            git("update-index", "--add", "--cacheinfo", f"100644,{blob},{name}")
+
+        for attempt in range(3):
+            parent = []
+            if git("ls-remote", "--heads", "origin", ref):
+                git("fetch", "--no-tags", "origin", f"{ref}:{tracking}")
+                base = git("rev-parse", tracking)
+                parent = ["-p", base]
+                git("read-tree", base)
             else:
-                run_cmd(["git", "worktree", "add", "--detach", str(wt)], cwd=repo)
-                run_cmd(["git", "checkout", "--orphan", "sync-ledger"], cwd=wt)
-                run_cmd(["git", "rm", "-rf", "."], cwd=wt)
-
-            readme_path = wt / "README.md"
-            if not readme_path.exists():
-                readme_path.write_text(LEDGER_README, encoding="utf-8")
-
-            target_path = wt / rel_file
-            target_path.parent.mkdir(parents=True, exist_ok=True)
-            target_path.write_text(payload_text, encoding="utf-8")
-
-            run_cmd(["git", "add", "README.md", rel_file], cwd=wt)
-            st = run_cmd(["git", "status", "--porcelain"], cwd=wt).stdout.strip()
-            if not st:
-                sha = run_cmd(["git", "rev-parse", "--short=7", "HEAD"], cwd=wt).stdout.strip()
-                now_s = now_local_iso()
-                atomic_write(state_file, json.dumps({"fingerprint": fp, "last_commit": sha, "last_sync_at": now_s}, indent=2) + "\n")
-                return {"ok": True, "changed": False, "pushed": False, "device_id": device_id, "commit": sha, "synced_at": now_s}
-
-            git_name = run_cmd(["git", "config", "user.name"], cwd=repo, timeout=3.0).stdout.strip() or "Agent Sync"
-            git_email = run_cmd(["git", "config", "user.email"], cwd=repo, timeout=3.0).stdout.strip() or "agent-sync@users.noreply.github.com"
-            cm = run_cmd(
-                ["git", "-c", f"user.name={git_name}", "-c", f"user.email={git_email}", "commit", "-m", f"Update sync ledger for {device_id}"],
-                cwd=wt,
-                timeout=15.0,
-            )
-            if cm.returncode != 0:
-                return {"ok": False, "error": f"提交 sync-ledger 失败：{(cm.stderr or cm.stdout).strip()}"}
-            if remote_exists:
-                run_cmd(["git", "-c", "http.version=HTTP/1.1", "pull", "--rebase", "origin", "sync-ledger"], cwd=wt, timeout=15.0)
-            push = run_cmd(["git", "-c", "http.version=HTTP/1.1", "push", "origin", "HEAD:refs/heads/sync-ledger"], cwd=wt, timeout=25.0)
-            if push.returncode != 0:
-                return {"ok": False, "error": f"推送 sync-ledger 失败：{(push.stderr or push.stdout).strip()}"}
-            sha = run_cmd(["git", "rev-parse", "--short=7", "HEAD"], cwd=wt).stdout.strip()
-            now_s = now_local_iso()
-            atomic_write(state_file, json.dumps({"fingerprint": fp, "last_commit": sha, "last_sync_at": now_s}, indent=2) + "\n")
-            return {
-                "ok": True,
-                "changed": True,
-                "pushed": True,
-                "device_id": device_id,
-                "display_name": snap["device"]["display_name"],
-                "commit": sha,
-                "synced_at": now_s,
-            }
-        finally:
-            run_cmd(["git", "worktree", "remove", "--force", str(wt)], cwd=repo)
-            run_cmd(["git", "worktree", "prune"], cwd=repo)
+                git("read-tree", "--empty")
+                put("README.md", LEDGER_README)
+            put(rel_file, payload)
+            commit = git("-c", "user.name=Agent Sync", "-c", "user.email=agent-sync@users.noreply.github.com",
+                         "commit-tree", git("write-tree"), *parent, "-m", f"Update {rel_file}")
+            pushed = run_cmd(["git", "push", "origin", f"{commit}:{ref}"], cwd=repo, timeout=25)
+            if pushed.returncode == 0:
+                # Read back the remote record, allowing intervening commits by other devices.
+                git("fetch", "--no-tags", "origin", f"{ref}:{tracking}")
+                if git_read_ref_blob(repo, tracking, rel_file) == payload.encode():
+                    return commit[:7]
+                raise RuntimeError("未能在 GitHub 核实这台电脑的记录，请刷新后重试。")
+            latest = git("ls-remote", "--heads", "origin", ref)
+            if not latest or (parent and latest.split()[0] == parent[-1]):
+                break
+    raise RuntimeError("GitHub 未接受设备记录，请检查写入权限后重试。")
 
 
-def bind_github_repo(home: Path, repo_slug: str, *, local_repo_dir: Path | None = None) -> dict[str, Any]:
-    """Bind a user-owned private GitHub repo for cross-device sync."""
-    slug = repo_slug.strip().removeprefix("https://github.com/").removesuffix(".git").strip("/")
-    if not re.match(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$", slug):
-        return {"ok": False, "error": "仓库格式应为 `用户名/仓库名`，例如 `alice/agent-sync-data`"}
+def github_login() -> str:
+    login = _checked(["gh", "api", "--hostname", "github.com", "user", "--jq", ".login"],
+                     "请安装 GitHub CLI 并在浏览器登录 GitHub，再重试。")
+    if not re.fullmatch(r"[A-Za-z0-9-]+", login):
+        raise RuntimeError("无法确认 GitHub 账号。")
+    return login
 
-    target_dir = (local_repo_dir or (agent_sync_dir(home) / "repo")).expanduser()
-    if not (target_dir / ".git").exists():
-        target_dir.parent.mkdir(parents=True, exist_ok=True)
-        # Try gh repo clone first, fallback to git clone
-        proc = run_cmd(["gh", "repo", "clone", slug, str(target_dir)], timeout=30.0)
-        if proc.returncode != 0:
-            proc2 = run_cmd(["git", "clone", f"https://github.com/{slug}.git", str(target_dir)], timeout=30.0)
-            if proc2.returncode != 0:
-                return {
-                    "ok": False,
-                    "error": f"克隆仓库失败，请先确认已登录 GitHub 且该私有仓库存在：{(proc.stderr or proc2.stderr).strip()}",
-                }
 
-    # Ensure initial main branch exists if repo was brand new empty
-    head_check = run_cmd(["git", "rev-parse", "--verify", "HEAD"], cwd=target_dir, timeout=5.0)
-    if head_check.returncode != 0:
-        (target_dir / "README.md").write_text("# Agent Sync Data\n\nPrivate sync repository for Agent Sync.\n", encoding="utf-8")
-        (target_dir / "skills").mkdir(exist_ok=True)
-        (target_dir / "rules").mkdir(exist_ok=True)
-        run_cmd(["git", "checkout", "-B", "main"], cwd=target_dir)
-        run_cmd(["git", "add", "README.md"], cwd=target_dir)
-        run_cmd(
-            ["git", "-c", "user.name=Agent Sync", "-c", "user.email=agent-sync@users.noreply.github.com", "commit", "-m", "Initialize Agent Sync repository"],
-            cwd=target_dir,
-        )
-        run_cmd(["git", "push", "-u", "origin", "main"], cwd=target_dir, timeout=25.0)
+def verify_private_repo(slug: str, repo: Path | None = None) -> None:
+    if not re.fullmatch(r"[A-Za-z0-9-]+/[A-Za-z0-9_.-]+", slug) or slug.split("/")[1] in (".", ".."):
+        raise RuntimeError("仓库格式应为 用户名/仓库名")
+    if slug.split("/")[0].lower() != github_login().lower():
+        raise RuntimeError("登录账号与仓库所有者不符，请用第一台电脑的 GitHub 账号登录。")
+    raw = _checked(["gh", "api", "--hostname", "github.com", f"repos/{slug}"], "未找到同步仓库，或当前账号无权访问。")
+    info = json.loads(raw)
+    if (info.get("private") is not True or (info.get("full_name") or "").lower() != slug.lower()
+            or not (info.get("permissions") or {}).get("push")):
+        raise RuntimeError("只支持当前账号拥有且可写的 GitHub 私有仓库。")
+    if repo:
+        for flags in ([], ["--push"]):
+            url = _checked(["git", "remote", "get-url", "--all", *flags, "origin"], "无法核实本地仓库地址。", repo)
+            allowed = ("https://github.com/", "git@github.com:", "ssh://git@github.com/")
+            if url.lower().removesuffix(".git") not in [prefix + slug.lower() for prefix in allowed]:
+                raise RuntimeError("本地仓库地址与指定的 GitHub 仓库不一致，已停止连接。")
 
-    cfg = load_config(home)
-    cfg["mode"] = "github"
-    cfg["github_repo"] = slug
-    cfg["sync_repo_dir"] = str(target_dir)
-    save_config(home, cfg)
 
-    ledger_res = publish_snapshot_to_ledger(home=home, repo_dir=target_dir, force=True, fetch_main=True)
-    return {
-        "ok": True,
-        "github_repo": slug,
-        "sync_repo_dir": scrub_home_path(str(target_dir), home),
-        "ledger": ledger_res,
-    }
+def bind_github_repo(home: Path, repo_slug: str, *, local_repo_dir: Path | None = None,
+                     create: bool = False, join: bool = False) -> dict[str, Any]:
+    """First Mac may create a private repo. Joining Macs can only use the exact existing repo."""
+    try:
+        cfg = load_config(home)
+        slug = repo_slug.strip().removeprefix("https://github.com/").removesuffix(".git").strip("/")
+        if create:
+            slug = cfg.get("github_repo") or f"{github_login()}/agent-sync-data"
+        if cfg.get("github_repo") and cfg["github_repo"].lower() != slug.lower():
+            raise RuntimeError("本机已绑定其他仓库，已保留原连接。")
+        default_dir = expand_path(cfg["sync_repo_dir"], home) if cfg.get("sync_repo_dir") else agent_sync_dir(home) / "repo"
+        target = (local_repo_dir or default_dir).expanduser()
+        if create and not cfg.get("github_repo") and not (target / ".git").exists():
+            lookup = run_cmd(["gh", "api", "--hostname", "github.com", f"repos/{slug}", "--silent"])
+            if lookup.returncode and "404" in lookup.stderr:
+                _checked(["gh", "api", "--hostname", "github.com", "user/repos", "-f", "name=agent-sync-data", "-F", "private=true", "--silent"], "创建 GitHub 私有仓库失败。")
+        verify_private_repo(slug)
+        if not (target / ".git").exists():
+            target.parent.mkdir(parents=True, exist_ok=True)
+            _checked(["git", "-c", "credential.helper=", "-c", "credential.helper=!gh auth git-credential",
+                      "clone", f"https://github.com/{slug}.git", str(target)], "克隆私有仓库失败，请检查 GitHub 授权。")
+        verify_private_repo(slug, target)
+        if target == agent_sync_dir(home) / "repo":
+            _checked(["git", "config", "--local", "--replace-all", "credential.https://github.com.helper", ""],
+                     "无法配置同步仓库的登录方式。", target)
+            _checked(["git", "config", "--local", "--add", "credential.https://github.com.helper", "!gh auth git-credential"],
+                     "无法配置同步仓库的登录方式。", target)
+        def git(*args: str) -> str:
+            return _checked(["git", *args], f"仓库初始化失败（{args[0]}），请检查账号权限和网络。", target)
+
+        branches = git("ls-remote", "--heads", "origin")
+        if not branches:
+            if join:
+                raise RuntimeError("同步仓库为空，请先在第一台电脑完成连接。")
+            if git("status", "--porcelain") or run_cmd(["git", "rev-parse", "--verify", "HEAD"], cwd=target).returncode == 0:
+                raise RuntimeError("本地仓库已有内容，无法自动初始化。")
+            git("checkout", "-b", "main")
+            (target / "README.md").write_text("# Agent Sync Data\n\nPrivate sync repository for Agent Sync.\n", encoding="utf-8")
+            git("add", "README.md")
+            git("-c", "user.name=Agent Sync", "-c", "user.email=agent-sync@users.noreply.github.com",
+                "commit", "-m", "Initialize Agent Sync repository", "--", "README.md")
+            git("push", "-u", "origin", "main")
+        git("fetch", "--no-tags", "origin", "main")
+        if (create or join) and not cfg.get("github_repo") and "refs/heads/sync-ledger" not in branches:
+            if join or not (git_read_ref_blob(target, "origin/main", "README.md") or b"").startswith(b"# Agent Sync Data\n"):
+                raise RuntimeError("未找到 Agent Sync 设备记录，请在第一台电脑检查同步仓库。")
+        if git("branch", "--show-current") != "main":
+            if git("status", "--porcelain"):
+                raise RuntimeError("本地仓库有未保存的改动，无法切换到 main。")
+            git("checkout", "main")
+        if join:
+            git("fetch", "--no-tags", "origin", "refs/heads/sync-ledger:refs/remotes/origin/sync-ledger")
+            if not cfg.get("github_repo") and git_read_ref_blob(target, "origin/sync-ledger", f"devices/{cfg['device_id']}.json"):
+                cfg["device_id"] = "mac-" + secrets.token_hex(10)
+            if not read_remote_ledger_devices(target, cfg["device_id"]):
+                raise RuntimeError("未找到另一台电脑的记录，请先在第一台电脑开启同步。")
+        cfg.update(mode="github", github_repo=slug, sync_repo_dir=str(target), verified_github=True)
+        ledger = publish_snapshot_to_ledger(home=home, repo_dir=target, force=True, fetch_main=False, binding=cfg)
+        if not ledger.get("ok"):
+            return {"ok": False, "error": ledger.get("error") or "无法核实设备记录。"}
+        save_config(home, cfg)
+        peers = read_remote_ledger_devices(target, cfg["device_id"])
+        return {"ok": True, "github_repo": slug, "ledger": ledger, "device": cfg["display_name"],
+                "connected_peers": [d["device"]["display_name"] for d in peers]}
+    except (RuntimeError, OSError, ValueError) as exc:
+        return {"ok": False, "error": str(exc)}
 
 
 def set_skill_scope(home: Path, skill_name: str, scope: str) -> dict[str, Any]:
@@ -2978,7 +3049,8 @@ class HelperRuntime:
             "mode": "github" if repo else "local",
             "github_repo": cfg.get("github_repo"),
             "board_origin": cfg.get("board_origin") or DEFAULT_BOARD_ORIGIN,
-            "capabilities": ["align_local", "scope_toggle", "sync", "pull", "push"] if repo else ["align_local", "scope_toggle"],
+            "capabilities": ["align_local", "scope_toggle", "rename_device"] + (["sync", "pull", "push"] if repo else []),
+            "computer_name": detect_default_device_identity(self.home)["display_name"],
             "device_id": cfg["device_id"],
             "display_name": cfg["display_name"],
             "platform": cfg["platform"],
@@ -2989,6 +3061,21 @@ class HelperRuntime:
         if include_token:
             payload["token"] = cfg["helper_token"]
         return payload
+
+    def rename_device(self, name: Any, use_default: bool) -> dict[str, Any]:
+        with self.lock:
+            cfg = self.reload_config()
+            default = detect_default_device_identity(self.home)["display_name"]
+            if use_default:
+                name = default
+            elif (not isinstance(name, str) or not 1 <= len(name.strip()) <= 40
+                  or not name.strip().isprintable()):
+                return {"ok": False, "error": "请填写 1 至 40 个可见字符。"}
+            cfg["use_computer_name"] = use_default
+            cfg["display_name"] = name.strip()
+            save_config(self.home, cfg)
+            self.last_result = None
+            return {"ok": True, "display_name": cfg["display_name"], "device_id": cfg["device_id"]}
 
     def get_board(self, *, fetch_remote: bool = False) -> dict[str, Any]:
         with self.lock:
@@ -3003,7 +3090,7 @@ class HelperRuntime:
     def preview(self, *, action: str, kind: str, item_id: str, target_client: str | None = None) -> dict[str, Any] | None:
         with self.lock:
             self.reload_config()
-            return preview_action_plan(
+            plan = preview_action_plan(
                 home=self.home,
                 repo=self.active_repo(),
                 action=action,
@@ -3012,7 +3099,12 @@ class HelperRuntime:
                 target_client=target_client,
             )
 
-    def apply(self, *, action: str, kind: str, item_id: str, target_client: str | None = None) -> dict[str, Any]:
+            if plan and action in ("push", "pull") and self.active_repo():
+                plan["revision"] = run_cmd(["git", "rev-parse", "origin/main"], cwd=self.active_repo()).stdout.strip()
+            return plan
+
+    def apply(self, *, action: str, kind: str, item_id: str, target_client: str | None = None,
+              expected_revision: str | None = None) -> dict[str, Any]:
         with self.lock:
             self.syncing = True
             try:
@@ -3024,6 +3116,7 @@ class HelperRuntime:
                     kind=kind,
                     item_id=item_id,
                     target_client=target_client,
+                    expected_revision=expected_revision,
                 )
                 if res.get("ok"):
                     self.last_sync_at = now_local_iso()
@@ -3220,9 +3313,18 @@ def make_handler(runtime: HelperRuntime):
                     kind=str(body.get("kind", "")),
                     item_id=str(body.get("id", "")),
                     target_client=body.get("target_client") or None,
+                    expected_revision=body.get("revision") or None,
                 )
                 status = int(res.pop("status", HTTPStatus.OK if res.get("ok") else HTTPStatus.CONFLICT))
                 self._send_json(res, status, origin)
+                return
+
+            if parsed.path == "/config/device":
+                if self.headers.get("X-Agent-Sync-Confirm") != "1":
+                    self._send_json({"ok": False, "error": "请确认设备名称"}, HTTPStatus.FORBIDDEN, origin)
+                    return
+                res = runtime.rename_device(body.get("display_name"), body.get("use_computer_name") is True)
+                self._send_json(res, HTTPStatus.OK if res["ok"] else HTTPStatus.BAD_REQUEST, origin)
                 return
 
             if parsed.path == "/config/skill-scope":
@@ -3256,6 +3358,7 @@ def serve_daemon(home: Path, port: int, watch_interval: int, repo_override: Path
             while True:
                 time.sleep(watch_interval)
                 try:
+                    runtime.reload_config()
                     if runtime.active_repo():
                         runtime.sync_ledger(force=False)
                 except Exception:
@@ -3293,15 +3396,19 @@ def main() -> int:
     parser.add_argument("--sync-once", action="store_true", help="Publish sanitized ledger snapshot (GitHub mode).")
     parser.add_argument("--force", action="store_true", help="Force ledger publish even if unchanged.")
     parser.add_argument("--dry-run", action="store_true", help="Validate ledger payload without pushing.")
-    parser.add_argument("--bind-github", default=None, help="Bind a user-owned private GitHub repo (owner/repo).")
+    connect = parser.add_mutually_exclusive_group()
+    connect.add_argument("--connect-github", action="store_true", help="Create or reuse this account's private sync repository.")
+    connect.add_argument("--join-github", help="Join an existing private sync repo with a verified peer.")
+    connect.add_argument("--bind-github", default=None, help="Bind a user-owned private GitHub repo (owner/repo).")
     parser.add_argument("--scan", action="store_true", help="Print current board state JSON.")
     args = parser.parse_args()
 
     home = Path.home()
     repo = args.repo_dir.expanduser() if args.repo_dir else None
 
-    if args.bind_github:
-        res = bind_github_repo(home, args.bind_github, local_repo_dir=repo)
+    if args.bind_github or args.connect_github or args.join_github:
+        res = bind_github_repo(home, args.bind_github or args.join_github or "", local_repo_dir=repo,
+                               create=args.connect_github, join=bool(args.join_github))
         print(json.dumps(res, ensure_ascii=False, indent=2))
         return 0 if res.get("ok") else 1
 
