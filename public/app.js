@@ -1,6 +1,7 @@
 (() => {
-  const APP_VERSION = "2.2.1";
+  const APP_VERSION = "2.2.2";
   const HELPER_RELEASE = "2.2.0";
+  const AGENT_EXAMPLES = "WorkBuddy、Antigravity、Codex 或 Claude Code";
   const params = new URLSearchParams(window.location.search);
   const initTab = params.get("tab");
   const DEFAULT_BOARD_ORIGIN = "https://agentsync.vip";
@@ -1090,7 +1091,7 @@
     return `<section class="upgrade" aria-label="本机助手升级">
       ${svg("ArrowDownToLine", 19)}
       <div><strong>本机助手可升级</strong> <span>${esc(ui.helperVersion)} → ${HELPER_RELEASE}</span>
-        <p>将指令词发给这台 Mac 上的 Codex 或 Claude Code。</p></div>
+        <p>把指令词发给这台 Mac 上的 Agent，例如 ${AGENT_EXAMPLES}。</p></div>
       ${upgradeButton()}
     </section>`;
   }
@@ -1857,7 +1858,7 @@
       if (tab === "prompt") {
         return `
           <div class="modal-meta">
-            <div><strong>发给哪个 Agent？</strong><p>打开这台 Mac 上能执行终端命令的 AI 助手，例如 Codex 或 Claude Code。把指令词粘贴到对话框并发送。</p></div>
+            <div><strong>发给哪个 Agent？</strong><p>在这台 Mac 上打开能执行终端命令的 Agent，例如 ${AGENT_EXAMPLES}。把指令词粘贴到对话框并发送。</p></div>
             <button id="btn-copy-install" class="btn-navy" type="button">复制指令词</button>
           </div>
           <details><summary>查看完整安装指令词</summary><pre class="prompt-pre">${esc(prompts.install_single)}</pre></details>
