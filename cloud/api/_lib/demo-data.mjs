@@ -20,14 +20,14 @@ export function buildPublicPrompts(boardOrigin = DEFAULT_BOARD_ORIGIN, repoName 
     ].join("\n"),
     enable_cross_device: [
       `请在当前 Mac 上开启 Agent Sync 跨电脑同步，使用我自己的 GitHub 私有仓库。`,
-      `1. 检查 http://127.0.0.1:4392/health 的 helper_version，不输出令牌。若未运行 2.2 或更高版本，先执行 \`curl -fsSL ${origin}/install/install.py | python3 - --base-url ${origin}\`。若启动权限受限，停下并给我「终端」命令。安装后须核实 ok 和 health_ok 均为 true。`,
+      `1. 检查 http://127.0.0.1:4392/health 的 helper_version，不输出令牌。若未运行 2.3.0 或更高版本，先执行 \`curl -fsSL ${origin}/install/install.py | python3 - --base-url ${origin}\`。若启动权限受限，停下并给我「终端」命令。安装后须核实 ok 和 health_ok 均为 true。`,
       `2. 检查 Git 和 GitHub CLI，缺少时协助安装。运行 gh auth status -h github.com，未登录时引导我用 gh auth login -h github.com --web 授权。不要索取密码或令牌。`,
       `3. 运行 \`python3 ~/.agent-sync/bin/agent_sync_helper.py --connect-github\`，自动识别账号，创建或复用 agent-sync-data 私有仓库。只同步设备状态。`,
       `4. 仅在返回 ok 和 ledger.ok 均为 true 后打开 ${origin}/board，告诉我仓库名，并提醒我点「添加电脑」复制另一台 Mac 的提示词。`,
     ].join("\n"),
     join_second_device: repoName ? [
       `请把这台 Mac 接入现有的 Agent Sync 私有仓库 ${repoName}。`,
-      `1. 检查 http://127.0.0.1:4392/health 的 helper_version，不输出令牌。若未运行 2.2 或更高版本，先执行 \`curl -fsSL ${origin}/install/install.py | python3 - --base-url ${origin}\`。若启动权限受限，停下并给我「终端」命令。安装后须核实 ok 和 health_ok 均为 true。`,
+      `1. 检查 http://127.0.0.1:4392/health 的 helper_version，不输出令牌。若未运行 2.3.0 或更高版本，先执行 \`curl -fsSL ${origin}/install/install.py | python3 - --base-url ${origin}\`。若启动权限受限，停下并给我「终端」命令。安装后须核实 ok 和 health_ok 均为 true。`,
       `2. 检查 Git 和 GitHub CLI，缺少时协助安装。运行 gh auth status -h github.com，未登录时引导我用 gh auth login -h github.com --web 授权。不要索取密码或令牌。 请使用仓库所有者的账号。`,
       `3. 执行 \`python3 ~/.agent-sync/bin/agent_sync_helper.py --join-github ${repoName}\`。不要另建仓库或覆盖本机技能和规则。`,
       `4. 仅在返回 ok、ledger.ok 均为 true 且 connected_peers 有其他设备后打开 ${origin}/board，告诉我已连接的设备名。失败时说明具体原因。`,

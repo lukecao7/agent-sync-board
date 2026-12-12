@@ -102,6 +102,76 @@ class TestAgentSyncV1(unittest.TestCase):
             board2 = helper.build_board_state(home=home)
             self.assertTrue(board2["local_device"]["rules"]["all_installed_targets_synced"])
 
+    def test_shared_rule_wrappers_and_private_sections(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp)
+            body = "- Keep changes small.\n- Check the result."
+            full = "# Preferences\n\n" + body
+            dedicated = full + "\n\n# Tool settings\n- Local shortcut."
+            marker = (f"{helper.LEGACY_RULE_MARKER_START}\n## 全局协作偏好\n{body}\n"
+                      f"{helper.LEGACY_RULE_MARKER_END}\nPrivate memory")
+            self._write(home / ".codex/AGENTS.md", full)
+            self._write(home / ".workbuddy/MEMORY.md", marker)
+            (home / ".agents").mkdir()
+            self._write(home / ".gemini/GEMINI.md", dedicated)
+            snap = helper.collect_device_snapshot(home=home)
+            self.assertTrue(snap["rules"]["all_installed_targets_synced"])
+            opts = dict(home=home, repo=None, action="align_local", kind="rule", item_id="global-rules")
+            self.assertEqual(helper.preview_action_plan(**opts)["files"], [])
+            self.assertTrue(helper.is_rule_target_synced(marker, full))
+            self.assertFalse(helper.is_rule_target_synced(full + "\n- Additional rule", body))
+            self.assertFalse(helper.is_rule_target_synced(full + " Changed.", body))
+            self.assertFalse(helper.is_rule_target_synced(helper.build_synced_rule_content("", dedicated), body))
+            self._write(home / ".codex/AGENTS.md", full + "\n- Confirm changes first.")
+            plan = helper.preview_action_plan(**opts)
+            self.assertTrue(plan["review"] and plan["read_only_plan"])
+            self.assertNotIn("Private memory", json.dumps(plan))
+            self.assertFalse(helper.execute_action(**opts)["ok"])
+            self.assertEqual((home / ".workbuddy/MEMORY.md").read_text(), marker)
+
+    def test_different_skill_attachments_require_review_before_sync(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp)
+            a, b = (home / d / "skills/report" for d in (".codex", ".claude"))
+            for folder in (a, b):
+                self._write(folder / "SKILL.md", "# Reporting")
+            opts = dict(home=home, repo=None, kind="skill", item_id="report")
+            self.assertFalse(helper.preview_action_plan(action="align_local", **opts).get("review"))
+            self._write(b / "assets/template.md", "New template")
+            for action in ("align_local", "push", "pull"):
+                plan = helper.preview_action_plan(action=action, **opts)
+                self.assertTrue(plan["review"] and plan["read_only_plan"])
+                self.assertEqual(len(plan["files"]), 2)
+                self.assertNotIn("New template", json.dumps(plan))
+                self.assertFalse(helper.execute_action(action=action, **opts)["ok"])
+            self.assertFalse((a / "assets/template.md").exists())
+            self.assertEqual((b / "assets/template.md").read_text(), "New template")
+
+    def test_cached_checks_follow_content_not_modified_time(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = Path(tmp)
+            doc = folder / "SKILL.md"
+            token = "ghp_" + "1234567890" + "abcdefghijklmnop"
+            safe = "example " + "-" * len(token)
+            self._write(doc, safe)
+            old = doc.stat()
+            def check():
+                return helper.classify_skill_sensitivity("example", folder)
+
+            self.assertFalse(check()["local_only"])
+            self.assertFalse(check()["local_only"])
+            self._write(doc, "example " + token)
+            os.utime(doc, ns=(old.st_atime_ns, old.st_mtime_ns))
+            self.assertIn("secret_material", check()["reasons"])
+            override = helper.classify_skill_sensitivity("example", folder, sync_allowed_overrides={"example"})
+            self.assertTrue(override["local_only"])
+            self._write(doc, safe)
+            self.assertFalse(check()["local_only"])
+            (folder / ".nosync").touch()
+            self.assertTrue(check()["local_only"])
+            (folder / ".nosync").unlink()
+            self.assertFalse(check()["local_only"])
+
     def test_generalized_company_sensitive_skill_auto_classifier(self) -> None:
         """Generalized multi-signal classifier catches internal/sensitive skills without hardcoded company names."""
         with tempfile.TemporaryDirectory() as tmp:
@@ -345,6 +415,13 @@ class TestAgentSyncV1(unittest.TestCase):
                 home / ".claude/skills/corp-secret-tool/SKILL.md",
                 "---\ndescription: 内网工具\n---\n仅限公司内部使用，访问 https://oa.corp.internal\n",
             )
+
+            self._write(home / ".claude/skills/draft/SKILL.md", "first change")
+            self._write(home / ".codex/skills/draft/SKILL.md", "independent change")
+            self._write(home / ".claude/CLAUDE.md", "Ask before saving.")
+            self._write(home / ".codex/AGENTS.md", "Save automatically.")
+            batch = helper.preview_action_plan(home=home, repo=repo, action="push", kind="bundle", item_id="all-local")
+            self.assertEqual(batch["files"], ["skills/clean-skill/"])
 
             # Sensitive skill push MUST be blocked!
             plan_blocked = helper.preview_action_plan(home=home, repo=repo, action="push", kind="skill", item_id="corp-secret-tool")

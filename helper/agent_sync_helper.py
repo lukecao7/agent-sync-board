@@ -17,6 +17,7 @@ Pure Python 3 standard library (zero external dependencies):
 from __future__ import annotations
 
 import argparse
+from collections import OrderedDict
 from datetime import datetime, timedelta, timezone
 import difflib
 import hashlib
@@ -41,7 +42,7 @@ import time
 from typing import Any
 from urllib.parse import parse_qs, urlparse
 
-HELPER_VERSION = "2.2.0"
+HELPER_VERSION = "2.3.0"
 DEFAULT_PORT = 4392
 WATCH_INTERVAL_SECONDS = 300
 SYNC_COOLDOWN_SECONDS = 8.0
@@ -678,54 +679,29 @@ def run_secret_guard(payload: Any, home: Path) -> list[dict[str, str]]:
     return findings
 
 
-def classify_skill_sensitivity(
-    skill_name: str,
-    skill_dir: Path,
-    *,
-    local_only_overrides: set[str] | None = None,
-    sync_allowed_overrides: set[str] | None = None,
-) -> dict[str, Any]:
-    """Generalized, company-agnostic sensitivity classifier.
+# Cache only content-derived flags for this process. Paths, marker files and
+# user overrides are checked on every scan. No skill text is retained here.
+_signal_cache: OrderedDict[bytes, tuple[tuple[str, str], ...]] = OrderedDict()
+_signal_lock = threading.Lock()
 
-    Evaluates 5 universal signal categories (explicit markers, internal network hosts/IPs,
-    hardcoded credentials, generic internal/confidential policy semantics, and enterprise
-    mount locations). Never hardcodes specific employer or vendor names.
-    """
-    local_overrides = local_only_overrides or set()
-    allow_overrides = sync_allowed_overrides or set()
 
-    if skill_name in local_overrides:
-        return {
-            "local_only": True,
-            "auto_detected": False,
-            "user_override": "local_only",
-            "reasons": ["user_marked_local_only"],
-            "reason_summary": "已手动设为仅本机保留",
-        }
+def content_signals(file_pairs: list[tuple[str, bytes]]) -> tuple[tuple[str, str], ...]:
+    key = hashlib.sha256()
+    for rel, raw in file_pairs:
+        for part in (rel.encode("utf-8"), raw):
+            key.update(len(part).to_bytes(8, "big"))
+            key.update(part)
+    digest = key.digest()
+    with _signal_lock:
+        if digest in _signal_cache:
+            _signal_cache.move_to_end(digest)
+            return _signal_cache[digest]
 
-    reasons: list[str] = []
-    reason_labels: list[str] = []
+    signals: list[tuple[str, str]] = []
 
     def add_reason(code: str, label: str) -> None:
-        if code not in reasons:
-            reasons.append(code)
-            reason_labels.append(label)
+        signals.append((code, label))
 
-    # Signal 1: Explicit marker files or frontmatter flags
-    if (skill_dir / ".nosync").exists() or (skill_dir / ".local-only").exists():
-        add_reason("explicit_marker", "目录包含 .nosync / .local-only 标记")
-
-    # Signal 5: Enterprise/system managed symlink source path
-    try:
-        if skill_dir.is_symlink():
-            target = skill_dir.resolve()
-            target_parts = {p.lower() for p in target.parts}
-            if str(target).startswith(("/opt/", "/etc/")) or bool(target_parts & ENTERPRISE_PATH_SEGMENTS):
-                add_reason("enterprise_mount_source", "来源于企业/系统受管目录")
-    except OSError:
-        pass
-
-    file_pairs = read_skill_dir_files(skill_dir, max_files=60)
     combined_text_chunks: list[str] = []
     has_hard_secret = False
     has_internal_net = False
@@ -782,8 +758,67 @@ def classify_skill_sensitivity(
         if len(moderate_hits) >= 2:
             add_reason("internal_infra_signals", "命中多项企业内部基础设施特征")
 
+    result = tuple(signals)
+    with _signal_lock:
+        _signal_cache[digest] = result
+        if len(_signal_cache) > 256:
+            _signal_cache.popitem(last=False)
+    return result
+
+
+def classify_skill_sensitivity(
+    skill_name: str,
+    skill_dir: Path,
+    *,
+    local_only_overrides: set[str] | None = None,
+    sync_allowed_overrides: set[str] | None = None,
+) -> dict[str, Any]:
+    """Generalized, company-agnostic sensitivity classifier.
+
+    Evaluates 5 universal signal categories (explicit markers, internal network hosts/IPs,
+    hardcoded credentials, generic internal/confidential policy semantics, and enterprise
+    mount locations). Never hardcodes specific employer or vendor names.
+    """
+    local_overrides = local_only_overrides or set()
+    allow_overrides = sync_allowed_overrides or set()
+
+    if skill_name in local_overrides:
+        return {
+            "local_only": True,
+            "auto_detected": False,
+            "user_override": "local_only",
+            "reasons": ["user_marked_local_only"],
+            "reason_summary": "已手动设为仅本机保留",
+        }
+
+    reasons: list[str] = []
+    reason_labels: list[str] = []
+
+    def add_reason(code: str, label: str) -> None:
+        if code not in reasons:
+            reasons.append(code)
+            reason_labels.append(label)
+
+    # Signal 1: Explicit marker files or frontmatter flags
+    if (skill_dir / ".nosync").exists() or (skill_dir / ".local-only").exists():
+        add_reason("explicit_marker", "目录包含 .nosync / .local-only 标记")
+
+    # Signal 5: Enterprise/system managed symlink source path
+    try:
+        if skill_dir.is_symlink():
+            target = skill_dir.resolve()
+            target_parts = {p.lower() for p in target.parts}
+            if str(target).startswith(("/opt/", "/etc/")) or bool(target_parts & ENTERPRISE_PATH_SEGMENTS):
+                add_reason("enterprise_mount_source", "来源于企业/系统受管目录")
+    except OSError:
+        pass
+
+    file_pairs = read_skill_dir_files(skill_dir, max_files=60)
+    for code, label in content_signals(file_pairs):
+        add_reason(code, label)
+
     auto_flagged = len(reasons) > 0
-    if skill_name in allow_overrides and not has_hard_secret:
+    if skill_name in allow_overrides and "secret_material" not in reasons:
         return {
             "local_only": False,
             "auto_detected": False,
@@ -857,32 +892,41 @@ def build_synced_rule_content(existing: str, canonical_rules: str, fmt: str = "m
             parts = [p for p in (before, synced_block, after) if p]
             return "\n\n".join(parts).rstrip() + "\n"
 
-    # If existing file literally equals canonical rules (or starts with it verbatim), wrap cleanly or keep exact
-    if existing.strip() == body:
-        return body + "\n"
-    if existing.strip().startswith(body):
+    if is_rule_target_synced(existing, body):
         return existing.rstrip() + "\n"
 
     return existing.rstrip() + "\n\n" + synced_block + "\n"
 
 
 def is_rule_target_synced(existing: str, canonical_rules: str) -> bool:
-    if not existing.strip() or not canonical_rules.strip():
+    """Compare complete shared blocks. A standalone file may have its own H1 wrapper."""
+    body = extract_synced_rule_body(existing)
+    shared = canonical_rules.strip()
+    if not body or not shared:
         return False
-    norm_canon = canonical_rules.strip()
-    norm_exist = existing.strip()
-    if norm_exist == norm_canon or norm_exist.startswith(norm_canon):
+    if body.startswith("# ") != shared.startswith("# "):
+        if body.startswith("# "):
+            body = body.partition("\n")[2].strip()
+        else:
+            shared = shared.partition("\n")[2].strip()
+    if not shared:
+        return False
+    if body == shared:
         return True
-    extracted = extract_synced_rule_body(existing)
-    if extracted == norm_canon:
-        return True
-    # Also tolerate leading "# ..." heading stripped when synced into sub-section
-    lines = norm_canon.splitlines()
-    if len(lines) > 1 and lines[0].startswith("# "):
-        without_h1 = "\n".join(lines[1:]).strip()
-        if without_h1 and (without_h1 in existing or extracted == without_h1):
-            return True
-    return False
+    # An appended top-level section outside the common text can be tool-specific.
+    # Inside explicit sync markers every line belongs to the shared block.
+    return (RULE_MARKER_START not in existing and LEGACY_RULE_MARKER_START not in existing
+            and body.startswith(shared + "\n\n# "))
+
+
+def shared_rule_text(adapter: dict[str, Any], text: str) -> str:
+    """Never use raw persona or memory files as shared rules."""
+    if RULE_MARKER_START in text or LEGACY_RULE_MARKER_START in text:
+        body = extract_synced_rule_body(text)
+        return body if body != text.strip() else ""
+    if any(rt.get("mixed_content") for rt in adapter.get("rule_targets", [])):
+        return ""
+    return text.strip()
 
 
 def parse_global_rule_digest(md: str) -> list[dict[str, Any]]:
@@ -1433,32 +1477,22 @@ def resolve_canonical_rules(home: Path, cfg: dict[str, Any], adapters: list[dict
         txt = store_rules.read_text(encoding="utf-8", errors="replace")
         return store_rules, txt, ts_to_iso(store_rules.stat().st_mtime)
 
-    # Auto-detect best existing rule file across installed clients:
-    # Prefer dedicated rules files (CLAUDE.md, AGENTS.md, GEMINI.md, Cursor .mdc)
-    # over mixed persona/memory files (SOUL.md, MEMORY.md, workspace AGENTS.md) unless already marked.
-    primary_best: tuple[float, Path, str] | None = None
-    fallback_best: tuple[float, Path, str] | None = None
+    # Explicit shared blocks take precedence over a newer tool-specific document.
+    candidates = []
     for adapter in adapters:
         if not is_adapter_installed(home, adapter):
             continue
-        is_mixed_adapter = any(rt.get("mixed_content") for rt in (adapter.get("rule_targets") or []))
-        for rpath, _ in discover_client_rule_paths(home, adapter):
-            if rpath.is_file() and rpath.stat().st_size > 0:
-                txt = rpath.read_text(encoding="utf-8", errors="replace")
-                has_marker = RULE_MARKER_START in txt or LEGACY_RULE_MARKER_START in txt
-                body = extract_synced_rule_body(txt)
-                if not body:
-                    continue
-                mt = rpath.stat().st_mtime
-                if not is_mixed_adapter or has_marker:
-                    if primary_best is None or mt > primary_best[0]:
-                        primary_best = (mt, rpath, body)
-                else:
-                    if fallback_best is None or mt > fallback_best[0]:
-                        fallback_best = (mt, rpath, body)
-    chosen = primary_best or fallback_best
-    if chosen:
-        return chosen[1], chosen[2], ts_to_iso(chosen[0])
+        for path, _ in discover_client_rule_paths(home, adapter):
+            if not path.is_file():
+                continue
+            text = path.read_text(encoding="utf-8", errors="replace")
+            body = shared_rule_text(adapter, text)
+            if body:
+                marked = RULE_MARKER_START in text or LEGACY_RULE_MARKER_START in text
+                candidates.append((marked, path.stat().st_mtime, path, body))
+    if candidates:
+        _, mtime, path, body = max(candidates, key=lambda entry: entry[:2])
+        return path, body, ts_to_iso(mtime)
     return None, "", None
 
 
@@ -1512,6 +1546,7 @@ def collect_device_snapshot(
     # Detect installed clients & scan each client's skills
     installed_adapters: list[dict[str, Any]] = []
     client_skills: dict[str, dict[str, Path]] = {}
+    additional_copies: dict[str, list[Path]] = {}
     for adapter in adapters:
         cid = adapter["id"]
         inst = is_adapter_installed(home_path, adapter)
@@ -1520,7 +1555,10 @@ def collect_device_snapshot(
             found: dict[str, Path] = {}
             for sdir in discover_client_skill_dirs(home_path, adapter):
                 for sname, spath in scan_skills_in_dir(sdir, nested=bool(adapter.get("nested_skills"))).items():
-                    found.setdefault(sname, spath)
+                    if sname in found:
+                        additional_copies.setdefault(sname, []).append(spath)
+                    else:
+                        found[sname] = spath
             client_skills[cid] = found
         else:
             client_skills[cid] = {}
@@ -1537,6 +1575,8 @@ def collect_device_snapshot(
     for name in all_skill_names:
         # Determine per-client hashes & mtimes so we know the freshest version on this machine!
         per_client_info: dict[str, dict[str, Any]] = {}
+        # Several clients often link to the same directory. Read it once per scan.
+        hashes: dict[Path, tuple[str, str | None]] = {}
         best_path: Path | None = None
         best_mtime = ""
         best_sha = ""
@@ -1545,7 +1585,10 @@ def collect_device_snapshot(
             p = client_skills[cid].get(name)
             if not p:
                 continue
-            c_sha, c_mtime = skill_hash_and_mtime(p)
+            real_path = p.resolve()
+            if real_path not in hashes:
+                hashes[real_path] = skill_hash_and_mtime(real_path)
+            c_sha, c_mtime = hashes[real_path]
             per_client_info[cid] = {
                 "path": p,
                 "sha": c_sha,
@@ -1557,6 +1600,11 @@ def collect_device_snapshot(
                 best_mtime = c_mtime or ""
                 best_sha = c_sha
 
+        for extra in additional_copies.get(name, []):
+            real_path = extra.resolve()
+            if real_path not in hashes:
+                hashes[real_path] = skill_hash_and_mtime(real_path)
+        local_conflict = len({sha for sha, _ in hashes.values()}) > 1
         store_path = store_skills.get(name)
         if best_path is None and store_path:
             best_path = store_path
@@ -1632,6 +1680,7 @@ def collect_device_snapshot(
                 "apps": list(per_client_info.keys()),
                 "mounts": mounts,
                 "mount_versions": mount_versions,
+                "local_conflict": local_conflict,
             }
         )
 
@@ -1652,21 +1701,24 @@ def collect_device_snapshot(
             client_rule_status[cid] = "missing"
             continue
         all_ok = True
-        any_exists = False
+        drifted = False
         latest_t_mtime = None
         for rpath, _ in rpaths:
             if rpath.is_file() and rpath.stat().st_size > 0:
-                any_exists = True
                 existing = rpath.read_text(encoding="utf-8", errors="replace")
+                if not shared_rule_text(adapter, existing):
+                    all_ok = False
+                    continue
                 ok = is_rule_target_synced(existing, canon_text)
                 mt = ts_to_iso(rpath.stat().st_mtime)
                 if mt and (not latest_t_mtime or mt > latest_t_mtime):
                     latest_t_mtime = mt
                 if not ok:
                     all_ok = False
+                    drifted = True
             else:
                 all_ok = False
-        status_str = "synced" if (any_exists and all_ok) else ("missing" if not any_exists else "drifted")
+        status_str = "synced" if all_ok else ("drifted" if drifted else "missing")
         client_rule_status[cid] = status_str
         rule_targets_out.append(
             {
@@ -1970,7 +2022,7 @@ def build_user_prompts(*, board_origin: str = DEFAULT_BOARD_ORIGIN, github_repo:
     helper = "python3 ~/.agent-sync/bin/agent_sync_helper.py"
     check = "若启动权限受限，停下并给我「终端」命令。安装后须核实 ok 和 health_ok 均为 true。"
     login = "检查 Git 和 GitHub CLI，缺少时协助安装。运行 gh auth status -h github.com，未登录时引导我用 gh auth login -h github.com --web 授权。不要索取密码或令牌。"
-    prepare = f"检查 http://127.0.0.1:4392/health 的 helper_version，不输出令牌。若未运行 2.2 或更高版本，先执行 `{install}`。{check}"
+    prepare = f"检查 http://127.0.0.1:4392/health 的 helper_version，不输出令牌。若未运行 {HELPER_VERSION} 或更高版本，先执行 `{install}`。{check}"
     return {
         "install_single": "\n".join([
             "请安装或覆盖升级 Agent Sync，保留本机配置并保持跨端连接。",
@@ -2087,6 +2139,19 @@ def get_item_detail(kind: str, item_id: str, *, home: Path | None = None, repo_d
     return None
 
 
+def client_skill_copies(home: Path, adapters: list[dict[str, Any]], name: str) -> list[Path]:
+    copies: dict[Path, Path] = {}
+    for adapter in adapters:
+        if not is_adapter_installed(home, adapter):
+            continue
+        for root in discover_client_skill_dirs(home, adapter):
+            found = scan_skills_in_dir(root, nested=bool(adapter.get("nested_skills")))
+            if name in found:
+                path = found[name]
+                copies.setdefault(path.resolve(), path)
+    return list(copies.values())
+
+
 def find_best_local_skill_dir(
     home: Path,
     cfg: dict[str, Any],
@@ -2094,23 +2159,52 @@ def find_best_local_skill_dir(
     repo: Path | None,
     skill_name: str,
 ) -> Path | None:
-    candidates: list[tuple[str, Path]] = []
-    for adapter in adapters:
-        if not is_adapter_installed(home, adapter):
-            continue
-        for sdir in discover_client_skill_dirs(home, adapter):
-            found = scan_skills_in_dir(sdir, nested=bool(adapter.get("nested_skills")))
-            if skill_name in found:
-                _, mt = skill_hash_and_mtime(found[skill_name])
-                candidates.append((mt or "", found[skill_name]))
-    store_candidate = get_store_dir(home, cfg) / "skills" / skill_name
-    if store_candidate.is_dir() and (store_candidate / "SKILL.md").is_file():
-        _, mt = skill_hash_and_mtime(store_candidate)
-        candidates.append((mt or "", store_candidate))
-    if not candidates:
+    candidates = client_skill_copies(home, adapters, skill_name)
+    store = get_store_dir(home, cfg) / "skills" / skill_name
+    if (store / "SKILL.md").is_file() and all(p.resolve() != store.resolve() for p in candidates):
+        candidates.append(store)
+    return max(candidates, key=lambda path: skill_hash_and_mtime(path)[1] or "", default=None)
+
+
+def review_local_conflicts(home: Path, cfg: dict[str, Any], adapters: list[dict[str, Any]],
+                           repo: Path | None, kind: str, item_id: str) -> dict[str, Any] | None:
+    """Offer a read-only review before a sync could overwrite independent edits."""
+    if kind == "skill":
+        paths = client_skill_copies(home, adapters, item_id)
+        if len(paths) < 2:
+            return None
+        versions = {skill_hash_and_mtime(path)[0] for path in paths}
+        if len(versions) < 2:
+            return None
+        title = f"「{item_id}」整合建议"
+        summary = (f"本机有 {len(versions)} 个不同版本。建议保留各自独有的文件，逐项合并同名文件里的改动。"
+                   "如果用途不同，给其中一份改名并保留两份。")
+    elif kind == "rule":
+        source, canonical, _ = resolve_canonical_rules(home, cfg, adapters, repo)
+        if not canonical or not source:
+            return None
+        paths = [source]
+        different = False
+        for adapter in adapters:
+            if not is_adapter_installed(home, adapter):
+                continue
+            for path, _ in discover_client_rule_paths(home, adapter):
+                if not path.is_file() or path in paths:
+                    continue
+                raw = path.read_text(encoding="utf-8", errors="replace")
+                if shared_rule_text(adapter, raw):
+                    paths.append(path)
+                    different |= not is_rule_target_synced(raw, canonical)
+        if not different:
+            return None
+        title = "全局规则整合建议"
+        summary = ("建议合并各工具都能用的约定，专属设置留在原工具。"
+                   "让 Agent 给出一份草案，只列出互相矛盾、需要你决定的条款。")
+    else:
         return None
-    candidates.sort(key=lambda x: x[0], reverse=True)
-    return candidates[0][1]
+    return {"read_only_plan": True, "review": True, "kind": kind, "id": item_id,
+            "title": title, "summary": summary, "target": "仅供审阅",
+            "files": [scrub_home_path(str(path), home) for path in paths]}
 
 
 # ---------------------------------------------------------------------------
@@ -2455,6 +2549,11 @@ def preview_action_plan(
         except (OSError, RuntimeError, ValueError) as exc:
             return {"read_only_plan": True, "title": "无法处理这项技能", "summary": str(exc), "target": item_id}
 
+    if action in ("align_local", "push", "pull") and kind in ("rule", "skill"):
+        review = review_local_conflicts(home, cfg, adapters, repo, kind, item_id)
+        if review:
+            return review
+
     # 1. Single-machine local alignment (no GitHub needed!)
     if action == "align_local":
         if kind == "skill":
@@ -2709,12 +2808,14 @@ def preview_action_plan(
             files: list[str] = []
             steps: list[str] = []
             for s in snap.get("skills", []):
-                if s.get("scope") == "local_only" or s["name"] in deleted:
+                if s.get("scope") == "local_only" or s.get("local_conflict") or s["name"] in deleted:
                     continue
                 if not s.get("github_synced") and s.get("apps"):
                     files.append(f"skills/{s['name']}/")
                     steps.append(f"上传 Skill：{s['name']}")
-            if (snap.get("rules", {}).get("canonical_source") or {}).get("sha256_short") and not snap["rules"]["canonical_source"].get("in_git_repo"):
+            source = snap["rules"]["canonical_source"]
+            if (source.get("sha256_short") and not source.get("in_git_repo")
+                    and not any(t["status"] == "drifted" for t in snap["rules"]["targets"])):
                 files.append("rules/AGENTS.global.md")
                 steps.append("上传全局协作规则：rules/AGENTS.global.md")
             if not files:
@@ -2726,7 +2827,7 @@ def preview_action_plan(
                 "title": "将本机共享更新全部上传到 GitHub",
                 "target": f"{repo_name}（main 分支）",
                 "action_label": "确认全部推送",
-                "summary": f"共 {len(files)} 项共享更新（自动跳过所有「仅本机保留」内部技能）。",
+                "summary": f"将上传 {len(files)} 项共享更新，跳过仅本机保留的技能和有冲突的内容。",
                 "files": files,
                 "steps": steps,
                 "read_only_plan": False,
@@ -3554,8 +3655,8 @@ def make_handler(runtime: HelperRuntime):
                 if not plan:
                     self._send_json({"ok": False, "error": "找不到对应的同步预览项"}, HTTPStatus.NOT_FOUND, origin)
                     return
-                status = HTTPStatus.FORBIDDEN if plan.get("read_only_plan") else HTTPStatus.OK
-                self._send_json({"ok": not plan.get("read_only_plan"), "plan": plan}, status, origin)
+                allowed = not plan.get("read_only_plan") or plan.get("review", False)
+                self._send_json({"ok": allowed, "plan": plan}, HTTPStatus.OK if allowed else HTTPStatus.FORBIDDEN, origin)
                 return
 
             # Static UI served directly at http://127.0.0.1:4392/
