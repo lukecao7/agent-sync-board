@@ -2540,3 +2540,54 @@ aside .device b {
     padding-inline: 12px;
   }
 }
+
+.removed-notice,
+.removed-list li {
+  display: flex;
+  gap: 12px;
+  justify-content: space-between;
+  align-items: center;
+  font-size: 14px;
+}
+.removed-notice {
+  padding: 9px 16px;
+  border-radius: 14px;
+  margin-bottom: 12px;
+  box-shadow: var(--shadow);
+  background: var(--paper);
+}
+.removed-notice span {
+  display: flex;
+  gap: 8px;
+  align-items: center;
+}
+.removed-list {
+  list-style: none;
+  padding: 0;
+  margin-top: 16px;
+}
+.removed-list li {
+  border-top: 1px solid var(--line);
+  padding: 13px 0;
+}
+.removed-list .sub {
+  margin-top: 4px;
+}
+.removed-notice .link,
+.removed-list .link,
+.scope .destructive {
+  flex-shrink: 0;
+}
+:root {
+  --danger: #c9332b;
+}
+:root[data-theme="dark"] {
+  --danger: #ff847f;
+}
+.link.destructive {
+  color: var(--danger);
+}
+#btn-plan-confirm.confirm-delete {
+  background: #c9332b;
+  color: white;
+}

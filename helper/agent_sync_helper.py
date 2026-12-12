@@ -41,7 +41,7 @@ import time
 from typing import Any
 from urllib.parse import parse_qs, urlparse
 
-HELPER_VERSION = "2.1.0"
+HELPER_VERSION = "2.2.0"
 DEFAULT_PORT = 4392
 WATCH_INTERVAL_SECONDS = 300
 SYNC_COOLDOWN_SECONDS = 8.0
@@ -1822,6 +1822,18 @@ def build_board_state(
         for s in d.get("skills") or []:
             skill_names.add(s["name"])
 
+    removed = removal_records(repo) if repo else {}
+    history = []
+    for name, entry in removed.items():
+        local = next((item for item in local_dev.get("skills", []) if item["name"] == name), None)
+        if (local and local.get("scope") == "local_only") or name in cfg.get("local_only_skills", []):
+            continue
+        if not local:
+            skill_names.discard(name)
+        history.append({"name": name, "deleted_at": entry.get("deleted_at"), "pending": bool(local),
+                        "recoverable": can_restore(repo, entry), "device_id": entry.get("device_id")})
+    history.sort(key=lambda rec: str(rec.get("deleted_at") or ""), reverse=True)
+
     unified_skills: list[dict[str, Any]] = []
     for name in sorted(skill_names):
         local_s = next((s for s in local_dev.get("skills", []) if s["name"] == name), None)
@@ -1911,6 +1923,7 @@ def build_board_state(
                 "scope": scope,
                 "sensitivity": sensitivity,
                 "github_synced": gh_synced,
+                "pending_delete": bool(local_s and name in removed and scope != "local_only"),
                 "github_at": origin_ref["at"] if origin_ref else None,
                 "origin_sha_short": origin_ref["sha"] if origin_ref else None,
                 "origin_at": origin_ref["at"] if origin_ref else None,
@@ -1927,6 +1940,7 @@ def build_board_state(
         "generated_at": now_local_iso(),
         "runtime_mode": "local_helper",
         "refresh_error": refresh_error,
+        "deleted_skills": history,
         "data_source": "github_live" if is_github_mode else "local_live",
         "cross_device_enabled": cross_device_enabled,
         "github_enabled": is_github_mode,
@@ -1956,7 +1970,7 @@ def build_user_prompts(*, board_origin: str = DEFAULT_BOARD_ORIGIN, github_repo:
     helper = "python3 ~/.agent-sync/bin/agent_sync_helper.py"
     check = "若启动权限受限，停下并给我「终端」命令。安装后须核实 ok 和 health_ok 均为 true。"
     login = "检查 Git 和 GitHub CLI，缺少时协助安装。运行 gh auth status -h github.com，未登录时引导我用 gh auth login -h github.com --web 授权。不要索取密码或令牌。"
-    prepare = f"检查 http://127.0.0.1:4392/health 的 helper_version，不输出令牌。若未运行 2.1 或更高版本，先执行 `{install}`。{check}"
+    prepare = f"检查 http://127.0.0.1:4392/health 的 helper_version，不输出令牌。若未运行 2.2 或更高版本，先执行 `{install}`。{check}"
     return {
         "install_single": "\n".join([
             "请安装或覆盖升级 Agent Sync，保留本机配置并保持跨端连接。",
@@ -2172,6 +2186,251 @@ def align_skill_symlinks_local(
     return linked
 
 
+# Cross-device deletion history is kept on main alongside the change. Only the
+# previous commit id is stored; file contents come from the original Git tree.
+REMOVALS = ".agent-sync/deleted"
+REMOVAL_ACTIONS = {"delete", "accept_delete", "restore"}
+
+
+def valid_skill_name(name: str) -> bool:
+    return bool(isinstance(name, str) and name and name.isprintable() and not name.startswith(".")
+                and not any(ch in name for ch in ("/", "\\", ":")) and len(name.encode()) <= 255)
+
+
+def removal_path(name: str) -> str:
+    return f"{REMOVALS}/{hashlib.sha256(name.encode()).hexdigest()}.json"
+
+
+def removal_records(repo: Path, ref: str = "origin/main") -> dict[str, dict]:
+    records = {}
+    files = run_cmd(["git", "ls-tree", "--name-only", ref, "--", REMOVALS + "/"], cwd=repo)
+    for path in files.stdout.splitlines():
+        if not path.endswith(".json"):
+            continue
+        try:
+            record = json.loads(git_read_ref_blob(repo, ref, path) or b"{}")
+            name = record.get("name")
+            if not valid_skill_name(name) or path != removal_path(name):
+                continue
+            if not re.fullmatch("[0-9a-f]{40,64}", str(record.get("previous", ""))):
+                continue
+            if git_read_ref_blob(repo, ref, f"skills/{name}/SKILL.md") is not None:
+                continue
+            records[name] = record
+        except (ValueError, AttributeError, TypeError):
+            continue
+    return records
+
+
+def can_restore(repo: Path, record: dict, ref: str = "origin/main") -> bool:
+    base = record["previous"]
+    return (run_cmd(["git", "merge-base", "--is-ancestor", base, ref], cwd=repo).returncode == 0
+            and git_read_ref_blob(repo, base, f"skills/{record['name']}/SKILL.md") is not None)
+
+
+def removal_targets(home: Path, repo: Path, cfg: dict, name: str) -> list[Path]:
+    """Enumerate only this skill. Move symlinks themselves, never their external targets."""
+    if not valid_skill_name(name):
+        raise RuntimeError("技能名称无效。")
+    root = repo / "skills"
+    if root.is_symlink() or not root.resolve().is_relative_to(repo.resolve()):
+        raise RuntimeError("同步目录指向外部位置，已停止删除。")
+    paths = []
+    for adapter in get_all_adapters(cfg):
+        for directory in discover_client_skill_dirs(home, adapter):
+            if not directory.is_dir():
+                continue
+            found = scan_skills_in_dir(directory, nested=bool(adapter.get("nested_skills"))).get(name)
+            candidate = found or directory / name
+            if not os.path.lexists(candidate):
+                continue
+            path = candidate.parent.resolve() / name
+            if path == root.resolve() / name:
+                continue
+            if not path.parent.is_relative_to(home.resolve()) or path.parent.is_relative_to(repo.resolve()):
+                raise RuntimeError("工具目录位于本机用户目录以外或与仓库重叠，请先检查。")
+            if path not in paths:
+                paths.append(path)
+    if os.path.lexists(root / name):
+        paths.append(root / name)
+    return paths
+
+
+def removal_plan(home: Path, repo: Path, cfg: dict, name: str, action: str) -> dict:
+    if not valid_skill_name(name) or name in cfg.get("local_only_skills", []):
+        raise RuntimeError("仅本机技能不参与跨电脑删除。")
+    ref = _checked(["git", "rev-parse", "origin/main"], "无法核实 GitHub 版本。", repo)
+    record = removal_records(repo, ref).get(name)
+    targets = removal_targets(home, repo, cfg, name)
+    if action == "delete":
+        if record or not targets or not git_read_ref_blob(repo, ref, f"skills/{name}/SKILL.md"):
+            raise RuntimeError("请先刷新。仅支持删除已经同步到 GitHub 的本机技能。")
+        title, label = "删除技能", "删除并同步到 GitHub"
+        summary = "移除这台电脑和 GitHub 上的技能。其他电脑只收到提示，需手动确认删除。"
+    elif not record:
+        raise RuntimeError("删除记录已变化，请刷新看板。")
+    elif action == "accept_delete":
+        if not targets:
+            raise RuntimeError("这台电脑已移除此技能。")
+        title, label = "同步删除", "确认从本机删除"
+        summary = "GitHub 上已删除此技能。本次仅移除这台电脑上的副本。"
+    else:
+        if any(not (t.is_symlink() and not t.exists() and t.resolve() == (repo / "skills" / name).resolve())
+               for t in targets):
+            raise RuntimeError("本机仍有同名文件，已保留原文件。")
+        if not can_restore(repo, record, ref):
+            raise RuntimeError("GitHub 上的删除前版本已不可用，无法从历史恢复。")
+        title, label = "恢复技能", "确认恢复"
+        summary = "从 GitHub 历史恢复到删除前的版本，并在本机重新启用。其他电脑不会自动改动。"
+
+    if action != "restore":
+        previous = record["previous"] if record else ref
+        expected = origin_skill_hash(repo, name, previous)
+        for path in targets:
+            if path.is_symlink() and not path.exists() and path.resolve() == (repo / "skills" / name).resolve():
+                continue
+            if not expected or not path.is_dir() or skill_hash_and_mtime(path)[0] != expected:
+                raise RuntimeError("本机有不同版本或未同步的改动，已保留。请先核对文件。")
+            if classify_skill_sensitivity(name, path, local_only_overrides=set(cfg.get("local_only_skills", [])),
+                                          sync_allowed_overrides=set(cfg.get("sync_allowed_skills", [])))["local_only"]:
+                raise RuntimeError("仅本机技能不参与跨电脑删除。")
+    return {"action": action, "kind": "skill", "id": name, "revision": ref, "read_only_plan": False,
+            "title": f"{title}「{name}」", "target": "仅这台电脑" if action == "accept_delete" else cfg.get("github_repo"),
+            "action_label": label, "summary": summary,
+            "files": [scrub_home_path(scrub_home_path(str(t), home.resolve()), home) for t in targets],
+            "steps": (["本机文件会移至备份目录。", "只要 GitHub 仍保留删除前的版本，就能在「已删除」中恢复。"]
+                      if action != "restore" else ["恢复完整技能目录，保留其他文件的当前版本。"])}
+
+
+def commit_removal(repo: Path, cfg: dict, name: str, revision: str, *, restore: bool = False) -> str:
+    if not valid_skill_name(name):
+        raise RuntimeError("技能名称无效。")
+    verify_private_repo(cfg.get("github_repo") or "", repo)
+    marker = removal_path(name)
+    with tempfile.TemporaryDirectory(prefix="agent-sync-removal-") as tmp:
+        def git(*args: str) -> str:
+            return _checked(["git", "--literal-pathspecs", *args], "无法生成删除或恢复记录。", repo, index=Path(tmp) / "index")
+        git("read-tree", revision)
+        if restore:
+            record = removal_records(repo, revision).get(name)
+            if not record or not can_restore(repo, record, revision):
+                raise RuntimeError("删除前的历史已不可用。")
+            git("rm", "--cached", "-f", "--", marker)
+            git("read-tree", f"--prefix=skills/{name}/", f"{record['previous']}:skills/{name}")
+        else:
+            if git_read_ref_blob(repo, revision, f"skills/{name}/SKILL.md") is None:
+                raise RuntimeError("GitHub 技能已经变化，请刷新后重试。")
+            record = {"name": name, "previous": revision, "deleted_at": now_local_iso(), "device_id": cfg["device_id"]}
+            path = Path(tmp) / "record.json"
+            path.write_text(json.dumps(record, ensure_ascii=False) + "\n", encoding="utf-8")
+            git("rm", "--cached", "-rf", "--", f"skills/{name}")
+            git("update-index", "--add", "--cacheinfo", f"100644,{git('hash-object', '-w', str(path))},{marker}")
+        msg = ("Restore " if restore else "Remove ") + f"skill {name}"
+        commit = git("-c", "user.name=Agent Sync", "-c", "user.email=agent-sync@users.noreply.github.com",
+                     "commit-tree", git("write-tree"), "-p", revision, "-m", msg)
+        _checked(["git", "push", "origin", f"{commit}:refs/heads/main"],
+                 "GitHub 写入失败，可能有其他电脑刚刚更新。请刷新后重试。", repo)
+        return commit
+
+
+def managed_receipt(home: Path, name: str) -> Path:
+    return agent_sync_dir(home) / "managed-skills" / Path(removal_path(name)).name
+
+
+def remember_managed_skill(home: Path, repo: Path, cfg: dict, name: str) -> None:
+    """Track only skills actually installed in this helper's managed working copy."""
+    if not cfg.get("verified_github") or repo != agent_sync_dir(home) / "repo" or not valid_skill_name(name):
+        return
+    root = repo / "skills"
+    if root.is_symlink() or not (root / name / "SKILL.md").is_file():
+        return
+    entry = run_cmd(["git", "--literal-pathspecs", "log", "-1", "--format=%H", "origin/main", "--", f"skills/{name}"], cwd=repo)
+    if entry.returncode or not entry.stdout.strip():
+        return
+    info = root.stat()
+    state = {"name": name, "change": entry.stdout.strip(), "root": [info.st_dev, info.st_ino],
+             "device": cfg["device_id"], "repo": cfg["github_repo"]}
+    atomic_write(managed_receipt(home, name), json.dumps(state), mode=0o600)
+
+
+def sync_managed_removals(home: Path, repo: Path, cfg: dict) -> None:
+    """Require a formerly managed directory to be absent on two separate scans.
+    An unavailable parent, an uninstalled client, or a missing link alone is not a deletion.
+    """
+    if not cfg.get("verified_github") or repo != agent_sync_dir(home) / "repo":
+        return
+    root = repo / "skills"
+    if not root.is_dir() or root.is_symlink() or (repo / ".git/index.lock").exists():
+        return
+    info = root.stat()
+    names = {path.name for path in root.iterdir()}
+    for receipt in (agent_sync_dir(home) / "managed-skills").glob("*.json"):
+        try:
+            state = json.loads(receipt.read_text(encoding="utf-8"))
+            name = state.get("name")
+            if not valid_skill_name(name) or receipt != managed_receipt(home, name):
+                continue
+        except (OSError, ValueError, AttributeError):
+            continue
+        if (state.get("device") != cfg["device_id"] or state.get("repo") != cfg.get("github_repo")
+                or state.get("root") != [info.st_dev, info.st_ino] or name in cfg.get("local_only_skills", [])):
+            continue
+        skill = root / name
+        if name in names or os.path.lexists(skill):
+            if state.pop("missing_since", None) is not None:
+                atomic_write(receipt, json.dumps(state), mode=0o600)
+            continue
+        revision = _checked(["git", "rev-parse", "origin/main"], "无法确认远程版本。", repo)
+        last_change = _checked(["git", "--literal-pathspecs", "log", "-1", "--format=%H", revision, "--", f"skills/{name}"],
+                               "无法确认远程技能版本。", repo)
+        if not last_change or last_change != state.get("change"):
+            receipt.unlink(missing_ok=True)
+            continue
+        targets = removal_targets(home, repo, cfg, name)
+        if not targets or not all(t.is_symlink() and not t.exists() and t.resolve() == skill.resolve() for t in targets):
+            continue
+        if not state.get("missing_since"):
+            state["missing_since"] = time.time()
+            atomic_write(receipt, json.dumps(state), mode=0o600)
+            continue
+        if time.time() - state["missing_since"] < 30 or os.path.lexists(skill):
+            continue
+        commit_removal(repo, cfg, name, revision)
+        receipt.unlink(missing_ok=True)
+
+
+def apply_removal(home: Path, repo: Path, cfg: dict, plan: dict, backup: Path) -> dict:
+    name, action, revision = plan["id"], plan["action"], plan["revision"]
+    moved = []
+    try:
+        if action == "restore":
+            commit = commit_removal(repo, cfg, name, revision, restore=True)
+            pulled = execute_action(home=home, repo=repo, action="pull", kind="skill", item_id=name, expected_revision=commit)
+            if not pulled.get("ok"):
+                return {"ok": False, "error": "GitHub 已恢复，本机未能完成拉取。请刷新并检查本机文件。"}
+            return {**pulled, "action": action, "message": "技能已恢复到 GitHub 和本机。"}
+        targets = removal_targets(home, repo, cfg, name)
+        if [scrub_home_path(scrub_home_path(str(t), home.resolve()), home) for t in targets] != plan["files"]:
+            raise RuntimeError("本机技能位置已变化，请刷新。")
+        for i, src in enumerate(targets):
+            dest = backup / str(i) / name
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            src.rename(dest)
+            moved.append((src, dest))
+        if action == "delete":
+            commit_removal(repo, cfg, name, revision)
+    except (RuntimeError, OSError, ValueError) as exc:
+        for src, dest in reversed(moved):
+            if not os.path.lexists(src):
+                dest.rename(src)
+        return {"ok": False, "status": HTTPStatus.CONFLICT, "error": str(exc)}
+    managed_receipt(home, name).unlink(missing_ok=True)
+    ledger = publish_snapshot_to_ledger(home=home, repo_dir=repo, force=True, fetch_main=False)
+    return {"ok": True, "action": action, "kind": "skill", "id": name, "ledger": ledger,
+            "message": "已从本机删除" if action == "accept_delete" else "本机和 GitHub 已删除，其他电脑待确认。"}
+
+
+
 def preview_action_plan(
     *,
     home: Path,
@@ -2184,6 +2443,17 @@ def preview_action_plan(
     cfg = load_config(home)
     adapters = get_all_adapters(cfg)
     store_dir = get_store_dir(home, cfg)
+
+    if kind == "skill" and not valid_skill_name(item_id):
+        return None
+    if action in REMOVAL_ACTIONS:
+        if not repo or kind != "skill":
+            return None
+        try:
+            _checked(["git", "fetch", "--no-tags", "origin", "main"], "无法连接 GitHub，请稍后重试。", repo)
+            return removal_plan(home, repo, cfg, item_id, action)
+        except (OSError, RuntimeError, ValueError) as exc:
+            return {"read_only_plan": True, "title": "无法处理这项技能", "summary": str(exc), "target": item_id}
 
     # 1. Single-machine local alignment (no GitHub needed!)
     if action == "align_local":
@@ -2287,6 +2557,9 @@ def preview_action_plan(
     if action in ("push", "pull"):
         if run_cmd(["git", "fetch", "--no-tags", "origin", "main"], cwd=repo, timeout=15.0).returncode:
             return {"read_only_plan": True, "summary": "无法读取最新版本，请检查网络后重试。", "title": "无法连接 GitHub"}
+    deleted = removal_records(repo)
+    if kind == "skill" and item_id in deleted:
+        return {"read_only_plan": True, "title": "技能已删除", "summary": "请在「已删除」中处理该技能，避免意外重新上传。", "target": item_id}
     if action == "pull":
         if kind == "skill":
             blobs = list_git_tree_blobs(repo, "origin/main", f"skills/{item_id}")
@@ -2436,7 +2709,7 @@ def preview_action_plan(
             files: list[str] = []
             steps: list[str] = []
             for s in snap.get("skills", []):
-                if s.get("scope") == "local_only":
+                if s.get("scope") == "local_only" or s["name"] in deleted:
                     continue
                 if not s.get("github_synced") and s.get("apps"):
                     files.append(f"skills/{s['name']}/")
@@ -2486,6 +2759,10 @@ def execute_action(
 
     backup_root = agent_sync_dir(home) / "backups" / f"{datetime.now().strftime('%Y%m%d-%H%M%S-%f')}-{action}-{kind}-{slugify_id(item_id, 'item')}"
     store_dir = get_store_dir(home, cfg)
+    if action in REMOVAL_ACTIONS:
+        if not repo or not expected_revision or expected_revision != plan.get("revision"):
+            return {"ok": False, "status": HTTPStatus.CONFLICT, "error": "仓库版本已更新，请重新预览后确认。"}
+        return apply_removal(home, repo, cfg, plan, backup_root)
 
     if action == "align_local":
         if kind == "skill":
@@ -2563,6 +2840,7 @@ def execute_action(
                 if mode == "100755":
                     os.chmod(out_p, 0o755)
             linked = align_skill_symlinks_local(home, adapters, target_dir, item_id, backup_root)
+            remember_managed_skill(home, repo, cfg, item_id)
             ledger_res = publish_snapshot_to_ledger(home=home, repo_dir=repo, force=True, fetch_main=False)
             return {
                 "ok": True,
@@ -2691,6 +2969,9 @@ def execute_action(
             head_sha = commit[:7]
     except RuntimeError as exc:
         return {"ok": False, "status": HTTPStatus.CONFLICT, "error": str(exc)}
+    for rel in scoped_paths:
+        if rel.startswith("skills/"):
+            remember_managed_skill(home, repo, cfg, rel.split("/", 1)[1])
     ledger_res = publish_snapshot_to_ledger(home=home, repo_dir=repo, force=True, fetch_main=False)
     return {
         "ok": True,
@@ -2748,6 +3029,11 @@ def publish_snapshot_to_ledger(
     if fetch_main and run_cmd(["git", "fetch", "--no-tags", "origin", "main"], cwd=repo, timeout=15).returncode:
         return {"ok": False, "error": "无法读取 GitHub 主分支。请检查网络和仓库权限。"}
 
+    if fetch_main and not dry_run and not binding:
+        try:
+            sync_managed_removals(home_path, repo, cfg)
+        except (OSError, RuntimeError, ValueError) as exc:
+            return {"ok": False, "error": f"未能同步删除记录：{exc}"}
     raw_snap = collect_device_snapshot(home=home_path, repo_dir=repo, cfg=cfg)
     snap = sanitize_snapshot_for_ledger(raw_snap, home_path)
     findings = run_secret_guard(snap, home_path)
@@ -3049,7 +3335,7 @@ class HelperRuntime:
             "mode": "github" if repo else "local",
             "github_repo": cfg.get("github_repo"),
             "board_origin": cfg.get("board_origin") or DEFAULT_BOARD_ORIGIN,
-            "capabilities": ["align_local", "scope_toggle", "rename_device"] + (["sync", "pull", "push"] if repo else []),
+            "capabilities": ["align_local", "scope_toggle", "rename_device"] + (["sync", "pull", "push", "delete", "accept_delete", "restore"] if repo else []),
             "computer_name": detect_default_device_identity(self.home)["display_name"],
             "device_id": cfg["device_id"],
             "display_name": cfg["display_name"],
