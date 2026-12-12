@@ -1,5 +1,5 @@
 (() => {
-  const APP_VERSION = "2.2.2";
+  const APP_VERSION = "2.2.3";
   const HELPER_RELEASE = "2.2.0";
   const AGENT_EXAMPLES = "WorkBuddy、Antigravity、Codex 或 Claude Code";
   const params = new URLSearchParams(window.location.search);
@@ -21,7 +21,7 @@
   // Old quick toggles saved an indefinite override. Only pin an explicit choice in Appearance.
   const LS_THEME_KEY = "agent_sync_theme_mode";
   const AUTO_REFRESH_DEBOUNCE_MS = 5000;
-  const TAB_STALE_MS = 15000;
+  const BOARD_FRESH_MS = 60_000;
   const HELPER_COOLDOWN_MS = 12000;
 
   const APP_DISPLAY = {
@@ -91,8 +91,6 @@
     activeTab: ["skills", "rules", "tasks"].includes(initTab) ? initTab : "skills",
     skillSort: "category",
     category: "",
-    query: "",
-    skillFilter: "all",
     showAllTasks: false,
     activeTaskDeviceId: null,
     userPickedTaskDevice: false,
@@ -847,10 +845,10 @@
     }
   }
 
-  function scheduleAutoRefresh(reason) {
-    if (!ui.state || ui.viewMode === "demo") return;
+  function scheduleAutoRefresh() {
+    if (!ui.state || ui.viewMode === "demo" || document.hidden || ui.loadingInFlight) return;
     const now = Date.now();
-    if (reason === "tab" && now - ui.lastLoadedAt < TAB_STALE_MS) return;
+    if (now - ui.lastLoadedAt < BOARD_FRESH_MS) return;
     if (now - ui.lastAutoTriggerAt < AUTO_REFRESH_DEBOUNCE_MS) return;
     ui.lastAutoTriggerAt = now;
     load({ silent: true, skipHelperSync: false });
@@ -992,7 +990,6 @@
   }
 
   const sorts = { category: "按类型", latest: "按最新", name: "按名称", diff: "待同步优先" };
-  const filterTitles = { all: "全部技能", pending: "待同步", private: "仅本机" };
   const isDemo = () => ui.viewMode === "demo";
   const running = (a) => a.status === "ACTIVE" && !a.one_time;
   const deviceName = (group) => group.device.device.display_name || group.label;
@@ -1023,23 +1020,9 @@
       )
       .join("");
   }
-  function skillFilters(side) {
-    return [
-      ["all", "SquareStack", board.items.length],
-      ["pending", "RefreshCw", board.pending],
-      ["private", "Lock", board.localCount],
-    ]
-      .map(([key, icon, n]) => {
-        const selected = ui.activeTab === "skills" && ui.skillFilter === key;
-        const text = key === "all" && !side ? "全部" : filterTitles[key];
-        return `<button type="button" class="${selected ? (side ? "sideon" : "selected") : ""}" data-filter="${key}" aria-pressed="${selected}">${side ? svg(icon) : ""}${text}<span>${n}</span></button>`;
-      })
-      .join("");
-  }
   function sideNav() {
     return `<aside>
       <h4>工作区</h4><nav class="switch main-nav" aria-label="工作区">${navTabs()}</nav>
-      <h4>技能筛选</h4>${skillFilters(true)}
       <h4>设备</h4>
       ${board.groups.map((g, i) => command("device-" + i, svg(here(g) ? "Laptop" : "Monitor") + "<b>" + esc(deviceName(g)) + "</b>" + (here(g) ? '<span class="live" aria-label="已连接"></span>' : ""), "device", deviceName(g))).join("")}
       ${ui.helperConnected ? command("cross", svg("Plus") + "添加电脑", "link") : command("home", svg("BookOpen") + "新手指南", "link")}
@@ -1211,8 +1194,7 @@
       single,
       items,
       pending: items.filter((i) => i.issue).length,
-      localCount: items.filter((i) => i.localOnly).length,
-      categories: [...new Set(items.map((i) => i.catLabel))],
+      categories: [...new Set(items.map((i) => i.catLabel)), ...(items.some((i) => i.issue) ? ["待同步"] : [])],
     };
   }
 
@@ -1258,38 +1240,23 @@
       ? '<p class="guide-note">Orca 复用 Claude Code、Codex 或 OpenCode 的技能和规则目录。对齐对应工具后，Orca 会自动生效。</p>'
       : "";
     return (
-      summary(filterTitles[ui.skillFilter], status, count > 0 || !board.items.length) +
+      summary("全部技能", status, count > 0 || !board.items.length) +
       deletedNotice(data.deleted_skills) +
       `<section class="panel skills">
      <div class="tools">
-       <div class="bhead">${picker("category", "ListFilter", ui.category || "全部分类")}</div>
-       <div class="filters">${skillFilters(false)}</div>
-       <div class="searchsort">
-         <label class="search">${svg("Search", 16)}<input id="find" aria-label="搜索 Skills" type="search" autocomplete="off" placeholder="搜索 Skills" value="${esc(ui.query)}"><kbd ${ui.query ? "hidden" : ""}>/</kbd></label>
-         ${picker("sort", "ArrowUpDown", sorts[ui.skillSort])}
-       </div>
+       ${picker("category", "ListFilter", ui.category || "全部分类")}
+       ${picker("sort", "ArrowUpDown", sorts[ui.skillSort])}
      </div>
      <div id="matrix">${skillRows()}</div></section>${push}${orca}`
     );
   }
   function skillRows() {
-    const q = ui.query.trim().toLowerCase();
-    const items = board.items.filter(
-      (i) =>
-        (!ui.category || i.catLabel === ui.category) &&
-        (ui.skillFilter === "pending" ? i.issue : ui.skillFilter === "private" ? i.localOnly : true) &&
-        [i.u.name, i.u.description, i.catLabel].join(" ").toLowerCase().includes(q),
+    const items = board.items.filter((i) =>
+      ui.category === "待同步" ? Boolean(i.issue) : !ui.category || i.catLabel === ui.category,
     );
     if (!items.length) {
-      if (!board.items.length && ui.state.deleted_skills?.length) return '<div class="empty">暂无其他技能</div>';
-      const msg = !board.items.length
-        ? "暂未扫描到自定义技能"
-        : q || ui.category
-          ? "没有找到匹配的技能"
-          : ui.skillFilter === "private"
-            ? "没有仅本机保留的技能"
-            : "当前没有待同步的技能";
-      return `<div class="empty">${svg("Search", 30)}<h3>${msg}</h3>${board.items.length ? command("reset", "查看全部", "link") : "将技能放进 AI 工具的 skills 目录，刷新后即可查看。"}</div>`;
+      if (ui.state.deleted_skills?.length) return '<div class="empty">暂无其他技能</div>';
+      return `<div class="empty">${svg("Layers", 30)}<h3>暂未扫描到自定义技能</h3>将技能放进 AI 工具的 skills 目录，刷新后即可查看。</div>`;
     }
     const order = { visual: 0, writing: 1, engineering: 2, workflow: 3, local_only: 9 };
     items.sort((a, b) => {
@@ -2137,8 +2104,6 @@
 
   function render() {
     if (!ui.state) return;
-    const find = document.getElementById("find");
-    const selection = find && document.activeElement === find ? [find.selectionStart, find.selectionEnd] : null;
     closeMenu();
     board = makeBoard(ui.state);
     if (!board.categories.includes(ui.category)) ui.category = "";
@@ -2151,18 +2116,6 @@
           ? renderRulesExhibit(ui.state)
           : renderTasksExhibit(ui.state);
     elApp.innerHTML = `<div class="wrap shell">${isDemo() ? "" : sideNav()}<div class="workspace">${isDemo() ? landing() : ""}${content}${footer()}</div></div>`;
-    const input = document.getElementById("find");
-    if (input) {
-      input.oninput = () => {
-        ui.query = input.value;
-        elApp.querySelector(".search kbd").hidden = !!ui.query;
-        document.getElementById("matrix").innerHTML = skillRows();
-      };
-      if (selection) {
-        input.focus({ preventScroll: true });
-        input.setSelectionRange(...selection);
-      }
-    }
     const prompt = document.getElementById("btn-hero-copy-prompt");
     if (prompt) prompt.onclick = () => copyAgentPrompt(prompt);
   }
@@ -2293,11 +2246,6 @@
       case "all":
         ui.showAllTasks = type === "all";
         break;
-      case "reset":
-        ui.skillFilter = "all";
-        ui.category = "";
-        ui.query = "";
-        break;
       default:
         return;
     }
@@ -2324,17 +2272,12 @@
     if (data.action === "upgrade") return copyAgentPrompt(btn, true);
     if (data.action) return runCommand(data.action);
     if (data.syncKind) return openSyncPlanModal(data.syncKind, data.syncId, data.syncAction, data.syncClient || "");
-    if (data.tab || data.filter) {
-      ui.activeTab = data.tab || "skills";
-      if (data.filter) {
-        ui.skillFilter = data.filter;
-        ui.query = "";
-        ui.category = "";
-      }
+    if (data.tab) {
+      ui.activeTab = data.tab;
       render();
       if (!isDemo()) {
         window.scrollTo(0, 0);
-        scheduleAutoRefresh("tab");
+        scheduleAutoRefresh();
       }
       return;
     }
@@ -2358,26 +2301,13 @@
         return;
       }
     }
-    const input = document.getElementById("find");
-    if (!input) return;
-    if (e.key === "Escape" && e.target === input) {
-      e.preventDefault();
-      input.value = "";
-      input.oninput();
-      input.blur();
-    }
-    if (e.key === "/" && !e.ctrlKey && !e.metaKey && !e.altKey && !e.target.matches("textarea,input")) {
-      e.preventDefault();
-      closeMenu();
-      input.focus();
-    }
   });
   window.addEventListener("resize", closeMenu);
   window.addEventListener("scroll", closeMenu, { passive: true });
   document.addEventListener("visibilitychange", () => {
-    if (document.visibilityState === "visible") scheduleAutoRefresh("visibility");
+    if (document.visibilityState === "visible") scheduleAutoRefresh();
   });
-  window.addEventListener("focus", () => scheduleAutoRefresh("focus"));
+  window.addEventListener("focus", () => scheduleAutoRefresh());
   load().then(() => {
     if (guide && params.get("guide") === "install") openOnboardModal();
   });
