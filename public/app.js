@@ -1,11 +1,14 @@
 (() => {
-  const APP_VERSION = "2.0.0";
+  const APP_VERSION = "2.1.0";
   const params = new URLSearchParams(window.location.search);
   const initTab = params.get("tab");
   const DEFAULT_BOARD_ORIGIN = "https://agentsync.vip";
   const HELPER_PORT = "4392";
   const isLocalHostOrigin =
     window.location.protocol === "http:" && ["127.0.0.1", "localhost"].includes(window.location.hostname);
+  // The public guide never probes loopback or unlocks stored GitHub credentials.
+  const guide = params.get("demo") === "1" || (!isLocalHostOrigin && !/^\/board\/?$/.test(location.pathname));
+  const remoteOnly = !guide && params.get("remote") === "1";
   const DEFAULT_HELPER_BASE = `http://127.0.0.1:${HELPER_PORT}`;
   let HELPER_BASE = isLocalHostOrigin ? window.location.origin : DEFAULT_HELPER_BASE;
 
@@ -110,8 +113,8 @@
 
   const elApp = document.getElementById("app");
   const elNavStrip = document.getElementById("nav-strip");
-  const elBtnRemoteView = document.getElementById("btn-remote-view");
-  const elBtnOnboard = document.getElementById("btn-onboard");
+  const elBtnOpenBoard = document.getElementById("btn-open-board");
+
   const elBtnHelperStatus = document.getElementById("btn-helper-status");
   const elBtnTheme = document.getElementById("btn-theme");
   const elModal = document.getElementById("sheet");
@@ -198,7 +201,7 @@
   function resetChrome() {
     closeMenu();
     document.body.dataset.mode = "gate";
-    elBtnRemoteView.hidden = elBtnOnboard.hidden = elBtnHelperStatus.hidden = elNavStrip.hidden = true;
+    elBtnOpenBoard.hidden = elBtnHelperStatus.hidden = elNavStrip.hidden = true;
     elNavStrip.replaceChildren();
   }
 
@@ -273,7 +276,7 @@
   }
 
   function getPublicBoardOrigin() {
-    if (!ui.helperSameOrigin && window.location.origin.startsWith("http")) {
+    if (!isLocalHostOrigin && !ui.helperSameOrigin && window.location.origin.startsWith("http")) {
       return window.location.origin;
     }
     return (ui.state?.board_origin || ui.helperBoardOrigin || DEFAULT_BOARD_ORIGIN).replace(/\/$/, "");
@@ -308,9 +311,9 @@
     return match?.name || APP_DISPLAY[cid] || cid;
   }
 
-  function getDeviceApps(dev, fallbackIds) {
+  function getDeviceApps(dev) {
     const installed = (dev?.clients || []).filter((c) => c.installed !== false).map((c) => c.id);
-    return installed.length ? installed : fallbackIds;
+    return installed;
   }
 
   function getCurrentDeviceId(data) {
@@ -576,32 +579,29 @@
 
   function buildDefaultPrompts(repoName = null) {
     const origin = getPublicBoardOrigin();
-    const repoPlaceholder = repoName || "<你的GitHub用户名>/agent-sync-data";
     return {
       install_single: [
-        "请帮我安装或覆盖升级 Agent Sync 本机看板（免费使用，纯本地运行，本机脚本透明可读，新用户不需要 GitHub 也不需要设密码）：",
-        "",
-        `1. 运行官方一键安装 / 升级命令：\`curl -fsSL ${origin}/install/install.py | python3 - --base-url ${origin}\``,
-        "   - 若本机已安装过旧版，会自动停止旧服务、清理旧版脚本与前端缓存并覆盖升级到最新版，同时完整保留原有跨电脑 GitHub 仓库绑定、设备标识与仅本机规则（原本已连远程电脑的重装后自动保持跨端连接）；",
-        "   - 仅使用系统自带 Python 3，安装开机自启服务（仅监听 127.0.0.1:4392），不上传任何提示词正文或密钥；",
-        "   - 自动发现本机已安装的 AI 工具（Claude Code、Cursor、Codex、Antigravity、WorkBuddy、OpenClaw、Hermes、OpenCode、Windsurf），自动保护含内网地址、凭据或内部依赖的技能为「仅本机保留」，不修改任何现有文件。",
-        "2. 完成后用浏览器打开 `http://127.0.0.1:4392`，简短告诉我是否完成旧版覆盖升级、当前模式（单机 / 跨电脑）、已连接的远程电脑，以及检测到的 AI 工具和技能数量。",
+        `请安装或覆盖升级 Agent Sync，保留本机配置并保持跨端连接。`,
+        `1. 确认有 Python 3 后运行 \`curl -fsSL ${origin}/install/install.py | python3 - --base-url ${origin}\`。`,
+        `2. 若启动权限受限，停下并给我「终端」命令。安装后须核实 ok 和 health_ok 均为 true。`,
+        `3. 打开 ${origin}/board，报告设备名、工具和技能数。保留现有技能与规则。`,
       ].join("\n"),
       enable_cross_device: [
-        "请帮我为 Agent Sync 开启跨电脑 GitHub 同步（仅用我自己账号下的私有仓库，无需部署 Vercel）：",
-        "",
-        "1. 检查 `gh auth status`；若未登录，引导我在浏览器点一次完成 `gh auth login`。",
-        "2. 在我自己的 GitHub 账号下创建一个私有仓库（如 `agent-sync-data`，已有则复用），并执行：",
-        "   `python3 ~/.agent-sync/bin/agent_sync_helper.py --bind-github <我的GitHub用户名>/agent-sync-data`",
-        "3. 绑定完成后刷新 `http://127.0.0.1:4392`，并告诉我第 2 台电脑绑定用的仓库名。",
+        `请在当前 Mac 上开启 Agent Sync 跨电脑同步，使用我自己的 GitHub 私有仓库。`,
+        `1. 检查 http://127.0.0.1:4392/health 的 helper_version，不输出令牌。若未运行 2.1 或更高版本，先执行 \`curl -fsSL ${origin}/install/install.py | python3 - --base-url ${origin}\`。若启动权限受限，停下并给我「终端」命令。安装后须核实 ok 和 health_ok 均为 true。`,
+        `2. 检查 Git 和 GitHub CLI，缺少时协助安装。运行 gh auth status -h github.com，未登录时引导我用 gh auth login -h github.com --web 授权。不要索取密码或令牌。`,
+        `3. 运行 \`python3 ~/.agent-sync/bin/agent_sync_helper.py --connect-github\`，自动识别账号，创建或复用 agent-sync-data 私有仓库。只同步设备状态。`,
+        `4. 仅在返回 ok 和 ledger.ok 均为 true 后打开 ${origin}/board，告诉我仓库名，并提醒我点「添加电脑」复制另一台 Mac 的提示词。`,
       ].join("\n"),
-      join_second_device: [
-        `请把这台电脑接入我的 Agent Sync 跨电脑同步看板（私有仓库 \`${repoPlaceholder}\`）：`,
-        "",
-        `1. 若本机未安装，先运行：\`curl -fsSL ${origin}/install/install.py | python3 - --base-url ${origin}\``,
-        `2. 确认 \`gh auth status\` 已登录后，执行绑定：\`python3 ~/.agent-sync/bin/agent_sync_helper.py --bind-github ${repoPlaceholder}\``,
-        "3. 完成后打开 `http://127.0.0.1:4392`（不自动覆盖本机已有文件），告诉我这台电脑的检测结果。",
-      ].join("\n"),
+      join_second_device: repoName
+        ? [
+            `请把这台 Mac 接入现有的 Agent Sync 私有仓库 ${repoName}。`,
+            `1. 检查 http://127.0.0.1:4392/health 的 helper_version，不输出令牌。若未运行 2.1 或更高版本，先执行 \`curl -fsSL ${origin}/install/install.py | python3 - --base-url ${origin}\`。若启动权限受限，停下并给我「终端」命令。安装后须核实 ok 和 health_ok 均为 true。`,
+            `2. 检查 Git 和 GitHub CLI，缺少时协助安装。运行 gh auth status -h github.com，未登录时引导我用 gh auth login -h github.com --web 授权。不要索取密码或令牌。 请使用仓库所有者的账号。`,
+            `3. 执行 \`python3 ~/.agent-sync/bin/agent_sync_helper.py --join-github ${repoName}\`。不要另建仓库或覆盖本机技能和规则。`,
+            `4. 仅在返回 ok、ledger.ok 均为 true 且 connected_peers 有其他设备后打开 ${origin}/board，告诉我已连接的设备名。失败时说明具体原因。`,
+          ].join("\n")
+        : "",
       uninstall_command: "python3 ~/.agent-sync/bin/uninstall_helper.py",
     };
   }
@@ -631,7 +631,7 @@
   }
 
   async function probeLocalHelper() {
-    if (params.get("demo") === "1") {
+    if (guide || remoteOnly) {
       ui.helperConnected = false;
       ui.helperSameOrigin = false;
       return null;
@@ -662,6 +662,8 @@
     ui.helperMode = info.mode || "local";
     ui.helperDeviceId = info.device_id;
     ui.helperDisplayName = info.display_name || info.device_id;
+    ui.computerName = info.computer_name || ui.helperDisplayName;
+    ui.syncError = info.last_error && info.mode === "github" ? "上次同步未完成，请检查网络和 GitHub 权限。" : "";
     ui.helperBoardOrigin = info.board_origin || DEFAULT_BOARD_ORIGIN;
     ui.helperCapabilities = Array.isArray(info.capabilities) ? info.capabilities : ["align_local", "scope_toggle"];
     ui.pinnedDeviceId = info.device_id;
@@ -704,6 +706,19 @@
   // Main Data Loader (Local Helper -> BYO-GitHub -> Public Demo / Optional Passcode)
   // -------------------------------------------------------------------------
 
+  function showDisconnected(reason = "") {
+    resetChrome();
+    ui.helperConnected = false;
+    ui.state = null;
+    board = null;
+    elApp.innerHTML = `<div class="wrap"><section class="auth-gate disconnected">
+    <span class="tile">${svg("Laptop", 22)}</span><h1 class="auth-title">未连接本机助手</h1>
+    <p class="auth-sub">${esc(reason || "请确认本机助手正在运行，并允许浏览器访问本地网络。首次使用请先安装助手。")}</p>
+    <div class="ctas">${command("refresh", "重新连接", "primary")}<a class="link" href="${esc(getPublicBoardOrigin())}/">查看安装指南</a></div>
+    <div class="recovery"><a class="link" href="${DEFAULT_HELPER_BASE}/">打开本机看板</a>${command("remote", "远程只读查看", "link")}</div>
+    </section></div>`;
+  }
+
   async function load({ silent = false, skipHelperSync = false } = {}) {
     if (ui.loadingInFlight) return;
     ui.loadingInFlight = true;
@@ -722,7 +737,12 @@
         render();
         if (!skipHelperSync && board.github_enabled) {
           triggerLocalHelperLedgerSync().then((sr) => {
-            if (sr && (sr.pushed || sr.changed)) load({ silent: true, skipHelperSync: true });
+            if (sr?.ok === false) {
+              ui.syncError = "设备状态未上传，请检查网络和 GitHub 权限。";
+              if (ui.state === board) render();
+            } else if (sr?.pushed || sr?.changed || (sr?.ok && ui.syncError)) {
+              load({ silent: true, skipHelperSync: true });
+            }
           });
         }
         return;
@@ -730,7 +750,7 @@
 
       // 2. Browser BYO-GitHub Remote View (if user configured on this browser)
       const byo = readByoConfig();
-      if (byo && params.get("demo") !== "1") {
+      if (!guide && byo) {
         if (byo.encrypted && !ui.byoUnlockedToken) {
           renderByoUnlockGate(byo);
           return;
@@ -747,9 +767,14 @@
         }
       }
 
+      if (remoteOnly) {
+        showDisconnected("连接自己的 GitHub 私有仓库，查看已同步的设备状态。");
+        openCrossDeviceModal("remote");
+        return;
+      }
       // 3. Public Demo Landing Page (or optional private Vercel instance with BOARD_PASSCODE)
       const qs = new URLSearchParams({ refresh: "1" });
-      if (params.get("demo") === "1") qs.set("demo", "1");
+      if (guide) qs.set("demo", "1");
       const res = await fetch(`/api/state?${qs.toString()}`, { cache: "no-store" });
       if (res.status === 401) {
         ui.state = null;
@@ -758,13 +783,19 @@
       }
       if (!res.ok) throw new Error(`HTTP ${res.status}`);
       const data = await res.json();
+      if (!guide && data.is_demo) {
+        showDisconnected();
+        return;
+      }
       ui.state = data;
       ui.viewMode = data.is_demo ? "demo" : "cloud";
       ui.lastLoadedAt = Date.now();
 
       render();
     } catch (err) {
-      if (!silent || !ui.state) {
+      if (!guide && (!silent || !ui.state)) {
+        showDisconnected(err.message + "。请检查连接后重试。");
+      } else if (!silent || !ui.state) {
         elApp.innerHTML = `<div class="wrap"><div class="loading">读取失败：${esc(err.message)}</div></div>`;
       }
     } finally {
@@ -876,7 +907,7 @@
   function buildDeviceGroups(data) {
     const local = data.local_device;
     const single = isSingleMachineView(data);
-    const localApps = getDeviceApps(local, ["claude_code", "cursor", "codex"]);
+    const localApps = getDeviceApps(local);
     const currentId = getCurrentDeviceId(data);
 
     if (single) {
@@ -901,7 +932,7 @@
       isLocal: idx === 0,
       isCurrent: Boolean(currentId && dev.device.id === currentId),
       device: dev,
-      apps: getDeviceApps(dev, ["claude_code", "cursor"]),
+      apps: getDeviceApps(dev),
     }));
   }
 
@@ -928,8 +959,7 @@
     if (!ui.state) return;
     document.body.dataset.mode = isDemo() ? "welcome" : "board";
     elNavStrip.hidden = isDemo();
-    elBtnRemoteView.hidden = !isDemo();
-    elBtnOnboard.hidden = isDemo() || ui.helperConnected;
+    elBtnOpenBoard.hidden = !isDemo();
     elBtnHelperStatus.hidden = isDemo() || !ui.helperConnected;
     if (!elBtnHelperStatus.hidden) {
       const label = ui.helperSyncing ? "同步中" : ui.helperDisplayName || "本机已连接";
@@ -968,7 +998,7 @@
       <h4>技能筛选</h4>${skillFilters(true)}
       <h4>设备</h4>
       ${board.groups.map((g, i) => command("device-" + i, svg(here(g) ? "Laptop" : "Monitor") + "<b>" + esc(deviceName(g)) + "</b>" + (here(g) ? '<span class="live" aria-label="已连接"></span>' : ""), "device", deviceName(g))).join("")}
-      ${ui.helperConnected ? command("cross", svg("Plus") + "添加电脑", "link") : command("install", svg("Plus") + "接入本机", "link")}
+      ${ui.helperConnected ? command("cross", svg("Plus") + "添加电脑", "link") : command("home", svg("BookOpen") + "新手指南", "link")}
     </aside>`;
   }
   function footer() {
@@ -982,22 +1012,18 @@
     const link = isDemo()
       ? command("compat", "查看兼容列表" + svg("ChevronRight", 14), "link")
       : ui.helperConnected
-        ? command("cross", svg("Plus", 16) + (board.single ? "开启跨电脑同步" : "接入新电脑"), "link")
+        ? command("cross", svg("Plus", 16) + (ui.state.github_enabled ? "添加电脑" : "开启跨电脑同步"), "link")
         : ui.viewMode === "byo_github"
           ? command("logout", "退出远程查看", "link")
-          : command("remote", "远程查看 GitHub", "link");
+          : command("remote", "远程只读查看", "link");
     return `<footer class="foot"><span>${svg("ShieldCheck", 16)}${esc(source)}</span>${link}</footer>`;
   }
   function landing() {
-    const steps = [
-      ["Copy", "复制提示词", "粘贴到你常用的 AI 工具"],
-      ["Laptop", "在本机安装", "无需账号和密码"],
-      ["Layers", "查看差异", "确认后再同步"],
-    ];
     return `<section class="hero setup"><div class="intro"><h1>在 Mac 上同步 AI 工具</h1>
-      <p>免费同步 Skills 和全局规则，集中查看定时任务。</p>
+      <p>同步 Skills 和全局规则，集中查看定时任务。<br>单机免登录，跨电脑同步需要 GitHub。</p>
       <div class="ctas"><button class="primary" id="btn-hero-copy-prompt">${svg("Copy", 17)}<span>复制安装提示词</span></button>${command("install", "安装指南" + svg("ChevronRight", 15), "link")}</div></div>
-      <div class="steps">${steps.map(([icon, label, desc]) => `<div><span>${svg(icon, 23)}</span><strong>${label}</strong><small>${desc}</small></div>`).join("")}</div></section>
+      <section class="install-preview"><h2>${svg("SquareTerminal", 17)}安装提示词<span>发给这台 Mac 上的 Codex 或 Claude Code</span></h2>
+      <pre>${esc(buildDefaultPrompts().install_single)}</pre></section></section>
       ${ENV_INFO.isSafari && location.protocol === "https:" ? `<p class="guide-note">已安装助手的 Safari 用户可直接打开 <a href="http://127.0.0.1:${HELPER_PORT}" target="_blank" rel="noopener">本机看板</a>。</p>` : ""}
       <div class="demohead"><nav class="switch main-nav" aria-label="示例看板">${navTabs()}</nav>
       <span>${svg("Eye", 16)}示例数据${picker("layout", "Columns2", board.single ? "单机视图" : "多电脑视图")}</span></div>`;
@@ -1006,6 +1032,11 @@
     if (isDemo()) return "";
     const count = board.single ? board.groups[0].apps.length + " 款工具" : board.groups.length + " 台电脑";
     const local = ui.viewMode.startsWith("local");
+    const warning = ui.state.refresh_error || ui.syncError;
+    if (local && warning) {
+      attention = true;
+      status = ui.state.refresh_error ? "远程数据可能已过期" : "上次同步未完成";
+    }
     const time = fmtDate(ui.state.generated_at);
     const label = local ? time.slice(-5) + " 扫描" : time + " 更新";
     return `<div class="alt-summary"><h1>${esc(title)}</h1><div class="meta"><span class="lights ${attention ? "attention" : ""}">${svg(attention ? "CircleAlert" : "CircleCheck", 16)}${esc(status)}</span><span>·</span>${count}<span>·</span><span title="${esc(time)}">${esc(label)}</span>${command("refresh", svg("RefreshCw", 14), "round refresh", "刷新看板")}</div></div>`;
@@ -1044,7 +1075,7 @@
       }
       for (const g of groups) {
         const ds = g.isLocal ? local : byDevice[g.id];
-        const align = g.isCurrent ? "align_local" : null;
+        const align = g.isCurrent && ds ? "align_local" : null;
         const pull = !single && !localOnly && g.isCurrent && u.github_synced && canHelperAct("pull") ? "pull" : null;
         const matches = isDeviceSkillAligned(ds, baseline);
         for (const [i, id] of g.apps.entries()) {
@@ -1055,7 +1086,8 @@
           else if (!ds || ds.installed === false) cell = gap(title, "未安装", pull || align, id);
           else if (m === "not_installed") cell = dashMark("工具未安装");
           else if (!m || m === "missing") cell = gap(title, "未安装", (!matches && pull) || align, id);
-          else if (m === "outdated") cell = gap(title, "旧版", align, id, fmtDate(ds.mount_versions?.[id]?.mtime));
+          else if (m === "outdated")
+            cell = gap(title, "旧版", (!matches && pull) || align, id, fmtDate(ds.mount_versions?.[id]?.mtime));
           else if (!single && !localOnly && !matches) cell = gap(title, "旧版", pull, id, fmtDate(ds.mtime));
           else if (["symlink_ok", "synced_copy", "config_dir_mount", "local_only_ok"].includes(m)) cell = checkMark();
           else cell = gap(title, "待检查", null, id);
@@ -1213,7 +1245,8 @@
         else {
           gaps++;
           const pull = !single && ghSynced && canHelperAct("pull");
-          const action = !outdated && canHelperAct("align_local") ? "align_local" : pull ? "pull" : null;
+          const action =
+            !outdated && devSrc.sha256_short && canHelperAct("align_local") ? "align_local" : pull ? "pull" : null;
           cell = gapMark(
             outdated ? "旧版" : state === "missing" ? "未配置" : "有差异",
             "rule",
@@ -1477,6 +1510,81 @@
         elModalBody.innerHTML = `<div class="loading">无法读取详情：${esc(err.message)}</div>`;
     }
   }
+  function editDeviceName() {
+    if (!ui.helperConnected) return;
+    if (!canHelperAct("rename_device")) {
+      const origin = getPublicBoardOrigin();
+      const update = `curl -fsSL ${origin}/install/install.py | python3 - --base-url ${origin}`;
+      openModal(
+        "更新后可修改设备名称",
+        `<p class="auth-sub">当前助手版本较早。请在这台 Mac 的「终端」中运行以下命令，更新后刷新看板。已有设备和仓库连接会保留。</p><pre class="prompt-pre">${esc(update)}</pre><div class="plan-actions"><button class="primary" id="copy-update">复制更新命令</button></div>`,
+      );
+      wireCopyBtn("copy-update", update);
+      return;
+    }
+    const version = openModal(
+      "修改本机名称",
+      `<form id="device-name-form">
+      <label class="fb-label" for="device-name">设备名称</label>
+      <input class="auth-input" id="device-name" required maxlength="40" autocomplete="off" value="${esc(ui.helperDisplayName)}">
+      <p class="guide-note">仅改变 Agent Sync 中的显示名称。${ui.state.github_enabled ? "同步后，其他电脑也会显示新名称。" : ""}</p>
+      <div role="status" class="plan-msg" hidden></div>
+      <div class="plan-actions"><button class="link" id="default-name" type="button">恢复电脑名</button>
+      <button class="primary" type="submit">保存</button></div></form>`,
+    );
+    const form = document.getElementById("device-name-form"),
+      field = form.querySelector("input");
+    const msg = form.querySelector('[role="status"]'),
+      submit = form.querySelector("[type=submit]");
+    let reset = false;
+    field.focus();
+    field.select();
+    form.querySelector("#default-name").onclick = () => {
+      reset = true;
+      field.value = ui.computerName;
+      msg.textContent = "保存后将跟随这台 Mac 的电脑名。";
+      msg.classList.add("is-ok");
+      msg.hidden = false;
+    };
+    field.oninput = () => {
+      reset = false;
+      msg.hidden = true;
+    };
+    form.onsubmit = async (e) => {
+      e.preventDefault();
+      submit.disabled = true;
+      msg.hidden = true;
+      try {
+        const response = await fetch(HELPER_BASE + "/config/device", {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            "X-Agent-Sync-Token": ui.helperToken,
+            "X-Agent-Sync-Confirm": "1",
+          },
+          body: JSON.stringify({ display_name: field.value.trim(), use_computer_name: reset }),
+        });
+        const result = await response.json();
+        if (!response.ok || !result.ok) throw new Error(result.error || "保存失败，请重试。");
+        ui.helperDisplayName = result.display_name;
+        updateTopActions();
+        if (ui.helperMode === "github") {
+          submit.textContent = "同步中…";
+          const synced = await triggerLocalHelperLedgerSync({ force: true });
+          if (!synced.ok) throw new Error("名称已保存在本机。其他电脑将在下次成功同步后更新。");
+        }
+        if (version === dialogVersion) closeModal();
+      } catch (err) {
+        msg.textContent = err.message;
+        msg.classList.remove("is-ok");
+        msg.hidden = false;
+        submit.disabled = false;
+        submit.textContent = "保存";
+      } finally {
+        await load({ silent: true, skipHelperSync: true });
+      }
+    };
+  }
   function openDevice(index) {
     const g = board.groups[index] || board.groups[0];
     const label = here(g) ? "本机已连接" : isDemo() ? "示例设备" : "远程设备";
@@ -1484,7 +1592,7 @@
       deviceName(g),
       `<p class="sub">${label} · ${g.apps.length} 款工具${here(g) && ui.helperVersion ? " · 助手 " + esc(ui.helperVersion) : ""}</p>
      <div class="device-apps">${g.apps.map((id) => `<span class="cluster">${logo(id)}${esc(getClientName(g.device, id))}</span>`).join("")}</div>
-     <div class="plan-actions">${command("install", "安装与卸载", "secondary")}${command("tasks-" + index, "查看定时任务", "primary")}</div>`,
+     <div class="plan-actions">${here(g) ? command("rename", "修改本机名称", "secondary") : ""}${command("tasks-" + index, "查看定时任务", "primary")}</div>`,
     );
   }
 
@@ -1545,10 +1653,23 @@
                 "X-Agent-Sync-Confirm": "1",
                 "X-Agent-Sync-Token": ui.helperToken || "",
               },
-              body: JSON.stringify({ action, kind, id, target_client: clientId || null, confirmed: true }),
+              body: JSON.stringify({
+                action,
+                kind,
+                id,
+                target_client: clientId || null,
+                revision: plan.revision,
+                confirmed: true,
+              }),
             });
             const out = await r.json().catch(() => ({}));
             if (!r.ok || !out.ok) throw new Error(out.error || `HTTP ${r.status}`);
+            if (out.ledger?.ok === false) {
+              elMsg.textContent = "文件已更新，但设备状态未上传。请检查 GitHub 连接后刷新。";
+              elMsg.hidden = false;
+              await load({ silent: true, skipHelperSync: true });
+              return;
+            }
             elMsg.textContent = out.message || "同步完成";
             elMsg.classList.add("is-ok");
             elMsg.hidden = false;
@@ -1590,7 +1711,7 @@
   }
 
   function openOnboardModal(initialTab = "prompt") {
-    const prompts = ui.state?.prompts || buildDefaultPrompts();
+    const prompts = buildDefaultPrompts();
     const origin = getPublicBoardOrigin();
     const cmdLine = `curl -fsSL ${origin}/install/install.py | python3 - --base-url ${origin}`;
     const uninstallCmd = prompts.uninstall_command || "python3 ~/.agent-sync/bin/uninstall_helper.py";
@@ -1599,12 +1720,12 @@
       if (tab === "prompt") {
         return `
           <div class="modal-meta">
-            <span>复制发给电脑上的任意 AI 工具（Claude Code / Cursor / Codex / Antigravity 等），自动完成本机单机接入</span>
+            <span>发给这台 Mac 上能执行命令的 AI 工具，例如 Codex 或 Claude Code。</span>
             <button id="btn-copy-install" class="btn-navy" type="button">复制提示词</button>
           </div>
           <pre class="prompt-pre">${esc(prompts.install_single)}</pre>
           <div class="guide-note">
-            <strong>安全与边界说明：</strong>仅支持 macOS（V1），零密码、无需 GitHub 账号、无需部署 Vercel；所有数据与本地备份留在 <code>~/.agent-sync/</code>，随时可运行 <code>${esc(uninstallCmd)}</code> 一键彻底卸载。
+            单机版在本机运行，无需 GitHub。若 AI 工具没有开机启动权限，请切换到「终端命令与卸载」，在 Mac 的「终端」中执行安装命令。
             ${
               ENV_INFO.isSafari
                 ? `<br><strong>Safari 用户提示：</strong>装完后直接访问 <a href="http://127.0.0.1:${HELPER_PORT}" target="_blank" rel="noopener">http://127.0.0.1:${HELPER_PORT}</a> 即可离线使用。`
@@ -1626,7 +1747,7 @@
       `;
     }
 
-    openModal("接入本机", "");
+    openModal("安装 Agent Sync", "");
     function mount(tab) {
       elModalBody.innerHTML = `
         <div class="modal-tabs">
@@ -1646,33 +1767,38 @@
 
   function openCrossDeviceModal(defaultTab = "computer") {
     trackEvent("open_cross_device_guide", { from_mode: ui.viewMode });
-    const repoName = ui.state?.repo?.name || null;
-    const prompts = ui.state?.prompts || buildDefaultPrompts(repoName);
+    const repoName = ui.state?.github_enabled ? ui.state.repo?.name : null;
+    if (defaultTab === "computer") {
+      if (!ui.helperConnected) return;
+      if (ui.state.github_enabled && !/^[a-zA-Z0-9-]+\/[a-zA-Z0-9_.-]+$/.test(repoName || "")) {
+        openModal("添加电脑", '<p class="auth-sub">未识别到已连接的 GitHub 仓库。请先在本机核对仓库地址。</p>');
+        return;
+      }
+      const prompts = buildDefaultPrompts(repoName);
+      const prompt = repoName ? prompts.join_second_device : prompts.enable_cross_device;
+      const stage = repoName ? "在另一台 Mac 上使用" : "先在这台 Mac 上开启";
+      openModal(
+        repoName ? "添加电脑" : "开启跨电脑同步",
+        `
+        <div class="github-note">
+          <span>${logo("github")}</span>
+          <div><h3>${repoName ? "请登录同一个 GitHub 账号" : "跨电脑同步需要连接 GitHub"}</h3>
+          <p>${repoName ? "新电脑将接入你的私有仓库 <strong>" + esc(repoName) + "</strong>。请使用 " + esc(repoName.split("/")[0]) + " 登录。" : "每台 Mac 都要登录同一个 GitHub 账号。AI 会识别用户名，创建或复用你的私有仓库。单机使用无需 GitHub。"}</p></div>
+        </div>
+        <div class="modal-meta"><div><strong>${stage}</strong><p>${repoName ? "把提示词发给新电脑上的 AI，按提示在浏览器授权。" : "把提示词发给本机 AI，授权后再点「添加电脑」。"}</p></div>
+        <button id="btn-copy-cross" class="btn-navy" type="button">${svg("Copy", 16)}复制提示词</button></div>
+        <pre class="prompt-pre">${esc(prompt)}</pre>
+        <p class="guide-note">设备名、工具、可共享技能的名称和说明、任务概况与版本状态会写入你的 GitHub 私有仓库。技能文件和全局规则需在看板确认后才同步。「仅本机」技能留在本机。</p>
+      `,
+      );
+      wireCopyBtn("btn-copy-cross", prompt, "copy_cross_device_prompt");
+      return;
+    }
     const savedByo = readByoConfig();
-
-    openModal(repoName ? "跨电脑同步与远程查看" : "开启跨电脑同步", "");
-
-    function mount(tab) {
-      let content = "";
-      if (tab === "computer") {
-        const promptToShow = repoName ? prompts.join_second_device : prompts.enable_cross_device;
-        const metaText = repoName
-          ? `当前已绑定私有仓库 ${repoName}。复制下方 Prompt 发给第 2 台电脑上的 AI，即可完成接入`
-          : "第 1 步：把下方 Prompt 发给当前电脑的 AI，自动用你自己的 GitHub 私有库开启同步（免设密码、零费用）";
-        content = `
-          <div class="modal-meta">
-            <span>${esc(metaText)}</span>
-            <button id="btn-copy-cross" class="btn-navy" type="button">复制提示词</button>
-          </div>
-          <pre class="prompt-pre">${esc(promptToShow)}</pre>
-          <div class="guide-note">
-            <strong>为什么不需要密码也不需要 Vercel？</strong>两台电脑的本机助手（<code>http://127.0.0.1:${HELPER_PORT}</code>）直接通过你自己的 GitHub 私有库双向同步状态与差异，数据不经过任何第三方服务器。<br>
-            <strong>公司内部技能自动保护：</strong>命中内网域名、凭据或内部声明的技能默认标记为「仅本机保留」，绝不会上传到 GitHub。
-          </div>
-        `;
-      } else {
-        content = `
-          <p class="auth-sub" style="margin-top:0">如果你想在<strong>手机或未装助手的浏览器</strong>远程只读查看多台电脑状态，可直接连接你自己的 GitHub 私有库。凭据仅保存在当前浏览器本地，直接请求 GitHub，绝不发给作者服务器。</p>
+    openModal(
+      "远程只读查看",
+      `
+          <p class="auth-sub" style="margin-top:0">适合在手机或未安装助手的电脑上查看上次同步的状态。浏览器直接读取 GitHub，无法修改设备文件。</p>
           <form id="byo-form" class="byo-form">
             <div>
               <label class="fb-label" for="byo-repo">你的 GitHub 私有仓库（格式：用户名/仓库名）</label>
@@ -1692,72 +1818,54 @@
               <button id="btn-byo-submit" class="btn-navy" type="submit">直连 GitHub 查看</button>
             </div>
           </form>
-        `;
+        `,
+    );
+    document.getElementById("btn-byo-remove")?.addEventListener("click", () => {
+      writeStorage(LS_BYO_KEY, null);
+      if (remoteOnly) return location.assign(isLocalHostOrigin ? "/" : "/board");
+      ui.byoUnlockedToken = null;
+      closeModal();
+      load();
+    });
+
+    document.getElementById("byo-form")?.addEventListener("submit", async (e) => {
+      e.preventDefault();
+      const repo = (document.getElementById("byo-repo")?.value || "")
+        .trim()
+        .replace(/^https:\/\/github\.com\//, "")
+        .replace(/\.git$/, "");
+      const token = (document.getElementById("byo-token")?.value || "").trim();
+      const pin = (document.getElementById("byo-lock-pin")?.value || "").trim();
+      const msgEl = document.getElementById("byo-msg");
+      const submitBtn = document.getElementById("btn-byo-submit");
+      if (!/^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/.test(repo)) {
+        msgEl.textContent = "仓库格式应为 用户名/仓库名";
+        msgEl.hidden = false;
+        return;
       }
-
-      elModalBody.innerHTML = `
-        <div class="modal-tabs">
-          <button class="modal-tab ${tab === "computer" ? "active" : ""}" type="button" data-ctab="computer">跨电脑同步</button>
-          <button class="modal-tab ${tab === "remote" ? "active" : ""}" type="button" data-ctab="remote">远程只读查看</button>
-        </div>
-        ${content}
-      `;
-
-      elModalBody
-        .querySelectorAll("[data-ctab]")
-        .forEach((b) => b.addEventListener("click", () => mount(b.getAttribute("data-ctab"))));
-      wireCopyBtn(
-        "btn-copy-cross",
-        repoName ? prompts.join_second_device : prompts.enable_cross_device,
-        "copy_cross_device_prompt",
-      );
-
-      document.getElementById("btn-byo-remove")?.addEventListener("click", () => {
-        writeStorage(LS_BYO_KEY, null);
-        ui.byoUnlockedToken = null;
+      submitBtn.disabled = true;
+      submitBtn.textContent = "验证连接中…";
+      msgEl.hidden = true;
+      try {
+        await loadByoGitHubBoard(repo, token);
+        if (pin) {
+          const encrypted = await encryptSecretWithPin(token, pin);
+          writeStorage(LS_BYO_KEY, JSON.stringify({ repo, encrypted }));
+        } else {
+          writeStorage(LS_BYO_KEY, JSON.stringify({ repo, token }));
+        }
+        ui.byoUnlockedToken = token;
+        ui.viewMode = "byo_github";
         closeModal();
-        load();
-      });
-
-      document.getElementById("byo-form")?.addEventListener("submit", async (e) => {
-        e.preventDefault();
-        const repo = (document.getElementById("byo-repo")?.value || "")
-          .trim()
-          .replace(/^https:\/\/github\.com\//, "")
-          .replace(/\.git$/, "");
-        const token = (document.getElementById("byo-token")?.value || "").trim();
-        const pin = (document.getElementById("byo-lock-pin")?.value || "").trim();
-        const msgEl = document.getElementById("byo-msg");
-        const submitBtn = document.getElementById("btn-byo-submit");
-        if (!/^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/.test(repo)) {
-          msgEl.textContent = "仓库格式应为 用户名/仓库名";
-          msgEl.hidden = false;
-          return;
-        }
-        submitBtn.disabled = true;
-        submitBtn.textContent = "验证连接中…";
-        msgEl.hidden = true;
-        try {
-          await loadByoGitHubBoard(repo, token);
-          if (pin) {
-            const encrypted = await encryptSecretWithPin(token, pin);
-            writeStorage(LS_BYO_KEY, JSON.stringify({ repo, encrypted }));
-          } else {
-            writeStorage(LS_BYO_KEY, JSON.stringify({ repo, token }));
-          }
-          ui.viewMode = "byo_github";
-          closeModal();
-          await load();
-        } catch (err) {
-          msgEl.textContent = err.message;
-          msgEl.hidden = false;
-          submitBtn.disabled = false;
-          submitBtn.textContent = "直连 GitHub 查看";
-        }
-      });
-    }
-
-    mount(defaultTab);
+        if (!remoteOnly) location.assign(isLocalHostOrigin ? "/?remote=1" : "/board?remote=1");
+        else await load();
+      } catch (err) {
+        msgEl.textContent = err.message;
+        msgEl.hidden = false;
+        submitBtn.disabled = false;
+        submitBtn.textContent = "直连 GitHub 查看";
+      }
+    });
   }
 
   function buildDiagnostics() {
@@ -1915,7 +2023,7 @@
     if (prompt)
       prompt.onclick = async () => {
         try {
-          await navigator.clipboard.writeText(ui.state.prompts?.install_single || buildDefaultPrompts().install_single);
+          await navigator.clipboard.writeText(buildDefaultPrompts().install_single);
           const label = prompt.querySelector("span");
           label.textContent = "已复制提示词";
           trackEvent("copy_install_prompt", { source: "hero", os: ENV_INFO.os });
@@ -1953,7 +2061,7 @@
         deviceName(g),
         task ? g.device === getActiveTaskDevice(ui.state) : here(g),
       ]);
-      if (!task) choices.push(["cross", "Plus", "添加电脑"], ["install", "Download", "安装与卸载"]);
+      if (!task) choices.push(["rename", "Laptop", "修改本机名称"], ["cross", "Plus", "添加电脑"]);
       return choices;
     }
     const menu = [
@@ -1962,9 +2070,13 @@
         getActiveTheme() === "dark" ? "Sun" : "Moon",
         getActiveTheme() === "dark" ? "切换浅色模式" : "切换深色模式",
       ],
-      ["install", "Download", "安装与卸载"],
-      ["compat", "Layers", "兼容工具"],
-      ["remote", "Globe", "远程查看 GitHub"],
+      ...(guide
+        ? [
+            ["install", "Download", "安装指南"],
+            ["compat", "Layers", "兼容工具"],
+          ]
+        : []),
+      ...(!ui.helperConnected || ui.state?.github_enabled ? [["remote", "Globe", "远程只读查看"]] : []),
       ["feedback", "MessageSquare", "反馈问题"],
     ];
     if (ui.state && (ui.viewMode === "byo_github" || ui.state.auth_enabled))
@@ -1974,6 +2086,7 @@
   async function logout() {
     if (ui.viewMode === "byo_github") {
       writeStorage(LS_BYO_KEY, null);
+      if (remoteOnly) return location.assign(isLocalHostOrigin ? "/" : "/board");
       ui.byoUnlockedToken = null;
       ui.byoDetails = {};
       ui.byoRepo = null;
@@ -1994,6 +2107,10 @@
   function runCommand(key) {
     const [type, id] = key.split("-");
     switch (type) {
+      case "home":
+        return location.assign(getPublicBoardOrigin() + "/");
+      case "rename":
+        return editDeviceName();
       case "install":
         return openOnboardModal();
       case "compat":
@@ -2009,7 +2126,8 @@
       case "logout":
         return logout();
       case "refresh":
-        return load({ silent: true, skipHelperSync: true });
+        ui.lastHelperSyncAt = 0;
+        return load();
       case "device":
         return openDevice(+id);
       case "tasks":
@@ -2042,8 +2160,7 @@
     }
     render();
   }
-  elBtnRemoteView.onclick = () => openCrossDeviceModal("remote");
-  elBtnOnboard.onclick = () => openOnboardModal();
+  elBtnOpenBoard.onclick = () => location.assign("/board");
   elBtnHelperStatus.dataset.menu = "devices";
   document.getElementById("btn-more").dataset.menu = "more";
   document.getElementById("btn-close-modal").onclick = closeModal;

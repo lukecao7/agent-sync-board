@@ -11,32 +11,27 @@ export function resolveRequestOrigin(req) {
 
 export function buildPublicPrompts(boardOrigin = DEFAULT_BOARD_ORIGIN, repoName = null) {
   const origin = String(boardOrigin || DEFAULT_BOARD_ORIGIN).replace(/\/$/, "");
-  const repoPlaceholder = repoName || "<你的GitHub用户名>/agent-sync-data";
   return {
     install_single: [
-      "请帮我安装或覆盖升级 Agent Sync 本机看板（免费使用，纯本地运行，本机脚本透明可读，新用户不需要 GitHub 也不需要设密码）：",
-      "",
-      `1. 运行官方一键安装 / 升级命令：\`curl -fsSL ${origin}/install/install.py | python3 - --base-url ${origin}\``,
-      "   - 若本机已安装过旧版，会自动停止旧服务、清理旧版脚本与前端缓存并覆盖升级到最新版，同时完整保留原有跨电脑 GitHub 仓库绑定、设备标识与仅本机规则（原本已连远程电脑的重装后自动保持跨端连接）；",
-      "   - 仅使用系统自带 Python 3，安装开机自启服务（仅监听 127.0.0.1:4392），不上传任何提示词正文或密钥；",
-      "   - 自动发现本机已安装的 AI 工具（Claude Code、Cursor、Codex、Antigravity、WorkBuddy、OpenClaw、Hermes、OpenCode、Windsurf），自动保护含内网地址、凭据或内部依赖的技能为「仅本机保留」，不修改任何现有文件。",
-      "2. 完成后用浏览器打开 `http://127.0.0.1:4392`，简短告诉我是否完成旧版覆盖升级、当前模式（单机 / 跨电脑）、已连接的远程电脑，以及检测到的 AI 工具和技能数量。",
+      `请安装或覆盖升级 Agent Sync，保留本机配置并保持跨端连接。`,
+      `1. 确认有 Python 3 后运行 \`curl -fsSL ${origin}/install/install.py | python3 - --base-url ${origin}\`。`,
+      `2. 若启动权限受限，停下并给我「终端」命令。安装后须核实 ok 和 health_ok 均为 true。`,
+      `3. 打开 ${origin}/board，报告设备名、工具和技能数。保留现有技能与规则。`,
     ].join("\n"),
     enable_cross_device: [
-      "请帮我为 Agent Sync 开启跨电脑 GitHub 同步（仅使用我自己账号下的私有仓库，无需部署 Vercel）：",
-      "",
-      "1. 检查 `gh auth status`；若未登录，引导我在浏览器点一次完成 `gh auth login`。",
-      "2. 在我自己的 GitHub 账号下创建一个私有仓库（如 `agent-sync-data`，已有则复用），并运行：",
-      "   `python3 ~/.agent-sync/bin/agent_sync_helper.py --bind-github <我的GitHub用户名>/agent-sync-data`",
-      "3. 绑定完成后刷新 `http://127.0.0.1:4392`，并告诉我第 2 台电脑绑定用的仓库名。",
+      `请在当前 Mac 上开启 Agent Sync 跨电脑同步，使用我自己的 GitHub 私有仓库。`,
+      `1. 检查 http://127.0.0.1:4392/health 的 helper_version，不输出令牌。若未运行 2.1 或更高版本，先执行 \`curl -fsSL ${origin}/install/install.py | python3 - --base-url ${origin}\`。若启动权限受限，停下并给我「终端」命令。安装后须核实 ok 和 health_ok 均为 true。`,
+      `2. 检查 Git 和 GitHub CLI，缺少时协助安装。运行 gh auth status -h github.com，未登录时引导我用 gh auth login -h github.com --web 授权。不要索取密码或令牌。`,
+      `3. 运行 \`python3 ~/.agent-sync/bin/agent_sync_helper.py --connect-github\`，自动识别账号，创建或复用 agent-sync-data 私有仓库。只同步设备状态。`,
+      `4. 仅在返回 ok 和 ledger.ok 均为 true 后打开 ${origin}/board，告诉我仓库名，并提醒我点「添加电脑」复制另一台 Mac 的提示词。`,
     ].join("\n"),
-    join_second_device: [
-      `请把这台电脑接入我的 Agent Sync 跨电脑同步看板（私有仓库 \`${repoPlaceholder}\`）：`,
-      "",
-      `1. 若本机未安装，先运行：\`curl -fsSL ${origin}/install/install.py | python3 - --base-url ${origin}\``,
-      `2. 确认 \`gh auth status\` 已登录后，执行绑定：\`python3 ~/.agent-sync/bin/agent_sync_helper.py --bind-github ${repoPlaceholder}\``,
-      "3. 完成后打开 `http://127.0.0.1:4392`（不会自动覆盖本机已有文件），告诉我检测结果。",
-    ].join("\n"),
+    join_second_device: repoName ? [
+      `请把这台 Mac 接入现有的 Agent Sync 私有仓库 ${repoName}。`,
+      `1. 检查 http://127.0.0.1:4392/health 的 helper_version，不输出令牌。若未运行 2.1 或更高版本，先执行 \`curl -fsSL ${origin}/install/install.py | python3 - --base-url ${origin}\`。若启动权限受限，停下并给我「终端」命令。安装后须核实 ok 和 health_ok 均为 true。`,
+      `2. 检查 Git 和 GitHub CLI，缺少时协助安装。运行 gh auth status -h github.com，未登录时引导我用 gh auth login -h github.com --web 授权。不要索取密码或令牌。 请使用仓库所有者的账号。`,
+      `3. 执行 \`python3 ~/.agent-sync/bin/agent_sync_helper.py --join-github ${repoName}\`。不要另建仓库或覆盖本机技能和规则。`,
+      `4. 仅在返回 ok、ledger.ok 均为 true 且 connected_peers 有其他设备后打开 ${origin}/board，告诉我已连接的设备名。失败时说明具体原因。`,
+    ].join("\n") : "",
     uninstall_command: "python3 ~/.agent-sync/bin/uninstall_helper.py",
   };
 }
