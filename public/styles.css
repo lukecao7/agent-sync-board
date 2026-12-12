@@ -796,8 +796,7 @@ h3 {
   font-size: 13px;
   font-weight: 500;
 }
-.flag:before,
-.live {
+.flag:before {
   content: "";
   display: block;
   width: 7px;
@@ -1154,10 +1153,7 @@ aside .switch {
   padding: 0;
 }
 aside h4 {
-  margin: 25px 0 5px;
-}
-aside h4:first-child {
-  margin-top: 0;
+  margin: 0 0 5px;
 }
 aside button,
 aside .switch button {
@@ -1190,9 +1186,6 @@ aside .on .i {
 }
 aside button:hover {
   background: var(--rail);
-}
-aside .live {
-  color: var(--green);
 }
 :root body:not([data-mode="welcome"]) main {
   padding-bottom: 0;
@@ -2035,19 +2028,13 @@ aside .live {
 :root[data-theme="light"] .brand .sync {
   filter: brightness(0);
 }
-aside .device b,
 .devname {
   display: block;
   min-width: 0;
   text-overflow: ellipsis;
   overflow: hidden;
   font-weight: 500;
-}
-.devname {
   max-width: 18vw;
-}
-.device .live {
-  flex: none;
 }
 #matrix {
   overflow-x: auto;
@@ -2445,12 +2432,6 @@ summary {
   .clients.four {
     grid-template-columns: repeat(4, minmax(0, 1fr));
   }
-}
-aside button.device {
-  gap: 8px;
-}
-aside .device b {
-  font-size: 13px;
 }
 @media (max-width: 680px) {
   .matrix colgroup {

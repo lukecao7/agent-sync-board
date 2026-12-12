@@ -319,6 +319,15 @@ test("installation, connecting and joining use separate prompts and the board ro
   assert.match(prompts.enable_cross_device, /--connect-github/);
   assert.equal(prompts.join_second_device, "");
   const join = buildPublicPrompts("https://sync.example.com", "alice/sync-data").join_second_device;
+  for (const instruction of [prompts.install_single, prompts.enable_cross_device, join]) {
+    assert.match(instruction, /--review-setup/);
+    assert.match(instruction, /当前对话.*一份.*方案/);
+    assert.match(instruction, /明确确认.*备份/);
+    assert.match(instruction, /跳过/);
+  }
+  assert.match(prompts.install_single, /upgraded 为 false/);
+  assert.ok(join.indexOf("--review-setup") > join.indexOf("connected_peers"));
+  assert.ok(prompts.enable_cross_device.indexOf("--review-setup") > prompts.enable_cross_device.indexOf("ledger.ok"));
   assert.match(join, /--join-github alice\/sync-data/);
   assert.doesNotMatch(join, /--connect-github/);
   assert.match(join, /connected_peers/);

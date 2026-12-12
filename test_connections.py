@@ -76,6 +76,77 @@ class Connections(unittest.TestCase):
         self.assertTrue(result["ok"], result.get("error"))
         return result
 
+    def review(self, home, stage):
+        prompt = helper.build_user_prompts(github_repo=self.slug)[stage]
+        self.assertIn("--review-setup", prompt)
+        args = next(s for s in prompt.split(chr(96)) if "--review-setup" in s).split()[2:]
+        output = io.StringIO()
+        with patch.object(Path, "home", return_value=home), patch.object(sys, "argv", ["helper", *args]), redirect_stdout(output):
+            self.assertEqual(helper.main(), 0)
+        return self.check(json.loads(output.getvalue()))
+
+    def test_setup_review_in_install_chat_preserves_private_files(self):
+        a = self.first
+        self.assertFalse(helper.setup_review(a)["ok"])
+        (a / ".codex/skills/example").mkdir(parents=True)
+        (a / ".claude/skills/example").mkdir()
+        for tool in (".codex", ".claude"):
+            (a / tool / "skills/example/SKILL.md").write_text("# Shared instructions")
+            (a / tool / "skills/example/script.py").write_text(f"print('{tool}')")
+        (a / ".claude/skills/protected").mkdir()
+        (a / ".claude/skills/protected/SKILL.md").write_text("Sensitive file")
+        (a / ".claude/skills/protected/.nosync").touch()
+        (a / ".claude/CLAUDE.md").write_text("Confirm each time.")
+        (a / ".codex/AGENTS.md").write_text("Save automatically.")
+        fresh = installer.install_helper(home=a, skip_launchctl=True)
+        self.assertFalse(fresh["upgraded"])
+        report = self.review(a, "install_single")
+        self.assertEqual(report["protected_count"], 1)
+        self.assertEqual(len(report["skills"]), 1)
+        self.assertEqual(report["skills"][0]["status"], "compare")
+        self.assertEqual(len(report["skills"][0]["local_paths"]), 2)
+        self.assertEqual(report["rules"]["status"], "compare")
+        for private in ["print(", "Save automatically", "Sensitive file", "helper_token", str(a)]:
+            self.assertNotIn(private, json.dumps(report))
+        self.assertEqual((a / ".claude/CLAUDE.md").read_text(), "Confirm each time.")
+        self.assertTrue(installer.install_helper(home=a, skip_launchctl=True)["upgraded"])
+        (a / ".codex/skills/example/script.py").write_text("print('.claude')")
+        (a / ".codex/AGENTS.md").write_text("Confirm each time.")
+        clean = self.review(a, "install_single")
+        self.assertEqual(clean["skills"], [])
+        self.assertEqual(clean["rules"]["status"], "matched")
+
+    def test_setup_review_checks_files_not_just_device_ledger(self):
+        a, b = self.first, self.second
+        for name in ("unpublished", "download", "different"):
+            folder = a / ".claude/skills" / name
+            folder.mkdir()
+            (folder / "SKILL.md").write_text("From first computer")
+        (a / ".claude/CLAUDE.md").write_text("- Local rules")
+        self.check(self.connect(a, first=True))
+        uploads = self.review(a, "enable_cross_device")
+        self.assertTrue(uploads["rules"]["can_offer_upload"])
+        self.assertEqual(len(uploads["skills"]), 3)
+        self.assertTrue(all(row["can_offer_upload"] for row in uploads["skills"]))
+        for name in ("download", "different"):
+            self.check(helper.execute_action(home=a, repo=a / ".agent-sync/repo", action="push", kind="skill", item_id=name))
+        self.check(helper.execute_action(home=a, repo=a / ".agent-sync/repo", action="push", kind="rule", item_id="global-rules"))
+        (b / ".claude/skills/different").mkdir()
+        existing = b / ".claude/skills/different/SKILL.md"
+        existing.write_text("My own changes")
+        (b / ".claude/CLAUDE.md").write_text("- My preferences")
+        self.check(self.connect(b))
+        def refs():
+            return subprocess.check_output(["git", "show-ref"], cwd=self.bare)
+        before = refs()
+        joined = self.review(b, "join_second_device")
+        states = {row["name"]: row["status"] for row in joined["skills"]}
+        self.assertEqual(states, {"unpublished": "not_shared", "download": "available_to_pull", "different": "compare"})
+        self.assertEqual(joined["rules"]["status"], "compare")
+        self.assertEqual(existing.read_text(), "My own changes")
+        self.assertFalse((b / ".claude/skills/download").exists())
+        self.assertEqual(before, refs())
+
     def test_join_rename_and_bidirectional_sync(self):
         a, b = self.first, self.second
         skill = a / ".claude/skills/example/SKILL.md"
