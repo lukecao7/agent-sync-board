@@ -5,7 +5,7 @@
   <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
   <title>Agent Sync</title>
   <meta name="description" content="免费的本地 AI 工具同步看板：一眼对齐 Claude Code、Cursor、Codex、Antigravity、OpenClaw、Hermes 等客户端的 Skills、全局规则与定时任务。纯本地运行，敏感技能自动隔离。">
-  <link rel="icon" type="image/svg+xml" href="/favicon.svg?v=frequency-1">
+  <link rel="icon" type="image/svg+xml" sizes="any" href="/favicon.svg?v=frequency-2">
   <meta name="color-scheme" content="light dark">
   <script>
     // Set the first paint before the stylesheet loads, even if storage is disabled.
@@ -17,7 +17,7 @@
         : (window.matchMedia && window.matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light");
     })();
   </script>
-  <link rel="stylesheet" href="/styles.css?v=11">
+  <link rel="stylesheet" href="/styles.css?v=12">
 </head>
 <body>
   <svg width="0" height="0" aria-hidden="true" style="position:absolute"><defs>
@@ -115,7 +115,9 @@
   <header id="top">
     <div class="wrap bar">
       <a class="brand" href="/" aria-label="Agent Sync 首页">
-        <img class="logo sync" src="/favicon.svg" width="36" height="36" alt="">
+        <svg class="logo sync" viewBox="0 0 100 100" width="32" height="32" fill="currentColor" aria-hidden="true">
+          <path d="M4 44v31h11v-31ZM20 26v49h11v-49ZM36 7v68h11v-68ZM52 26v67h11v-67ZM68 7v67h11v-67ZM84 26v31h11v-31Z"/>
+        </svg>
         <span>Agent Sync</span>
       </a>
       <nav id="nav-strip" class="switch main-nav" aria-label="工作区" hidden></nav>

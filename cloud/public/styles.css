@@ -1487,10 +1487,6 @@ aside button:hover {
     font-size: 19px;
     gap: 7px;
   }
-  .brand img {
-    width: 32px;
-    height: 32px;
-  }
   .bar .switch button {
     padding: 0 12px;
   }
@@ -1975,10 +1971,6 @@ aside button:hover {
     gap: 5px;
     font-size: 16px;
   }
-  .brand img {
-    width: 28px;
-    height: 28px;
-  }
   .bar .round {
     width: 31px;
   }
@@ -2021,12 +2013,6 @@ aside button:hover {
 .brand .sync {
   width: 32px;
   height: 32px;
-}
-:root[data-theme="dark"] .brand .sync {
-  filter: brightness(0) invert(1);
-}
-:root[data-theme="light"] .brand .sync {
-  filter: brightness(0);
 }
 .devname {
   display: block;
