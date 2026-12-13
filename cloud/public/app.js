@@ -1,6 +1,6 @@
 (() => {
-  const APP_VERSION = "2.5.2";
-  const HELPER_RELEASE = "2.5.2";
+  const APP_VERSION = "2.5.3";
+  const HELPER_RELEASE = "2.5.3";
   const AGENT_EXAMPLES = "WorkBuddy、Antigravity、Codex 或 Claude Code";
   const params = new URLSearchParams(window.location.search);
   const initTab = params.get("tab");
@@ -1284,9 +1284,8 @@
   function renderSkillsExhibit(data) {
     const count = board.pending;
     const status = !board.items.length ? "暂未发现技能" : count ? count + " 项待同步" : "已全部同步";
-    const push = board.items.some((i) => i.canPush) && !(needsUpgrade(ui.helperVersion, "2.3.0") && hasLocalConflict())
-      ? '<button class="link push-all" data-sync-action="push" data-sync-kind="bundle" data-sync-id="all-local">全部上传至 GitHub</button>'
-      : "";
+    const canPushAll =
+      board.items.some((i) => i.canPush) && !(needsUpgrade(ui.helperVersion, "2.3.0") && hasLocalConflict());
     const orca = data.local_device?.meta?.orca_detected
       ? '<p class="guide-note">Orca 复用 Claude Code、Codex 或 OpenCode 的技能和规则目录。对齐对应工具后，Orca 会自动生效。</p>'
       : "";
@@ -1298,10 +1297,10 @@
        ${picker("category", "ListFilter", ui.category || "全部分类")}
        ${picker("sort", "ArrowUpDown", sorts[ui.skillSort])}
      </div>
-     <div id="matrix">${skillRows()}</div></section>${push}${orca}`
+     <div id="matrix">${skillRows(canPushAll)}</div></section>${orca}`
     );
   }
-  function skillRows() {
+  function skillRows(canPushAll = false) {
     const items = board.items.filter((i) =>
       ui.category === "待同步" ? Boolean(i.issue) : !ui.category || i.catLabel === ui.category,
     );
@@ -1351,9 +1350,17 @@
       })
       .join("");
     const toolWidth = count < 7 ? 106 : count === 7 ? 95 : 88;
+    const ghIndex = items[0].cells.findIndex((c) => c.id === "github");
+    const ghSplit = ghIndex >= 0 && items[0].cells[ghIndex].split ? "split" : "";
+    const beforeCols = 2 + (cat ? 1 : 0) + ghIndex;
+    const afterCols = count - ghIndex;
+    const bulkFoot =
+      canPushAll && ghIndex >= 0
+        ? `<tfoot><tr class="bulk-row"><td class="bulk-spacer" colspan="${beforeCols}"></td><td class="status ${ghSplit} bulk-cell"><button type="button" class="link push-all" data-sync-action="push" data-sync-kind="bundle" data-sync-id="all-local" title="全部上传至 GitHub">全部上传</button></td><td class="end bulk-end"${afterCols > 1 ? ` colspan="${afterCols}"` : ""}></td></tr></tfoot>`
+        : "";
     return `<table class="matrix ${dense ? "multi" : ""}" style="--tool-width:${toolWidth}px;--min:${dense ? 395 + count * toolWidth : 330 + count * 100}px" aria-label="技能同步状态">
       ${dense ? `<colgroup><col><col class="version-col"><col span="${count}" class="app-col"><col class="end-col"></colgroup>` : ""}
-      <thead>${tier}<tr class="${single ? "tier-single" : "tier-multi"}"><th class="first" scope="col">技能名称</th>${cat ? '<th class="cat">分类</th>' : ""}<th class="ver">最新版本</th>${headers}<th class="end"></th></tr></thead><tbody>${rows}</tbody></table>`;
+      <thead>${tier}<tr class="${single ? "tier-single" : "tier-multi"}"><th class="first" scope="col">技能名称</th>${cat ? '<th class="cat">分类</th>' : ""}<th class="ver">最新版本</th>${headers}<th class="end"></th></tr></thead><tbody>${rows}</tbody>${bulkFoot}</table>`;
   }
 
   function rulesDiffer() {

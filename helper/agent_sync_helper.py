@@ -42,7 +42,7 @@ import time
 from typing import Any
 from urllib.parse import parse_qs, urlparse
 
-HELPER_VERSION = "2.5.2"
+HELPER_VERSION = "2.5.3"
 DEFAULT_PORT = 4392
 WATCH_INTERVAL_SECONDS = 300
 SYNC_COOLDOWN_SECONDS = 8.0
@@ -366,6 +366,8 @@ _TRANSIENT_NETWORK_MARKERS = (
     "connection closed",
     "broken pipe",
     "remote end hung up",
+    "unexpected disconnect",
+    "rpc failed",
     "tls handshake",
     "ssl_error_syscall",
     "ssl connect error",
@@ -438,8 +440,8 @@ def _log_cmd_failure(
         cmd_label = " ".join(args[:4])
         cmd_label = scrub_home_path(cmd_label, Path.home())
         err_lines = [line.strip() for line in (result.stderr or "").splitlines() if line.strip()]
-        picked = next((line for line in err_lines if not line.startswith("To ")), err_lines[0] if err_lines else "")
-        err_line = picked[:240]
+        picked = [line for line in err_lines if not line.startswith("To ")] or err_lines
+        err_line = " | ".join(picked[:3])[:360]
         err_line = scrub_home_path(err_line, Path.home())
         err_line = re.sub(r"\bgh[opsu]_[A-Za-z0-9_]+\b", "gh***", err_line)
         print(
@@ -462,10 +464,16 @@ def run_cmd(args: list[str], cwd: Path | None = None, timeout: float = 25.0, *, 
         except ValueError:
             cfg_n = 0
         existing_keys = {env.get(f"GIT_CONFIG_KEY_{i}", "").lower() for i in range(cfg_n)}
-        if "http.version" not in existing_keys:
-            env["GIT_CONFIG_COUNT"] = str(cfg_n + 1)
-            env[f"GIT_CONFIG_KEY_{cfg_n}"] = "http.version"
-            env[f"GIT_CONFIG_VALUE_{cfg_n}"] = "HTTP/1.1"
+        for cfg_key, cfg_val in (
+            ("http.version", "HTTP/1.1"),
+            # Avoid Apple Git / libcurl chunked send-pack truncation on packs > 1 MiB.
+            ("http.postBuffer", "157286400"),
+        ):
+            if cfg_key.lower() not in existing_keys:
+                env[f"GIT_CONFIG_KEY_{cfg_n}"] = cfg_key
+                env[f"GIT_CONFIG_VALUE_{cfg_n}"] = cfg_val
+                cfg_n += 1
+        env["GIT_CONFIG_COUNT"] = str(cfg_n)
     extra_paths = [
         str(Path.home() / ".local/bin"),
         "/opt/homebrew/bin",
@@ -3496,7 +3504,7 @@ def execute_action(
                 commit = git("-c", "user.name=Agent Sync", "-c", "user.email=agent-sync@users.noreply.github.com",
                              "commit-tree", new_tree, "-p", revision, "-m", commit_msg)
                 _checked(["git", "push", "origin", f"{commit}:refs/heads/main"],
-                         "推送失败，仓库可能已更新。请刷新并检查权限后重试。", repo, retry_network=True)
+                         "推送失败，仓库可能已更新。请刷新并检查权限后重试。", repo, retry_network=True, timeout=90.0)
             head_sha = commit[:7]
     except TransientNetworkError as exc:
         return {"ok": False, "status": HTTPStatus.BAD_GATEWAY, "error": str(exc)}
@@ -3639,11 +3647,12 @@ def _checked(
     *,
     index: Path | None = None,
     retry_network: bool = False,
+    timeout: float = 30.0,
 ) -> str:
     if retry_network:
-        result = _run_network_cmd(args, cwd=cwd, timeout=30, git_index=index)
+        result = _run_network_cmd(args, cwd=cwd, timeout=timeout, git_index=index)
     else:
-        result = run_cmd(args, cwd=cwd, timeout=30, git_index=index)
+        result = run_cmd(args, cwd=cwd, timeout=timeout, git_index=index)
         if result.returncode:
             _log_cmd_failure(args, result)
     if result.returncode:

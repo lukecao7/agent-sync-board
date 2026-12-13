@@ -32,6 +32,7 @@ class Connections(unittest.TestCase):
         self.private = True
         self.fail = ""
         original = helper.run_cmd
+        self._real_run_cmd = original
 
         def stub(args, cwd=None, **kwargs):
             def result(out="", error=""):
@@ -463,3 +464,11 @@ class Connections(unittest.TestCase):
                 patch.object(helper, "run_cmd", side_effect=flaky_push_stub):
             self.check(helper.publish_snapshot_to_ledger(home=a, force=True))
             self.assertEqual(push_calls["n"], 2)
+
+    def test_run_cmd_sets_git_http_resilience_defaults(self):
+        ver = self._real_run_cmd(["git", "config", "--get", "http.version"])
+        buf = self._real_run_cmd(["git", "config", "--get", "http.postBuffer"])
+        self.assertEqual(ver.returncode, 0)
+        self.assertEqual(ver.stdout.strip(), "HTTP/1.1")
+        self.assertEqual(buf.returncode, 0)
+        self.assertEqual(buf.stdout.strip(), "157286400")
