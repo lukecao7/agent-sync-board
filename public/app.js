@@ -127,8 +127,6 @@
   let popupAnchor;
   const svg = (name, size = 18) =>
     `<svg aria-hidden="true" class="i" width="${size}" height="${size}" viewBox="0 0 24 24"><use href="#i-${name}"/></svg>`;
-  const SVG_SUN = svg("Sun", 19);
-  const SVG_MOON = svg("Moon", 19);
   function logo(id) {
     if (!Object.hasOwn(APP_DISPLAY, id) && id !== "github")
       return svg(id === "macos" ? "Laptop" : "SquareTerminal", 19);
@@ -212,19 +210,22 @@
   }
 
   const browserTheme = window.matchMedia?.("(prefers-color-scheme: dark)");
-  const themeNames = { auto: "跟随系统", light: "浅色", dark: "深色" };
+  const themes = {
+    auto: { label: "跟随系统", icon: "Appearance" },
+    light: { label: "浅色", icon: "Sun" },
+    dark: { label: "深色", icon: "Moon" },
+  };
   function readThemeMode() {
     const value = readStorage(LS_THEME_KEY);
     return value === "light" || value === "dark" ? value : "auto";
   }
   let themeMode = readThemeMode();
-  function applyTheme(temporary) {
-    const theme = temporary || (themeMode === "auto" ? (browserTheme?.matches ? "dark" : "light") : themeMode);
-    document.documentElement.dataset.theme = theme;
-    elBtnTheme.innerHTML = theme === "dark" ? SVG_SUN : SVG_MOON;
-    const label = (themeMode === "auto" ? "临时切换至" : "切换至") + (theme === "dark" ? "浅色模式" : "深色模式");
-    elBtnTheme.setAttribute("aria-label", label);
-    elBtnTheme.title = label;
+  function applyTheme() {
+    document.documentElement.dataset.theme = themeMode === "auto" ? (browserTheme?.matches ? "dark" : "light") : themeMode;
+    const { icon, label } = themes[themeMode];
+    elBtnTheme.innerHTML = svg(icon, 20);
+    elBtnTheme.title = "外观 · " + label;
+    elBtnTheme.setAttribute("aria-description", label);
   }
   function chooseTheme(mode) {
     themeMode = mode;
@@ -236,11 +237,6 @@
     if (themeMode === "auto") applyTheme();
   }
   applyTheme();
-  elBtnTheme.addEventListener("click", () => {
-    const next = document.documentElement.dataset.theme === "dark" ? "light" : "dark";
-    if (themeMode === "auto") applyTheme(next);
-    else chooseTheme(next);
-  });
   if (browserTheme?.addEventListener) browserTheme.addEventListener("change", followBrowser);
   else browserTheme?.addListener?.(followBrowser);
   window.addEventListener("storage", (e) => {
@@ -1060,7 +1056,8 @@
         : ui.viewMode === "byo_github"
           ? command("logout", "退出远程查看", "link")
           : command("remote", "远程只读查看", "link");
-    return `<footer class="foot"><span>${svg("ShieldCheck", 16)}${esc(source)}</span>${link}</footer>`;
+    const lock = ui.state.auth_enabled && ui.viewMode !== "byo_github" ? command("logout", "锁定页面", "link") : "";
+    return `<footer class="foot"><span>${svg("ShieldCheck", 16)}${esc(source)}</span>${link}${lock}</footer>`;
   }
   function openCompatibility() {
     const apps = Object.entries(APP_DISPLAY).sort((a, b) => a[1].localeCompare(b[1], "en"));
@@ -2193,32 +2190,14 @@
         task ? g.device === getActiveTaskDevice(ui.state) : here(g),
       ]);
       if (!task && ui.helperConnected) choices.push(["cross", "Plus", "添加电脑"]);
+      if (!task && ui.helperConnected && ui.state.github_enabled) choices.push(["remote", "Globe", "远程只读查看"]);
       return choices;
     }
     if (key === "appearance")
-      return [
-        ["auto", "Monitor"],
-        ["light", "Sun"],
-        ["dark", "Moon"],
-      ].map(([mode, icon]) => ["theme-" + mode, icon, themeNames[mode], themeMode === mode]);
-    const menu = [
-      [
-        "appearance",
-        themeMode === "auto" ? "Monitor" : themeMode === "dark" ? "Moon" : "Sun",
-        "外观 · " + themeNames[themeMode],
-      ],
-      ...(guide
-        ? [
-            ["install", "Download", "安装指南"],
-            ["compat", "Layers", "兼容工具"],
-          ]
-        : []),
-      ...(!ui.helperConnected || ui.state?.github_enabled ? [["remote", "Globe", "远程只读查看"]] : []),
-      ["feedback", "MessageSquare", "反馈问题"],
-    ];
-    if (ui.state && (ui.viewMode === "byo_github" || ui.state.auth_enabled))
-      menu.push(["logout", "Lock", ui.viewMode === "byo_github" ? "退出远程查看" : "锁定页面"]);
-    return menu;
+      return Object.entries(themes).map(([mode, { icon, label }]) => [
+        "theme-" + mode, icon, label, themeMode === mode,
+      ]);
+    return [];
   }
   async function logout() {
     if (ui.viewMode === "byo_github") {
@@ -2258,10 +2237,9 @@
         return openCrossDeviceModal("computer");
       case "feedback":
         return openFeedbackModal();
-      case "appearance":
-        return openMenu(document.getElementById("btn-more"), optionsFor("appearance"));
       case "theme":
-        return chooseTheme(id);
+        chooseTheme(id);
+        return elBtnTheme.focus({ preventScroll: true });
       case "logout":
         return logout();
       case "refresh":
@@ -2296,7 +2274,6 @@
   }
   elBtnOpenBoard.onclick = () => location.assign(isLocalHostOrigin ? "/" : "/board");
   elBtnHelperStatus.dataset.menu = "devices";
-  document.getElementById("btn-more").dataset.menu = "more";
   document.getElementById("btn-close-modal").onclick = closeModal;
   elModal.addEventListener("cancel", (e) => {
     e.preventDefault();

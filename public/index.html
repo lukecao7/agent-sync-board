@@ -17,7 +17,7 @@
         : (window.matchMedia && window.matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light");
     })();
   </script>
-  <link rel="stylesheet" href="/styles.css?v=12">
+  <link rel="stylesheet" href="/styles.css?v=13">
 </head>
 <body>
   <svg width="0" height="0" aria-hidden="true" style="position:absolute"><defs>
@@ -59,7 +59,7 @@
 <symbol id="i-Pencil" viewBox="0 0 24 24"><path d="m15.5 5.5 3 3M3 21l4.3-.9L20.5 6.9a2.4 2.4 0 0 0-3.4-3.4L3.9 16.7Z"/></symbol>
 <symbol id="i-Sun" viewBox="0 0 24 24"><circle cx="12" cy="12" r="4"/><path d="M12 2v2"/><path d="M12 20v2"/><path d="m4.93 4.93 1.41 1.41"/><path d="m17.66 17.66 1.41 1.41"/><path d="M2 12h2"/><path d="M20 12h2"/><path d="m6.34 17.66-1.41 1.41"/><path d="m19.07 4.93-1.41 1.41"/></symbol>
 <symbol id="i-Moon" viewBox="0 0 24 24"><path d="M20.985 12.486a9 9 0 1 1-9.473-9.472c.405-.022.617.46.402.803a6 6 0 0 0 8.268 8.268c.344-.215.825-.004.803.401"/></symbol>
-<symbol id="i-Ellipsis" viewBox="0 0 24 24"><circle cx="12" cy="12" r="1"/><circle cx="19" cy="12" r="1"/><circle cx="5" cy="12" r="1"/></symbol>
+<symbol id="i-Appearance" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path fill="currentColor" stroke="none" d="M12 3a9 9 0 0 1 0 18Z"/></symbol>
 <symbol id="i-ChevronDown" viewBox="0 0 24 24"><path d="m6 9 6 6 6-6"/></symbol>
 <symbol id="i-ChevronRight" viewBox="0 0 24 24"><path d="m9 18 6-6-6-6"/></symbol>
 <symbol id="i-ChevronsUpDown" viewBox="0 0 24 24"><path d="m7 15 5 5 5-5"/><path d="m7 9 5-5 5 5"/></symbol>
@@ -125,9 +125,9 @@
         <button id="btn-open-board" class="link tour" type="button" hidden>我的看板</button>
         <button id="btn-helper-status" class="dev" type="button" aria-haspopup="true" title="设备与连接" hidden></button>
         <span class="divider"></span>
-        <button id="btn-theme" class="round appearance" type="button" aria-label="切换深浅色模式"></button>
-        <button id="btn-more" class="round more" type="button" aria-label="更多选项" aria-haspopup="true">
-          <svg class="i" width="21" height="21" aria-hidden="true"><use href="#i-Ellipsis"/></svg>
+        <button id="btn-theme" class="round" type="button" data-menu="appearance" aria-label="外观" aria-haspopup="true" aria-expanded="false"></button>
+        <button id="btn-feedback" class="round" type="button" data-action="feedback" aria-label="反馈" title="反馈" aria-haspopup="dialog">
+          <svg class="i" width="19" height="19" aria-hidden="true"><use href="#i-MessageSquare"/></svg>
         </button>
       </div>
     </div>
@@ -143,7 +143,7 @@
     </div>
     <div id="modal-body" class="sheet-body"></div>
   </dialog>
-  <script src="/app.js?v=12"></script>
+  <script src="/app.js?v=13"></script>
   <!--
 LobeHub · @lobehub/icons-static-svg 1.107.0
 MIT License
