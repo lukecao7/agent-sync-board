@@ -107,27 +107,57 @@ class TestAgentSyncV1(unittest.TestCase):
             home = Path(tmp)
             body = "- Keep changes small.\n- Check the result."
             full = "# Preferences\n\n" + body
-            dedicated = full + "\n\n# Tool settings\n- Local shortcut."
+            stale_extra = full + "\n\n# 说人话\n- Stale duplicate section."
             marker = (f"{helper.LEGACY_RULE_MARKER_START}\n## 全局协作偏好\n{body}\n"
                       f"{helper.LEGACY_RULE_MARKER_END}\nPrivate memory")
             self._write(home / ".codex/AGENTS.md", full)
             self._write(home / ".workbuddy/MEMORY.md", marker)
             (home / ".agents").mkdir()
-            self._write(home / ".gemini/GEMINI.md", dedicated)
+            self._write(home / ".gemini/GEMINI.md", stale_extra)
+
+            # Pure system-level rule files (GEMINI.md) with extra unmanaged sections MUST be flagged drifted!
             snap = helper.collect_device_snapshot(home=home)
-            self.assertTrue(snap["rules"]["all_installed_targets_synced"])
+            self.assertFalse(snap["rules"]["all_installed_targets_synced"])
+            clients_map = {c["id"]: c["rules_status"] for c in snap["clients"]}
+            self.assertEqual(clients_map["antigravity"], "drifted")
+            self.assertEqual(clients_map["workbuddy"], "synced")
+
             opts = dict(home=home, repo=None, action="align_local", kind="rule", item_id="global-rules")
-            self.assertEqual(helper.preview_action_plan(**opts)["files"], [])
-            self.assertTrue(helper.is_rule_target_synced(marker, full))
+            plan = helper.preview_action_plan(**opts)
+            self.assertTrue(plan["review"] and plan["read_only_plan"] and plan["can_manual_merge"])
+            self.assertIn("Stale duplicate section.", json.dumps(plan, ensure_ascii=False))
+            self.assertNotIn("Private memory", json.dumps(plan, ensure_ascii=False))
+            self.assertFalse(helper.execute_action(**opts)["ok"])
+
+            # Pure rule vs mixed memory semantics
+            self.assertTrue(helper.is_rule_target_synced(marker, full, mixed_content=True))
+            self.assertFalse(helper.is_rule_target_synced(marker, full, mixed_content=False))
+            self.assertFalse(helper.is_rule_target_synced(stale_extra, full, mixed_content=False))
             self.assertFalse(helper.is_rule_target_synced(full + "\n- Additional rule", body))
             self.assertFalse(helper.is_rule_target_synced(full + " Changed.", body))
-            self.assertFalse(helper.is_rule_target_synced(helper.build_synced_rule_content("", dedicated), body))
-            self._write(home / ".codex/AGENTS.md", full + "\n- Confirm changes first.")
-            plan = helper.preview_action_plan(**opts)
-            self.assertTrue(plan["review"] and plan["read_only_plan"])
-            self.assertNotIn("Private memory", json.dumps(plan))
-            self.assertFalse(helper.execute_action(**opts)["ok"])
-            self.assertEqual((home / ".workbuddy/MEMORY.md").read_text(), marker)
+            self.assertFalse(helper.is_rule_target_synced(helper.build_synced_rule_content("", stale_extra), body))
+
+            # Explicit manual merge resolves pure rule files cleanly and preserves WorkBuddy private memory!
+            merged = full + "\n- Confirm changes first."
+            merge_res = helper.execute_action(
+                home=home,
+                repo=None,
+                action="merge_rules",
+                kind="rule",
+                item_id="global-rules",
+                merged_content=merged,
+            )
+            self.assertTrue(merge_res["ok"], merge_res)
+            self.assertEqual((home / ".codex/AGENTS.md").read_text(encoding="utf-8").strip(), merged)
+            self.assertEqual((home / ".gemini/GEMINI.md").read_text(encoding="utf-8").strip(), merged)
+            self.assertNotIn("Stale duplicate section", (home / ".gemini/GEMINI.md").read_text(encoding="utf-8"))
+            wb_after = (home / ".workbuddy/MEMORY.md").read_text(encoding="utf-8")
+            self.assertIn("Private memory", wb_after)
+            self.assertIn("Confirm changes first.", wb_after)
+
+            snap_after = helper.collect_device_snapshot(home=home)
+            self.assertTrue(snap_after["rules"]["all_installed_targets_synced"])
+            self.assertEqual(helper.preview_action_plan(**opts)["files"], [])
 
     def test_different_skill_attachments_require_review_before_sync(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

@@ -42,7 +42,7 @@ import time
 from typing import Any
 from urllib.parse import parse_qs, urlparse
 
-HELPER_VERSION = "2.4.0"
+HELPER_VERSION = "2.5.0"
 DEFAULT_PORT = 4392
 WATCH_INTERVAL_SECONDS = 300
 SYNC_COOLDOWN_SECONDS = 8.0
@@ -841,8 +841,19 @@ def classify_skill_sensitivity(
 # ---------------------------------------------------------------------------
 
 
-def extract_synced_rule_body(text: str) -> str:
-    """Strip outer sync markers if present, returning clean rule body."""
+def _split_cursor_frontmatter(text: str) -> tuple[str, str]:
+    """Split leading YAML frontmatter (`--- ... ---`) from a Cursor .mdc rule file."""
+    norm = text.lstrip("\ufeff")
+    if not norm.startswith("---\n") and not norm.startswith("---\r\n"):
+        return ("", text)
+    m = re.match(r"^---\r?\n.*?\r?\n---(?:\r?\n|$)", norm, flags=re.S)
+    if not m:
+        return ("", text)
+    return (m.group(0).strip(), norm[m.end() :])
+
+
+def _extract_rule_marker_parts(text: str) -> tuple[bool, str, str, str]:
+    """Return (has_markers, before_text, inner_body, after_text)."""
     for start_m, end_m in (
         (RULE_MARKER_START, RULE_MARKER_END),
         (LEGACY_RULE_MARKER_START, LEGACY_RULE_MARKER_END),
@@ -851,24 +862,48 @@ def extract_synced_rule_body(text: str) -> str:
         e = text.find(end_m)
         if s != -1 and e != -1 and e > s:
             inner = text[s + len(start_m) : e].strip()
-            # Drop optional auto-generated heading line
             lines = inner.splitlines()
             if lines and lines[0].startswith("## 全局协作"):
                 inner = "\n".join(lines[1:]).strip()
-            return inner
-    return text.strip()
+            return (True, text[:s].strip(), inner, text[e + len(end_m) :].strip())
+    return (False, "", text.strip(), "")
 
 
-def build_synced_rule_content(existing: str, canonical_rules: str, fmt: str = "markdown_block") -> str:
-    """Inject canonical rules inside marker blocks while preserving all client-specific content."""
+def is_mixed_rule_adapter(adapter: dict[str, Any]) -> bool:
+    return any(rt.get("mixed_content") for rt in adapter.get("rule_targets") or [])
+
+
+def extract_synced_rule_body(text: str) -> str:
+    """Strip outer sync markers if present, returning clean rule body."""
+    _, _, inner, _ = _extract_rule_marker_parts(text)
+    return inner
+
+
+def build_synced_rule_content(
+    existing: str,
+    canonical_rules: str,
+    fmt: str = "markdown_block",
+    *,
+    mixed_content: bool = False,
+) -> str:
+    """Build synced rule file content.
+
+    - Pure system-level rule files (`mixed_content=False`, e.g., AGENTS.md / GEMINI.md / CLAUDE.md):
+      fully managed as the canonical global rules (no stale appended copies or duplicate sections).
+    - Mixed memory/persona files (`mixed_content=True`, e.g., WorkBuddy MEMORY.md / Hermes SOUL.md):
+      update only inside explicit sync markers, preserving private memory and persona outside.
+    """
     body = canonical_rules.strip()
     synced_block = f"{RULE_MARKER_START}\n{body}\n{RULE_MARKER_END}"
 
     if fmt == "cursor_mdc":
-        header = "---\ndescription: Global collaboration rules synced by Agent Sync\nalwaysApply: true\n---\n\n"
-        if not existing.strip():
-            return header + synced_block + "\n"
-        # Replace existing marker block if present, preserving any custom frontmatter/notes
+        default_header = "---\ndescription: Global collaboration rules synced by Agent Sync\nalwaysApply: true\n---"
+        fm, rest = _split_cursor_frontmatter(existing)
+        header = fm or default_header
+        if not mixed_content:
+            return header.rstrip() + "\n\n" + synced_block + "\n"
+        if not rest.strip():
+            return header.rstrip() + "\n\n" + synced_block + "\n"
         for start_m, end_m in ((RULE_MARKER_START, RULE_MARKER_END), (LEGACY_RULE_MARKER_START, LEGACY_RULE_MARKER_END)):
             s = existing.find(start_m)
             e = existing.find(end_m)
@@ -879,7 +914,10 @@ def build_synced_rule_content(existing: str, canonical_rules: str, fmt: str = "m
                 return "\n\n".join(parts).rstrip() + "\n"
         return existing.rstrip() + "\n\n" + synced_block + "\n"
 
-    # Standard markdown_block: preserve client-specific sections outside markers
+    if not mixed_content:
+        return body + "\n"
+
+    # Mixed content file: preserve personal memory/persona outside markers
     if not existing.strip():
         return synced_block + "\n"
 
@@ -892,17 +930,40 @@ def build_synced_rule_content(existing: str, canonical_rules: str, fmt: str = "m
             parts = [p for p in (before, synced_block, after) if p]
             return "\n\n".join(parts).rstrip() + "\n"
 
-    if is_rule_target_synced(existing, body):
-        return existing.rstrip() + "\n"
-
     return existing.rstrip() + "\n\n" + synced_block + "\n"
 
 
-def is_rule_target_synced(existing: str, canonical_rules: str) -> bool:
-    """Compare complete shared blocks. A standalone file may have its own H1 wrapper."""
-    body = extract_synced_rule_body(existing)
+def is_rule_target_synced(
+    existing: str,
+    canonical_rules: str,
+    *,
+    mixed_content: bool = False,
+    fmt: str = "markdown_block",
+) -> bool:
+    """Check whether a target rule file matches canonical rules.
+
+    Pure rule files (`mixed_content=False`) must match the entire document (allowing an optional
+    single H1 wrapper or Cursor YAML frontmatter), so any extra unmanaged system prompt section
+    (such as a stale appended `# 说人话`) is flagged as drifted instead of silently ignored.
+    Mixed memory/persona files (`mixed_content=True`) compare only the explicit sync marker block.
+    """
     shared = canonical_rules.strip()
-    if not body or not shared:
+    if not existing.strip() or not shared:
+        return False
+    has_markers, before_m, inner_m, after_m = _extract_rule_marker_parts(existing)
+    if mixed_content:
+        if not has_markers:
+            return False
+        body = inner_m
+    else:
+        if has_markers:
+            before_rest = _split_cursor_frontmatter(before_m)[1].strip() if fmt == "cursor_mdc" else before_m
+            if before_rest or after_m:
+                return False
+            body = inner_m
+        else:
+            body = _split_cursor_frontmatter(existing)[1].strip() if fmt == "cursor_mdc" else existing.strip()
+    if not body:
         return False
     if body.startswith("# ") != shared.startswith("# "):
         if body.startswith("# "):
@@ -911,22 +972,22 @@ def is_rule_target_synced(existing: str, canonical_rules: str) -> bool:
             shared = shared.partition("\n")[2].strip()
     if not shared:
         return False
-    if body == shared:
-        return True
-    # An appended top-level section outside the common text can be tool-specific.
-    # Inside explicit sync markers every line belongs to the shared block.
-    return (RULE_MARKER_START not in existing and LEGACY_RULE_MARKER_START not in existing
-            and body.startswith(shared + "\n\n# "))
+    return body == shared
 
 
-def shared_rule_text(adapter: dict[str, Any], text: str) -> str:
-    """Never use raw persona or memory files as shared rules."""
-    if RULE_MARKER_START in text or LEGACY_RULE_MARKER_START in text:
-        body = extract_synced_rule_body(text)
-        return body if body != text.strip() else ""
-    if any(rt.get("mixed_content") for rt in adapter.get("rule_targets", [])):
-        return ""
-    return text.strip()
+def shared_rule_text(adapter: dict[str, Any], text: str, *, fmt: str = "markdown_block") -> str:
+    """Extract the managed rule text from a client file; never expose raw persona or memory files."""
+    mixed = is_mixed_rule_adapter(adapter)
+    has_markers, before_m, inner_m, after_m = _extract_rule_marker_parts(text)
+    if mixed:
+        return inner_m if has_markers else ""
+    if has_markers:
+        before_rest = _split_cursor_frontmatter(before_m)[1].strip() if fmt == "cursor_mdc" else before_m
+        if not before_rest and not after_m:
+            return inner_m
+        # Pure rule file with extra unmanaged content outside markers: return full text so diff catches it
+        return _split_cursor_frontmatter(text)[1].strip() if fmt == "cursor_mdc" else text.strip()
+    return _split_cursor_frontmatter(text)[1].strip() if fmt == "cursor_mdc" else text.strip()
 
 
 def parse_global_rule_digest(md: str) -> list[dict[str, Any]]:
@@ -1482,11 +1543,11 @@ def resolve_canonical_rules(home: Path, cfg: dict[str, Any], adapters: list[dict
     for adapter in adapters:
         if not is_adapter_installed(home, adapter):
             continue
-        for path, _ in discover_client_rule_paths(home, adapter):
+        for path, fmt in discover_client_rule_paths(home, adapter):
             if not path.is_file():
                 continue
             text = path.read_text(encoding="utf-8", errors="replace")
-            body = shared_rule_text(adapter, text)
+            body = shared_rule_text(adapter, text, fmt=fmt)
             if body:
                 marked = RULE_MARKER_START in text or LEGACY_RULE_MARKER_START in text
                 candidates.append((marked, path.stat().st_mtime, path, body))
@@ -1703,13 +1764,14 @@ def collect_device_snapshot(
         all_ok = True
         drifted = False
         latest_t_mtime = None
-        for rpath, _ in rpaths:
+        mixed = is_mixed_rule_adapter(adapter)
+        for rpath, fmt in rpaths:
             if rpath.is_file() and rpath.stat().st_size > 0:
                 existing = rpath.read_text(encoding="utf-8", errors="replace")
-                if not shared_rule_text(adapter, existing):
+                if not shared_rule_text(adapter, existing, fmt=fmt):
                     all_ok = False
                     continue
-                ok = is_rule_target_synced(existing, canon_text)
+                ok = is_rule_target_synced(existing, canon_text, mixed_content=mixed, fmt=fmt)
                 mt = ts_to_iso(rpath.stat().st_mtime)
                 if mt and (not latest_t_mtime or mt > latest_t_mtime):
                     latest_t_mtime = mt
@@ -2168,7 +2230,7 @@ def get_item_detail(kind: str, item_id: str, *, home: Path | None = None, repo_d
             }
         return {
             "title": "全局协作规则",
-            "subtitle": f"基准源：{scrub_home_path(str(cpath), home_path)}（同步时保留各工具独有内容）",
+            "subtitle": f"基准源：{scrub_home_path(str(cpath), home_path)}（纯规则文件全量同步，记忆文件仅更新标记块）",
             "updated_at": cmtime,
             "markdown": ctext,
             "files": [scrub_home_path(str(cpath), home_path)],
@@ -2286,21 +2348,77 @@ def review_local_conflicts(home: Path, cfg: dict[str, Any], adapters: list[dict[
             return None
         paths = [source]
         different = False
+        rule_versions: list[dict[str, Any]] = []
+        target_files: list[str] = []
+        seen_client_paths: set[Path] = set()
+        canonical_norm = canonical.strip()
         for adapter in adapters:
             if not is_adapter_installed(home, adapter):
                 continue
-            for path, _ in discover_client_rule_paths(home, adapter):
-                if not path.is_file() or path in paths:
+            mixed = is_mixed_rule_adapter(adapter)
+            for path, fmt in discover_client_rule_paths(home, adapter):
+                scrubbed = scrub_home_path(str(path), home)
+                target_files.append(f"{adapter['name']}: {scrubbed}" + ("（仅同步标记块）" if mixed else ""))
+                if not path.is_file() or path in seen_client_paths:
                     continue
+                seen_client_paths.add(path)
                 raw = path.read_text(encoding="utf-8", errors="replace")
-                if shared_rule_text(adapter, raw):
+                shared = shared_rule_text(adapter, raw, fmt=fmt)
+                if not shared:
+                    continue
+                if path not in paths:
                     paths.append(path)
-                    different |= not is_rule_target_synced(raw, canonical)
+                synced = is_rule_target_synced(raw, canonical, mixed_content=mixed, fmt=fmt)
+                different |= not synced
+                diff_lines = (
+                    []
+                    if synced
+                    else list(
+                        difflib.unified_diff(
+                            canonical_norm.splitlines(),
+                            shared.splitlines(),
+                            fromfile="当前基准规则",
+                            tofile=f"{adapter['name']} ({scrubbed})",
+                            lineterm="",
+                            n=3,
+                        )
+                    )
+                )
+                rule_versions.append(
+                    {
+                        "client_id": adapter["id"],
+                        "client_name": adapter["name"],
+                        "path": scrubbed,
+                        "mixed_content": mixed,
+                        "status": "synced" if synced else "drifted",
+                        "is_canonical": path == source,
+                        "mtime": ts_to_iso(path.stat().st_mtime),
+                        "content": shared,
+                        "diff_from_canonical": diff_lines,
+                    }
+                )
         if not different:
             return None
-        title = "全局规则整合建议"
-        summary = ("建议合并各工具都能用的约定，专属设置留在原工具。"
-                   "让 Agent 给出一份草案，只列出互相矛盾、需要你决定的条款。")
+        title = "全局规则存在差异，请先核对并手动合并"
+        summary = (
+            "系统级规则文件之间存在不一致或未同步段落，现有文件均已原样保留。"
+            "可在下方对比差异并手动合并为统一版本，保存前会自动备份原文件。"
+        )
+        return {
+            "read_only_plan": True,
+            "review": True,
+            "can_manual_merge": True,
+            "kind": kind,
+            "id": item_id,
+            "title": title,
+            "summary": summary,
+            "target": "需手动确认合并",
+            "files": [scrub_home_path(str(path), home) for path in paths],
+            "target_files": target_files,
+            "canonical_path": scrub_home_path(str(source), home),
+            "canonical_content": canonical_norm,
+            "rule_versions": rule_versions,
+        }
     else:
         return None
     return {"read_only_plan": True, "review": True, "kind": kind, "id": item_id,
@@ -2696,12 +2814,13 @@ def preview_action_plan(
                     continue
                 if target_client and adapter["id"] != target_client:
                     continue
+                mixed = is_mixed_rule_adapter(adapter)
                 for rpath, fmt in discover_client_rule_paths(home, adapter):
                     existing = rpath.read_text(encoding="utf-8", errors="replace") if rpath.is_file() else ""
-                    if is_rule_target_synced(existing, ctext):
+                    if is_rule_target_synced(existing, ctext, mixed_content=mixed, fmt=fmt):
                         continue
-                    desired = build_synced_rule_content(existing, ctext, fmt=fmt)
-                    target_files.append(f"{adapter['name']}: {scrub_home_path(str(rpath), home)}")
+                    desired = build_synced_rule_content(existing, ctext, fmt=fmt, mixed_content=mixed)
+                    target_files.append(f"{adapter['name']}: {scrub_home_path(str(rpath), home)}" + ("（仅同步标记块）" if mixed else ""))
                     if not diff_preview:
                         diff_preview = build_short_diff(existing, desired, rpath.name, max_lines=32)
             if not target_files:
@@ -2722,15 +2841,15 @@ def preview_action_plan(
                 "kind": "rule",
                 "id": "global-rules",
                 "target_client": target_client,
-                "title": "本机无损对齐「全局协作规则」",
+                "title": "本机对齐「全局协作规则」",
                 "target": f"{len(target_files)} 个 AI 工具规则文件",
-                "action_label": "确认无损对齐",
-                "summary": "使用独立标记块同步公共规则，自动保留各工具原有个人记忆与专属设定，写入前自动备份。",
+                "action_label": "确认本机对齐",
+                "summary": "纯规则文件按统一规则全量对齐；WorkBuddy 等记忆文件仅更新同步标记块并保留私人记忆，写入前自动备份。",
                 "files": target_files,
                 "diff_preview": diff_preview,
                 "steps": [
                     "先在 ~/.agent-sync/backups/ 备份原有规则文件",
-                    "仅更新标记块内的公共协作规则，完整保留各工具独有内容",
+                    "纯规则文件写入统一规则，记忆文件仅更新同步标记块",
                     "刷新看板核对所有工具状态",
                 ],
                 "read_only_plan": False,
@@ -2946,9 +3065,55 @@ def execute_action(
     item_id: str,
     target_client: str | None = None,
     expected_revision: str | None = None,
+    merged_content: str | None = None,
 ) -> dict[str, Any]:
     cfg = load_config(home)
     adapters = get_all_adapters(cfg)
+
+    if action == "merge_rules" and kind == "rule" and item_id == "global-rules":
+        if not isinstance(merged_content, str) or not merged_content.strip():
+            return {"ok": False, "status": HTTPStatus.BAD_REQUEST, "error": "合并后的全局规则内容不能为空。"}
+        if len(merged_content.encode("utf-8")) > 200_000:
+            return {"ok": False, "status": HTTPStatus.BAD_REQUEST, "error": "全局规则内容过长（上限 200 KB）。"}
+        final_text = merged_content.strip() + "\n"
+        backup_root = agent_sync_dir(home) / "backups" / f"{datetime.now().strftime('%Y%m%d-%H%M%S-%f')}-merge_rules-rule-global-rules"
+        store_rules = agent_sync_dir(home) / "store/rules.md"
+        if store_rules.is_file():
+            backup_item(store_rules, backup_root, "store/rules.md")
+        atomic_write(store_rules, final_text)
+        if repo and (repo / ".git").exists():
+            repo_rules = repo / "rules/AGENTS.global.md"
+            if repo_rules.is_file():
+                backup_item(repo_rules, backup_root, "repo-rules/AGENTS.global.md")
+            atomic_write(repo_rules, final_text)
+        updated_apps: list[str] = []
+        updated_files: list[str] = []
+        for adapter in adapters:
+            if not is_adapter_installed(home, adapter):
+                continue
+            mixed = is_mixed_rule_adapter(adapter)
+            rpaths = discover_client_rule_paths(home, adapter)
+            for idx, (rpath, fmt) in enumerate(rpaths):
+                existing = rpath.read_text(encoding="utf-8", errors="replace") if rpath.is_file() else ""
+                if rpath.is_file():
+                    bname = rpath.name if len(rpaths) == 1 else f"{idx + 1}-{rpath.name}"
+                    backup_item(rpath, backup_root, f"rules/{adapter['id']}/{bname}")
+                desired = build_synced_rule_content(existing, final_text, fmt=fmt, mixed_content=mixed)
+                atomic_write(rpath, desired)
+                updated_files.append(scrub_home_path(str(rpath), home))
+                if adapter["name"] not in updated_apps:
+                    updated_apps.append(adapter["name"])
+        return {
+            "ok": True,
+            "action": "merge_rules",
+            "kind": "rule",
+            "id": "global-rules",
+            "updated_apps": updated_apps,
+            "updated_files": updated_files,
+            "backup_dir": scrub_home_path(str(backup_root), home),
+            "message": f"已备份原文件并同步全局规则至：{'、'.join(updated_apps) or '已更新'}",
+        }
+
     plan = preview_action_plan(home=home, repo=repo, action=action, kind=kind, item_id=item_id, target_client=target_client)
     if repo and action in ("pull", "push"):
         revision = run_cmd(["git", "rev-parse", "origin/main"], cwd=repo).stdout.strip()
@@ -2994,12 +3159,15 @@ def execute_action(
                     continue
                 if target_client and adapter["id"] != target_client:
                     continue
-                for rpath, fmt in discover_client_rule_paths(home, adapter):
+                mixed = is_mixed_rule_adapter(adapter)
+                rpaths = discover_client_rule_paths(home, adapter)
+                for idx, (rpath, fmt) in enumerate(rpaths):
                     existing = rpath.read_text(encoding="utf-8", errors="replace") if rpath.is_file() else ""
-                    if is_rule_target_synced(existing, ctext):
+                    if is_rule_target_synced(existing, ctext, mixed_content=mixed, fmt=fmt):
                         continue
-                    backup_item(rpath, backup_root, f"rules/{adapter['id']}/{rpath.name}")
-                    desired = build_synced_rule_content(existing, ctext, fmt=fmt)
+                    bname = rpath.name if len(rpaths) == 1 else f"{idx + 1}-{rpath.name}"
+                    backup_item(rpath, backup_root, f"rules/{adapter['id']}/{bname}")
+                    desired = build_synced_rule_content(existing, ctext, fmt=fmt, mixed_content=mixed)
                     atomic_write(rpath, desired)
                     if adapter["name"] not in updated_apps:
                         updated_apps.append(adapter["name"])
@@ -3066,10 +3234,13 @@ def execute_action(
             for adapter in adapters:
                 if not is_adapter_installed(home, adapter):
                     continue
-                for rpath, fmt in discover_client_rule_paths(home, adapter):
+                mixed = is_mixed_rule_adapter(adapter)
+                rpaths = discover_client_rule_paths(home, adapter)
+                for idx, (rpath, fmt) in enumerate(rpaths):
                     existing = rpath.read_text(encoding="utf-8", errors="replace") if rpath.is_file() else ""
-                    backup_item(rpath, backup_root, f"rules/{adapter['id']}/{rpath.name}")
-                    atomic_write(rpath, build_synced_rule_content(existing, remote_text, fmt=fmt))
+                    bname = rpath.name if len(rpaths) == 1 else f"{idx + 1}-{rpath.name}"
+                    backup_item(rpath, backup_root, f"rules/{adapter['id']}/{bname}")
+                    atomic_write(rpath, build_synced_rule_content(existing, remote_text, fmt=fmt, mixed_content=mixed))
             ledger_res = publish_snapshot_to_ledger(home=home, repo_dir=repo, force=True, fetch_main=False)
             return {
                 "ok": True,
@@ -3537,7 +3708,7 @@ class HelperRuntime:
             "mode": "github" if repo else "local",
             "github_repo": cfg.get("github_repo"),
             "board_origin": cfg.get("board_origin") or DEFAULT_BOARD_ORIGIN,
-            "capabilities": ["align_local", "scope_toggle", "rename_device"] + (["sync", "pull", "push", "delete", "accept_delete", "restore"] if repo else []),
+            "capabilities": ["align_local", "merge_rules", "scope_toggle", "rename_device"] + (["sync", "pull", "push", "delete", "accept_delete", "restore"] if repo else []),
             "computer_name": detect_default_device_identity(self.home)["display_name"],
             "device_id": cfg["device_id"],
             "display_name": cfg["display_name"],
@@ -3592,7 +3763,7 @@ class HelperRuntime:
             return plan
 
     def apply(self, *, action: str, kind: str, item_id: str, target_client: str | None = None,
-              expected_revision: str | None = None) -> dict[str, Any]:
+              expected_revision: str | None = None, merged_content: str | None = None) -> dict[str, Any]:
         with self.lock:
             self.syncing = True
             try:
@@ -3605,6 +3776,7 @@ class HelperRuntime:
                     item_id=item_id,
                     target_client=target_client,
                     expected_revision=expected_revision,
+                    merged_content=merged_content,
                 )
                 if res.get("ok"):
                     self.last_sync_at = now_local_iso()
@@ -3802,6 +3974,7 @@ def make_handler(runtime: HelperRuntime):
                     item_id=str(body.get("id", "")),
                     target_client=body.get("target_client") or None,
                     expected_revision=body.get("revision") or None,
+                    merged_content=body.get("merged_content"),
                 )
                 status = int(res.pop("status", HTTPStatus.OK if res.get("ok") else HTTPStatus.CONFLICT))
                 self._send_json(res, status, origin)

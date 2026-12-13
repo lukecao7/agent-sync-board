@@ -1,6 +1,6 @@
 (() => {
-  const APP_VERSION = "2.4.0";
-  const HELPER_RELEASE = "2.4.0";
+  const APP_VERSION = "2.5.0";
+  const HELPER_RELEASE = "2.5.0";
   const AGENT_EXAMPLES = "WorkBuddy、Antigravity、Codex 或 Claude Code";
   const params = new URLSearchParams(window.location.search);
   const initTab = params.get("tab");
@@ -155,6 +155,7 @@
       return `<span class="warn" title="${esc(note || label)}">${esc(label)}</span>`;
     const hint = {
       align_local: "预览本机对齐，写入前自动备份",
+      merge_rules: "查看差异并手动合并，保存前自动备份",
       pull: "预览从 GitHub 同步到本机",
       push: "预览上传到 GitHub",
       accept_delete: "预览从本机删除，确认前保留当前文件",
@@ -186,7 +187,8 @@
           const edit = command("rename", svg("Pencil", 17), "edit-device", "修改本机名称");
           return `<div class="current-device">${edit}${command(key, label, "choice", text)}</div>`;
         }
-        return (devices && key === "cross" ? "<hr>" : "") + command(key, svg(icon) + label, "choice");
+        const glyph = icon === "github" ? logo("github") : svg(icon);
+        return (devices && key === "cross" ? "<hr>" : "") + command(key, glyph + label, "choice");
       })
       .join("");
     popup.hidden = false;
@@ -1025,14 +1027,15 @@
   }
   function navTabs() {
     const count = board.groups.reduce((n, g) => n + (g.device.automations || []).filter(running).length, 0);
+    const rulesAlert = !isDemo() && rulesDiffer();
     return [
-      ["skills", "Layers", "Skills", board.items.length],
-      ["rules", "FileText", "全局规则"],
-      ["tasks", "Clock3", "定时任务", count],
+      ["skills", "Layers", "Skills", board.items.length, false],
+      ["rules", "FileText", "全局规则", rulesAlert ? "有差异" : null, rulesAlert],
+      ["tasks", "Clock3", "定时任务", count, false],
     ]
       .map(
-        ([id, icon, title, n]) =>
-          `<button type="button" class="${ui.activeTab === id ? "on" : ""}" data-tab="${id}" aria-pressed="${ui.activeTab === id}">${svg(icon, 17)}${title}${n != null ? '<span class="count">' + n + "</span>" : ""}</button>`,
+        ([id, icon, title, n, isWarn]) =>
+          `<button type="button" class="${ui.activeTab === id ? "on" : ""}" data-tab="${id}" aria-pressed="${ui.activeTab === id}">${svg(icon, 17)}${title}${n != null ? '<span class="count' + (isWarn ? " is-warn" : "") + '">' + esc(n) + "</span>" : ""}</button>`,
       )
       .join("");
   }
@@ -1045,7 +1048,7 @@
     const source = {
       demo: `本机使用免登录，支持 ${Object.keys(APP_DISPLAY).length} 款 AI 工具`,
       local_single: "单机模式 · 数据仅保存在本机",
-      local_multi: "跨电脑同步 · " + (ui.state.repo?.name || "GitHub 私有库"),
+      local_multi: (board.groups.length <= 1 ? "GitHub 同步 · " : "跨电脑同步 · ") + (ui.state.repo?.name || "GitHub 私有库"),
       byo_github: "远程只读 · " + ui.byoRepo,
       cloud: "私有云端 · 只读",
     }[ui.viewMode];
@@ -1109,7 +1112,11 @@
   }
   function summary(title, status, attention = false) {
     if (isDemo()) return "";
-    const count = board.single ? board.groups[0].apps.length + " 款工具" : board.groups.length + " 台电脑";
+    const count = board.single
+      ? board.groups[0].apps.length + " 款工具"
+      : board.groups.length <= 1
+        ? board.groups[0].apps.length + " 款工具 · GitHub"
+        : board.groups.length + " 台电脑";
     const local = ui.viewMode.startsWith("local");
     const warning = ui.state.refresh_error || ui.syncError;
     if (local && warning) {
@@ -1360,13 +1367,19 @@
         else {
           gaps++;
           const pull = !single && ghSynced && canHelperAct("pull");
-          const action =
-            !outdated && devSrc.sha256_short && canHelperAct("align_local") ? "align_local" : pull ? "pull" : null;
+          const canMerge = g.isCurrent && review && state === "drifted" && canHelperAct("merge_rules");
+          const action = canMerge
+            ? "merge_rules"
+            : !outdated && devSrc.sha256_short && canHelperAct("align_local")
+              ? "align_local"
+              : pull
+                ? "pull"
+                : null;
           cell = gapMark(
             outdated ? "旧版" : state === "missing" ? "未配置" : "有差异",
             "rule",
             "global-rules",
-            g.isCurrent && !review ? action : null,
+            canMerge ? "merge_rules" : g.isCurrent && !review ? action : null,
             outdated ? "" : id,
             outdated ? fmtDate(devSrc.mtime) : "",
           );
@@ -1394,17 +1407,28 @@
       <ul>${group.items.map((t) => "<li>" + esc(t).replace(/\x60([^\x60]+)\x60/g, "<code>$1</code>") + "</li>").join("")}</ul></div>`,
       )
       .join("");
-    const align =
-      !review && single && gaps && canHelperAct("align_local") && src.sha256_short
+    const canMergeRules = review && ui.helperConnected && !recheck && canHelperAct("merge_rules");
+    const align = canMergeRules
+      ? `<button class="primary compact-action" type="button" data-action="mergerules">查看差异并合并</button>`
+      : !review && single && gaps && canHelperAct("align_local") && src.sha256_short
         ? `<button class="link" data-sync-action="align_local" data-sync-kind="rule" data-sync-id="global-rules">预览补齐</button>`
         : "";
+    const conflictBanner = canMergeRules
+      ? `<div class="rule-conflict-banner" role="alert">
+          ${svg("CircleAlert", 18)}
+          <div><strong>检测到系统级规则文件存在差异</strong>
+          <p>各工具原文件均已保留，未自动覆盖。请核对差异并手动合并为统一版本，保存前会自动备份原文件。</p></div>
+          <button class="primary compact-action" type="button" data-action="mergerules">查看差异并合并</button>
+        </div>`
+      : "";
     const note = missing ? "未检测到全局规则文件。"
-      : recheck ? "建议先升级本机助手再复核。旧版可能把标题或工具专属段落算作差异，现有文件会保留。"
-      : review ? "各版本已保留。请在 Agent 对话中确认公共规则。"
-      : single && gaps ? "建议为缺少公共规则的工具补齐配置，保留各自的专属设置。"
-      : "只更新公共规则，保留每款工具的专属设置。";
+      : recheck ? "建议先升级本机助手再复核，旧版可能未识别纯规则文件尾部差异，现有文件会保留。"
+      : review ? "各版本均已保留。可在上方核对差异并手动合并，或在 Agent 对话中整理公共规则。"
+      : single && gaps ? "建议为缺少公共规则的工具补齐配置（纯规则文件全量同步，记忆文件仅更新标记块）。"
+      : "纯规则文件全量同步；WorkBuddy 等含私人记忆的文件仅更新同步标记块。";
     return (
       summary("全局规则", status, missing || gaps > 0) +
+      conflictBanner +
       `<section class="panel rules-panel"><div class="subhead"><h2>工具同步状态</h2>
       <button class="link" data-detail-kind="rule" data-detail-id="global-rules">${svg("BookOpen", 16)}查看全文</button></div>
       <div class="clients ${cells.length === 4 ? "four" : ""}">${targets(cells)}</div>
@@ -1715,15 +1739,215 @@
     );
   }
 
+  function renderDiffHtml(lines) {
+    if (!lines || !lines.length) return '<div class="merge-empty">与当前参考基准完全一致，无差异。</div>';
+    return `<pre class="diff-pre">${lines
+      .map((line) => {
+        const cls =
+          line.startsWith("+++") || line.startsWith("---")
+            ? "diff-meta"
+            : line.startsWith("@@")
+              ? "diff-hunk"
+              : line.startsWith("+")
+                ? "diff-add"
+                : line.startsWith("-")
+                  ? "diff-del"
+                  : "diff-ctx";
+        return `<span class="${cls}">${esc(line)}</span>`;
+      })
+      .join("\n")}</pre>`;
+  }
+
+  async function openRuleMergeModal(focusClientId = "") {
+    if (!ui.helperConnected) {
+      openOnboardModal();
+      return;
+    }
+    const version = openModal("核对并手动合并全局规则", '<div class="loading">正在读取各工具规则差异…</div>');
+    try {
+      const res = await fetch(`${HELPER_BASE}/action-plan?action=align_local&kind=rule&id=global-rules`, { cache: "no-store" });
+      const payload = await res.json().catch(() => ({}));
+      if (version !== dialogVersion) return;
+      const plan = payload.plan;
+      if (!plan) throw new Error(payload.error || `HTTP ${res.status}`);
+      if (!plan.review) {
+        openModal("全局规则已一致", '<p class="explain">各工具的系统级全局规则已经一致，无需手动合并。</p>');
+        await load({ silent: true, skipHelperSync: true });
+        return;
+      }
+      const versions = plan.rule_versions || [];
+      if (!versions.length || !plan.can_manual_merge) {
+        openModal(
+          "请升级本机助手或在 Agent 中核对",
+          `<p class="explain">当前本机助手版本不支持在看板直接合并。请先升级本机助手，或在 Agent 对话中运行 <code>python3 ~/.agent-sync/bin/agent_sync_helper.py --review-setup</code>。</p>`,
+        );
+        return;
+      }
+      let activeIdx = Math.max(
+        0,
+        versions.findIndex((v) => focusClientId && v.client_id === focusClientId),
+      );
+      if (!focusClientId || versions[activeIdx]?.client_id !== focusClientId) {
+        const firstDrifted = versions.findIndex((v) => v.status === "drifted");
+        if (firstDrifted >= 0) activeIdx = firstDrifted;
+      }
+      const targetsSummary = (plan.target_files || []).map((f) => esc(f)).join(" · ");
+      const reviewCmdPrompt = `请运行 \`python3 ~/.agent-sync/bin/agent_sync_helper.py --review-setup\`，只读核对本机各工具的全局规则差异，列出互相矛盾或多余的段落并给我合并建议，等我确认后再备份和修改。`;
+
+      elModalBody.innerHTML = `
+        <div class="merge-workspace">
+          <p class="merge-intro">${esc(plan.summary)}</p>
+          <div class="merge-section">
+            <div class="merge-head">
+              <strong>1. 对比各工具差异</strong>
+              <span class="merge-meta">基准：${esc(plan.canonical_path || "")}</span>
+            </div>
+            <div class="merge-tabs" role="tablist">
+              ${versions
+                .map(
+                  (v, i) => `<button type="button" class="merge-tab ${i === activeIdx ? "active" : ""} ${v.status === "drifted" ? "is-drifted" : ""}" data-merge-tab="${i}" role="tab" aria-selected="${i === activeIdx}">
+                    ${logo(v.client_id)}<span>${esc(v.client_name)}</span>
+                    <em class="merge-badge ${v.status === "drifted" ? "warn" : "ok"}">${v.status === "drifted" ? "有差异" : "基准"}</em>
+                  </button>`,
+                )
+                .join("")}
+            </div>
+            <div id="merge-diff-path" class="merge-file-path"></div>
+            <div id="merge-diff-view"></div>
+          </div>
+
+          <div class="merge-section">
+            <div class="merge-head">
+              <strong>2. 手动编辑合并结果</strong>
+              <div class="merge-starters">
+                ${versions
+                  .map(
+                    (v, i) =>
+                      `<button type="button" class="btn-chip" data-load-ver="${i}">载入 ${esc(v.client_name)} 版本</button>`,
+                  )
+                  .join("")}
+              </div>
+            </div>
+            <textarea id="merge-rules-editor" class="merge-editor" rows="8" spellcheck="false" aria-label="合并后的全局规则"></textarea>
+            <p class="merge-targets">保存前将自动备份原文件至 <code>~/.agent-sync/backups/</code>，并同步到：${targetsSummary}</p>
+          </div>
+
+          <div id="merge-msg" class="plan-msg" hidden></div>
+          <div class="plan-actions merge-actions">
+            <button id="btn-merge-copy-prompt" class="link" type="button">${svg("Copy", 14)}<span>复制指令词给 Agent 协助</span></button>
+            <button id="btn-merge-cancel" class="btn-outline" type="button">取消</button>
+            <button id="btn-merge-confirm" class="btn-navy" type="button">保存并同步全部工具</button>
+          </div>
+        </div>
+      `;
+
+      const elDiffPath = document.getElementById("merge-diff-path");
+      const elDiffView = document.getElementById("merge-diff-view");
+      const elEditor = document.getElementById("merge-rules-editor");
+      const elMsg = document.getElementById("merge-msg");
+      elEditor.value = plan.canonical_content || versions[0]?.content || "";
+
+      function showTab(idx) {
+        activeIdx = idx;
+        elModalBody.querySelectorAll("[data-merge-tab]").forEach((btn) => {
+          const on = Number(btn.getAttribute("data-merge-tab")) === idx;
+          btn.classList.toggle("active", on);
+          btn.setAttribute("aria-selected", String(on));
+        });
+        const v = versions[idx];
+        if (!v) return;
+        elDiffPath.textContent = `${v.client_name} · ${v.path}` + (v.mixed_content ? "（仅比对同步标记块，私人记忆已隐藏并保留）" : "（系统级规则文件，全量同步）");
+        if (v.status === "drifted") {
+          elDiffView.innerHTML = renderDiffHtml(v.diff_from_canonical);
+        } else {
+          elDiffView.innerHTML = `<div class="merge-empty">与当前参考基准一致。</div>`;
+        }
+      }
+      showTab(activeIdx);
+
+      elModalBody.querySelectorAll("[data-merge-tab]").forEach((btn) => {
+        btn.addEventListener("click", () => showTab(Number(btn.getAttribute("data-merge-tab"))));
+      });
+      elModalBody.querySelectorAll("[data-load-ver]").forEach((btn) => {
+        btn.addEventListener("click", () => {
+          const v = versions[Number(btn.getAttribute("data-load-ver"))];
+          if (!v) return;
+          elEditor.value = v.content || "";
+          elMsg.hidden = true;
+          elModalBody.querySelectorAll("[data-load-ver]").forEach((b) => b.classList.toggle("active", b === btn));
+        });
+      });
+
+      document.getElementById("btn-merge-cancel")?.addEventListener("click", closeModal);
+      wireCopyBtn("btn-merge-copy-prompt", reviewCmdPrompt, "copy_rule_review_prompt");
+
+      const btnSave = document.getElementById("btn-merge-confirm");
+      btnSave?.addEventListener("click", async () => {
+        const merged = elEditor.value.trim();
+        if (!merged) {
+          elMsg.textContent = "全局规则内容不能为空。";
+          elMsg.classList.remove("is-ok");
+          elMsg.hidden = false;
+          return;
+        }
+        btnSave.disabled = true;
+        btnSave.textContent = "保存并同步中…";
+        elMsg.hidden = true;
+        try {
+          const r = await fetch(`${HELPER_BASE}/apply-action`, {
+            method: "POST",
+            cache: "no-store",
+            headers: {
+              "Content-Type": "application/json",
+              "X-Agent-Sync-Confirm": "1",
+              "X-Agent-Sync-Token": ui.helperToken || "",
+            },
+            body: JSON.stringify({
+              action: "merge_rules",
+              kind: "rule",
+              id: "global-rules",
+              merged_content: merged,
+              confirmed: true,
+            }),
+          });
+          const out = await r.json().catch(() => ({}));
+          if (!r.ok || !out.ok) throw new Error(out.error || `HTTP ${r.status}`);
+          elMsg.textContent = out.message || "已保存并同步全部工具";
+          elMsg.classList.add("is-ok");
+          elMsg.hidden = false;
+          await load({ silent: true, skipHelperSync: true });
+          setTimeout(() => {
+            if (version === dialogVersion) closeModal();
+          }, 900);
+        } catch (err) {
+          elMsg.textContent = err.message;
+          elMsg.classList.remove("is-ok");
+          elMsg.hidden = false;
+          btnSave.disabled = false;
+          btnSave.textContent = "保存并同步全部工具";
+        }
+      });
+    } catch (err) {
+      if (version !== dialogVersion) return;
+      elModalBody.innerHTML = `<div class="loading">无法读取规则差异：${esc(err.message)}</div>`;
+    }
+  }
+
   async function openSyncPlanModal(kind, id, action = "align_local", clientId = "") {
     if (!ui.helperConnected) {
       openOnboardModal();
       return;
     }
+    if (kind === "rule" && action === "merge_rules") {
+      return openRuleMergeModal(clientId);
+    }
     // Status may have changed between the last scan and this click.
     const conflict = kind === "skill" ? board.items.some((i) => i.u.name === id && i.conflict)
       : kind === "rule" ? rulesDiffer() : needsUpgrade(ui.helperVersion, "2.3.0") && hasLocalConflict();
-    if (conflict && ["align_local", "pull", "push"].includes(action)) return;
+    if (conflict && ["align_local", "pull", "push"].includes(action)) {
+      if (kind === "rule" && canHelperAct("merge_rules")) return openRuleMergeModal(clientId);
+      return;
+    }
     const titleMap = {
       align_local: "确认本机对齐",
       pull: "确认从 GitHub 同步到本机",
@@ -1743,6 +1967,9 @@
       if (!plan) throw new Error(payload.error || `HTTP ${res.status}`);
 
       if (plan.review) {
+        if (kind === "rule" && plan.can_manual_merge) {
+          return openRuleMergeModal(clientId);
+        }
         openModal("检测到新的差异", '<p class="explain">已保留原文件。请在 Agent 对话中核对，确认后再操作。</p>');
         await load({ silent: true, skipHelperSync: true });
         return;
@@ -1919,8 +2146,45 @@
   }
 
   function openCrossDeviceModal(defaultTab = "computer") {
-    trackEvent("open_cross_device_guide", { from_mode: ui.viewMode });
+    trackEvent("open_cross_device_guide", { from_mode: ui.viewMode, tab: defaultTab });
     const repoName = ui.state?.github_enabled ? ui.state.repo?.name : null;
+    if (defaultTab === "github") {
+      if (!ui.helperConnected) return;
+      if (repoName) {
+        openModal(
+          "GitHub 同步已连接",
+          `
+          <div class="github-note">
+            <span>${logo("github")}</span>
+            <div><h3>已连接私有仓库 ${esc(repoName)}</h3>
+            <p>你可以在 Skills 和全局规则页直接上传或拉取版本。随时可接入另一台 Mac，或在其他设备上开启远程只读查看。</p></div>
+          </div>
+          <div class="plan-actions">
+            ${command("remote", "远程只读查看", "btn-outline")}
+            ${command("cross", "添加另一台电脑", "btn-navy")}
+          </div>
+        `,
+        );
+        return;
+      }
+      const prompts = buildDefaultPrompts(null);
+      openModal(
+        "同步到 GitHub（可选）",
+        `
+        <div class="github-note">
+          <span>${logo("github")}</span>
+          <div><h3>单机也可备份到 GitHub 私有仓库</h3>
+          <p>即使只有一台电脑，也可以把可共享的 Skills 与全局规则同步到自己的 GitHub 私有仓库，换机或新增电脑时直接恢复。没有 GitHub 账号也不影响继续纯单机使用。</p></div>
+        </div>
+        <div class="modal-meta"><div><strong>发给本机 Agent 一键连接</strong><p>AI 会识别你的 GitHub 账号，创建或复用私有仓库，并在对话中确认要上传的内容。</p></div>
+        <button id="btn-copy-cross" class="btn-navy" type="button">${svg("Copy", 16)}复制提示词</button></div>
+        <details><summary>查看完整指令词</summary><pre class="prompt-pre">${esc(prompts.enable_cross_device)}</pre></details>
+        <p class="guide-note">设备名、工具、可共享技能的名称和说明、任务概况与版本状态会写入你的 GitHub 私有仓库。技能文件和全局规则由你确认同步。「仅本机」技能留在本机。</p>
+      `,
+      );
+      wireCopyBtn("btn-copy-cross", prompts.enable_cross_device, "copy_github_sync_prompt");
+      return;
+    }
     if (defaultTab === "computer") {
       if (!ui.helperConnected) return;
       if (ui.state.github_enabled && !/^[a-zA-Z0-9-]+\/[a-zA-Z0-9_.-]+$/.test(repoName || "")) {
@@ -1929,16 +2193,16 @@
       }
       const prompts = buildDefaultPrompts(repoName);
       const prompt = repoName ? prompts.join_second_device : prompts.enable_cross_device;
-      const stage = repoName ? "在另一台 Mac 上使用" : "先在这台 Mac 上开启";
+      const stage = repoName ? "在另一台 Mac 上使用" : "第一步：先在这台 Mac 连接 GitHub";
       openModal(
-        repoName ? "添加电脑" : "开启跨电脑同步",
+        repoName ? "添加电脑" : "添加电脑（需先连接 GitHub）",
         `
         <div class="github-note">
           <span>${logo("github")}</span>
-          <div><h3>${repoName ? "请登录同一个 GitHub 账号" : "跨电脑同步需要连接 GitHub"}</h3>
-          <p>${repoName ? "新电脑将接入你的私有仓库 <strong>" + esc(repoName) + "</strong>。请使用 " + esc(repoName.split("/")[0]) + " 登录。" : "每台 Mac 都要登录同一个 GitHub 账号。AI 会识别用户名，创建或复用你的私有仓库。单机使用无需 GitHub。"}</p></div>
+          <div><h3>${repoName ? "请登录同一个 GitHub 账号" : "跨电脑同步通过你的 GitHub 私有仓库中转"}</h3>
+          <p>${repoName ? "新电脑将接入你的私有仓库 <strong>" + esc(repoName) + "</strong>。请使用 " + esc(repoName.split("/")[0]) + " 登录。" : "每台 Mac 登录同一个 GitHub 账号即可同步。先在这台 Mac 连接私有仓库，完成后再点「添加电脑」把新指令词发给另一台 Mac。"}</p></div>
         </div>
-        <div class="modal-meta"><div><strong>${stage}</strong><p>${repoName ? "发给新电脑上的 Agent，在对话中确认要从仓库补齐的内容。" : "发给本机 Agent，在对话中确认要分享的内容，再点「添加电脑」。"}</p></div>
+        <div class="modal-meta"><div><strong>${stage}</strong><p>${repoName ? "发给新电脑上的 Agent，在对话中确认要从仓库补齐的内容。" : "发给本机 Agent，连接完成后再点「添加电脑」接入第二台 Mac。"}</p></div>
         <button id="btn-copy-cross" class="btn-navy" type="button">${svg("Copy", 16)}复制提示词</button></div>
         <details><summary>查看完整指令词</summary><pre class="prompt-pre">${esc(prompt)}</pre></details>
         <p class="guide-note">设备名、工具、可共享技能的名称和说明、任务概况与版本状态会写入你的 GitHub 私有仓库。技能文件和全局规则由你确认同步。移除已同步的技能会更新 GitHub，其他电脑需手动确认删除。「仅本机」技能留在本机。</p>
@@ -2189,7 +2453,14 @@
         deviceName(g),
         task ? g.device === getActiveTaskDevice(ui.state) : here(g),
       ]);
-      if (!task && ui.helperConnected) choices.push(["cross", "Plus", "添加电脑"]);
+      if (!task && ui.helperConnected) {
+        choices.push(["cross", "Plus", "添加电脑"]);
+        choices.push([
+          "github",
+          "github",
+          ui.state.github_enabled ? "GitHub · " + (ui.state.repo?.name || "已连接") : "同步到 GitHub",
+        ]);
+      }
       if (!task && ui.helperConnected && ui.state.github_enabled) choices.push(["remote", "Globe", "远程只读查看"]);
       return choices;
     }
@@ -2233,8 +2504,12 @@
         return openCompatibility();
       case "remote":
         return openCrossDeviceModal("remote");
+      case "github":
+        return openCrossDeviceModal("github");
       case "cross":
         return openCrossDeviceModal("computer");
+      case "mergerules":
+        return openRuleMergeModal();
       case "feedback":
         return openFeedbackModal();
       case "theme":
