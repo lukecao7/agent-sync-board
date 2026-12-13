@@ -1,1 +1,4 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 100" width="256" height="256" color="#151618" fill="currentColor"><style>@media(prefers-color-scheme:dark){svg{color:#fff}}</style><path d="M4 44v31h11v-31Z"/><path d="M20 26v49h11v-49Z"/><path d="M36 7v68h11v-68Z"/><path d="M52 26v67h11v-67Z"/><path d="M68 7v67h11v-67Z"/><path d="M84 26v31h11v-31Z"/></svg>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="-6 -6 112 112" width="256" height="256">
+  <rect x="-6" y="-6" width="112" height="112" rx="23" fill="#fff"/>
+  <path fill="#151618" d="M4 44v31h11v-31ZM20 26v49h11v-49ZM36 7v68h11v-68ZM52 26v67h11v-67ZM68 7v67h11v-67ZM84 26v31h11v-31Z"/>
+</svg>

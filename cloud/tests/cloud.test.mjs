@@ -294,10 +294,19 @@ test("public assets and install scripts stay synced and free of personal leaks o
   assert.ok(appJs.includes("isLocalHostOrigin ? window.location.origin : DEFAULT_HELPER_BASE"));
   assert.ok(appJs.includes("agent_sync_theme"));
   assert.ok(indexHtml.includes('id="btn-theme"'));
-  assert.ok(indexHtml.includes('src="/favicon.svg"'));
   assert.ok(stylesCss.includes(':root[data-theme="dark"]'));
 });
 
+test("the tab keeps its own contrast while the same header mark follows the page theme", () => {
+  const html = fs.readFileSync("public/index.html", "utf8");
+  const icon = fs.readFileSync("public/favicon.svg", "utf8");
+  assert.match(html, /<link rel="icon"[^>]+href="\/favicon\.svg\?v=frequency-\d+"/);
+  assert.doesNotMatch(icon, /prefers-color-scheme|currentColor/);
+  assert.match(icon, /<rect [^>]*fill="#fff"/);
+  const mark = icon.match(/<path fill="#151618" d="([^"]+)"/)?.[1];
+  assert.ok(mark);
+  assert.equal(html.match(/<svg class="logo sync"[^>]*fill="currentColor"[^>]*>\s*<path d="([^"]+)"/)?.[1], mark);
+});
 
 test("both entry routes serve the app and upgrade prompts target the published helper", () => {
   const { rewrites } = JSON.parse(fs.readFileSync("vercel.json", "utf8"));
