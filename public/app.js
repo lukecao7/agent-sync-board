@@ -1,5 +1,5 @@
 (() => {
-  const APP_VERSION = "2.5.1";
+  const APP_VERSION = "2.5.2";
   const HELPER_RELEASE = "2.5.1";
   const AGENT_EXAMPLES = "WorkBuddy、Antigravity、Codex 或 Claude Code";
   const params = new URLSearchParams(window.location.search);
@@ -155,11 +155,11 @@
     if (!action || !canHelperAct(action))
       return `<span class="warn" title="${esc(note || label)}">${esc(label)}</span>`;
     const hint = {
-      align_local: "预览本机对齐，写入前自动备份",
+      align_local: "立即本机对齐（写入前自动备份）",
       merge_rules: "查看差异并手动合并，保存前自动备份",
-      pull: "预览从 GitHub 同步到本机",
-      push: "预览上传到 GitHub",
-      accept_delete: "预览从本机删除，确认前保留当前文件",
+      pull: "直接从 GitHub 拉取并同步到本机",
+      push: "直接上传到 GitHub 私有库",
+      accept_delete: "确认从本机删除，确认前保留当前文件",
     };
     return `<button class="warn" type="button" data-sync-kind="${esc(kind)}" data-sync-id="${esc(id)}" data-sync-action="${esc(action)}" data-sync-client="${esc(client)}" title="${esc([note, hint[action]].filter(Boolean).join(" · "))}">${esc(label)}${svg("ChevronRight", 12)}</button>`;
   }
@@ -1435,7 +1435,7 @@
     const align = canMergeRules
       ? `<button class="primary compact-action" type="button" data-action="mergerules">查看差异并合并</button>`
       : !review && single && gaps && canHelperAct("align_local") && src.sha256_short
-        ? `<button class="link" data-sync-action="align_local" data-sync-kind="rule" data-sync-id="global-rules">预览补齐</button>`
+        ? `<button class="link" data-sync-action="align_local" data-sync-kind="rule" data-sync-id="global-rules">一键补齐</button>`
         : "";
     const conflictBanner = canMergeRules
       ? `<div class="rule-conflict-banner" role="alert">
@@ -1957,7 +1957,61 @@
     }
   }
 
-  async function openSyncPlanModal(kind, id, action = "align_local", clientId = "") {
+  let toastTimer = null;
+  function showToast(message, tone = "ok") {
+    let el = document.getElementById("sync-toast");
+    if (!el) {
+      el = document.createElement("div");
+      el.id = "sync-toast";
+      el.className = "sync-toast";
+      el.setAttribute("role", "status");
+      el.setAttribute("aria-live", "polite");
+      document.body.appendChild(el);
+    }
+    const icon = tone === "ok" ? svg("CircleCheck", 16) : svg("CircleAlert", 16);
+    el.className = `sync-toast is-${tone}`;
+    el.innerHTML = `${icon}<span>${esc(message)}</span>`;
+    el.hidden = false;
+    clearTimeout(toastTimer);
+    toastTimer = setTimeout(() => {
+      el.hidden = true;
+    }, tone === "err" ? 4500 : 3000);
+  }
+
+  function renderPlanModalBody(plan, action) {
+    const fileCount = (plan.files || []).length;
+    const hasDiff = Boolean(plan.diff_preview && plan.diff_preview.length);
+    const hasDetails = fileCount > 0 || hasDiff;
+    const detailsLabel = fileCount && hasDiff
+      ? `查看涉及文件（${fileCount} 项）与改动预览`
+      : fileCount
+        ? `查看涉及文件（${fileCount} 项）`
+        : "查看改动预览";
+    const diffHtml = hasDiff ? renderDiffHtml(plan.diff_preview) : "";
+    const detailsHtml = hasDetails
+      ? `<details class="plan-details"><summary>${detailsLabel}</summary>
+          ${fileCount ? `<div class="plan-files">${plan.files.map((f) => esc(f)).join("<br>")}</div>` : ""}
+          ${diffHtml}
+        </details>`
+      : "";
+    return `
+      <div class="plan-box">
+        ${plan.target ? `<div class="detail-meta"><span>目标：${esc(plan.target)}</span></div>` : ""}
+        <p>${esc(plan.summary)}</p>
+        ${detailsHtml}
+        <div id="plan-msg" class="plan-msg" hidden></div>
+        <div class="plan-actions">
+          <button id="btn-plan-cancel" class="btn-outline" type="button">${plan.read_only_plan ? "知道了" : "取消"}</button>
+          ${plan.read_only_plan ? "" : `<button id="btn-plan-confirm" class="btn-navy ${["delete", "accept_delete"].includes(action) ? "confirm-delete" : ""}" type="button">${esc(plan.action_label)}</button>`}
+        </div>
+      </div>
+    `;
+  }
+
+  const DIRECT_SYNC_ACTIONS = new Set(["push", "pull", "align_local"]);
+  const inFlightSyncKeys = new Set();
+
+  async function openSyncPlanModal(kind, id, action = "align_local", clientId = "", triggerBtn = null) {
     if (!ui.helperConnected) {
       openOnboardModal();
       return;
@@ -1972,15 +2026,96 @@
       if (kind === "rule" && canHelperAct("merge_rules")) return openRuleMergeModal(clientId);
       return;
     }
+
+    // Routine non-destructive sync (push/pull/align_local): run safety checks silently and execute directly;
+    // only pop a modal when there is a conflict, privacy guard block, or user decision required.
+    if (DIRECT_SYNC_ACTIONS.has(action)) {
+      const flightKey = `${action}:${kind}:${id}:${clientId}`;
+      if (inFlightSyncKeys.has(flightKey)) return;
+      inFlightSyncKeys.add(flightKey);
+      const origHtml = triggerBtn ? triggerBtn.innerHTML : null;
+      const busyLabel = action === "push" ? "上传中…" : action === "pull" ? "拉取中…" : "对齐中…";
+      if (triggerBtn) {
+        triggerBtn.disabled = true;
+        triggerBtn.textContent = busyLabel;
+      }
+      const restoreBtn = () => {
+        inFlightSyncKeys.delete(flightKey);
+        if (triggerBtn && triggerBtn.isConnected && origHtml !== null) {
+          triggerBtn.disabled = false;
+          triggerBtn.innerHTML = origHtml;
+        }
+      };
+      try {
+        const qs = new URLSearchParams({ action, kind, id });
+        if (clientId) qs.set("client", clientId);
+        const res = await fetch(`${HELPER_BASE}/action-plan?${qs.toString()}`, { cache: "no-store" });
+        const payload = await res.json().catch(() => ({}));
+        const plan = payload.plan;
+        if (!plan) {
+          restoreBtn();
+          showToast(payload.error || `操作失败（HTTP ${res.status}）`, "err");
+          return;
+        }
+        if (plan.review) {
+          restoreBtn();
+          if (kind === "rule" && plan.can_manual_merge) return openRuleMergeModal(clientId);
+          openModal("检测到新的差异", '<p class="explain">已保留原文件。请在 Agent 对话中核对，确认后再操作。</p>');
+          await load({ silent: true, skipHelperSync: true });
+          return;
+        }
+        if (plan.read_only_plan) {
+          restoreBtn();
+          openModal(plan.title || "已拦截", renderPlanModalBody(plan, action));
+          document.getElementById("btn-plan-cancel")?.addEventListener("click", closeModal);
+          return;
+        }
+        const r = await fetch(`${HELPER_BASE}/apply-action`, {
+          method: "POST",
+          cache: "no-store",
+          headers: {
+            "Content-Type": "application/json",
+            "X-Agent-Sync-Confirm": "1",
+            "X-Agent-Sync-Token": ui.helperToken || "",
+          },
+          body: JSON.stringify({
+            action,
+            kind,
+            id,
+            target_client: clientId || null,
+            revision: plan.revision,
+            confirmed: true,
+          }),
+        });
+        const out = await r.json().catch(() => ({}));
+        if (!r.ok || !out.ok) {
+          restoreBtn();
+          showToast(out.error || `操作失败（HTTP ${r.status}）`, "err");
+          return;
+        }
+        inFlightSyncKeys.delete(flightKey);
+        if (out.ledger?.ok === false) {
+          showToast("文件已更新，但设备状态未上传，请检查 GitHub 连接", "warn");
+        } else {
+          const repoSuffix = action === "push" && ui.state?.repo?.name && !String(out.message || "").includes(ui.state.repo.name)
+            ? `（${ui.state.repo.name}）`
+            : "";
+          showToast((out.message || "同步完成") + repoSuffix, "ok");
+        }
+        await load({ silent: true, skipHelperSync: true });
+      } catch (err) {
+        restoreBtn();
+        showToast(err.message || "操作失败", "err");
+      }
+      return;
+    }
+
     const titleMap = {
-      align_local: "确认本机对齐",
-      pull: "确认从 GitHub 同步到本机",
-      push: "确认上传到 GitHub",
       delete: "删除技能",
       accept_delete: "同步删除",
       restore: "恢复技能",
     };
-    const version = openModal(titleMap[action] || "确认同步", '<div class="loading">正在生成改动预览…</div>');
+    const version = openModal(titleMap[action] || "确认操作", '<div class="loading">正在核对信息…</div>');
     try {
       const qs = new URLSearchParams({ action, kind, id });
       if (clientId) qs.set("client", clientId);
@@ -1999,25 +2134,7 @@
         return;
       }
       elModalTitle.textContent = plan.title;
-      const diffHtml =
-        plan.diff_preview && plan.diff_preview.length
-          ? `<pre class="json-pre" style="margin-bottom:14px">${esc(plan.diff_preview.join("\n"))}</pre>`
-          : "";
-
-      elModalBody.innerHTML = `
-        <div class="plan-box">
-          <div class="detail-meta"><span>目标：${esc(plan.target)}</span></div>
-          <p>${esc(plan.summary)}</p>
-          ${plan.files?.length ? `<div class="plan-files">${plan.files.map((f) => esc(f)).join("<br>")}</div>` : ""}
-          <ul>${(plan.steps || []).map((s) => `<li>${esc(s)}</li>`).join("")}</ul>
-          ${diffHtml}
-          <div id="plan-msg" class="plan-msg" hidden></div>
-          <div class="plan-actions">
-            <button id="btn-plan-cancel" class="btn-outline" type="button">取消</button>
-            ${plan.read_only_plan ? "" : `<button id="btn-plan-confirm" class="btn-navy ${["delete", "accept_delete"].includes(action) ? "confirm-delete" : ""}" type="button">${esc(plan.action_label)}</button>`}
-          </div>
-        </div>
-      `;
+      elModalBody.innerHTML = renderPlanModalBody(plan, action);
 
       document.getElementById("btn-plan-cancel")?.addEventListener("click", closeModal);
       const btnConfirm = document.getElementById("btn-plan-confirm");
@@ -2052,7 +2169,7 @@
               await load({ silent: true, skipHelperSync: true });
               return;
             }
-            elMsg.textContent = out.message || "同步完成";
+            elMsg.textContent = out.message || "操作完成";
             elMsg.classList.add("is-ok");
             elMsg.hidden = false;
             await load({ silent: true, skipHelperSync: true });
@@ -2070,7 +2187,7 @@
       }
     } catch (err) {
       if (version !== dialogVersion) return;
-      elModalBody.innerHTML = `<div class="loading">无法生成预览：${esc(err.message)}</div>`;
+      elModalBody.innerHTML = `<div class="loading">无法读取信息：${esc(err.message)}</div>`;
     }
   }
 
@@ -2590,7 +2707,7 @@
     closeMenu();
     if (data.action === "upgrade") return copyAgentPrompt(btn, true);
     if (data.action) return runCommand(data.action);
-    if (data.syncKind) return openSyncPlanModal(data.syncKind, data.syncId, data.syncAction, data.syncClient || "");
+    if (data.syncKind) return openSyncPlanModal(data.syncKind, data.syncId, data.syncAction, data.syncClient || "", btn);
     if (data.tab) {
       if (data.tab === "rules") ackRulesAlert();
       ui.activeTab = data.tab;
