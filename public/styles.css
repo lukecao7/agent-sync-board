@@ -1715,6 +1715,19 @@ aside button:hover {
   .tasks td:not(.first) {
     display: none;
   }
+  .matrix tfoot {
+    display: block;
+    width: 100%;
+  }
+  .matrix tfoot td.bulk-cell {
+    display: flex;
+    justify-content: flex-end;
+    align-items: center;
+    width: 100%;
+    height: auto;
+    padding: 10px 15px;
+    border-left: 0;
+  }
   .matrix .first,
   .tasks .first,
   :root .matrix .first,
@@ -2048,8 +2061,19 @@ aside button:hover {
   font-size: 12px;
   font-weight: 450;
 }
+.matrix tfoot td {
+  height: 46px;
+  border-top: 1px solid var(--edge);
+}
+.matrix tfoot td.bulk-cell {
+  text-align: center;
+  vertical-align: middle;
+  padding: 0 4px;
+}
 .push-all {
-  margin: 14px 5px 0;
+  margin: 0;
+  font-size: 13px;
+  white-space: nowrap;
 }
 :is(.target, .cluster, .scope, .subhead) > button {
   flex: none;
