@@ -292,6 +292,8 @@ test("public assets and install scripts stay synced and free of personal leaks o
   assert.ok(appJs.includes("tier-single"));
   assert.ok(appJs.includes("openCrossDeviceModal"));
   assert.ok(appJs.includes("openRuleMergeModal"));
+  assert.ok(appJs.includes("ackRulesAlert"));
+  assert.ok(appJs.includes("nav-bubble"));
   assert.ok(appJs.includes("同步到 GitHub"));
   assert.ok(appJs.includes("isLocalHostOrigin ? window.location.origin : DEFAULT_HELPER_BASE"));
   assert.ok(appJs.includes("agent_sync_theme"));

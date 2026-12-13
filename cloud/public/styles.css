@@ -2545,10 +2545,33 @@ summary {
   height: 17px;
   flex-shrink: 0;
 }
-.count.is-warn {
-  color: var(--amber, #b45309);
+.nav-bubble {
+  margin-left: auto;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 2px 8px;
+  border-radius: 999px;
+  font-size: 11px;
   font-weight: 600;
-  opacity: 1;
+  line-height: 1.4;
+  background: #f59e0b;
+  color: #18181b;
+  box-shadow: 0 1px 4px rgba(245, 158, 11, 0.35);
+  white-space: nowrap;
+}
+.nav-bubble::before {
+  content: "";
+  width: 5px;
+  height: 5px;
+  border-radius: 50%;
+  background: #18181b;
+  opacity: 0.75;
+}
+:root[data-theme="dark"] .nav-bubble {
+  background: #fbbf24;
+  color: #141518;
+  box-shadow: 0 1px 6px rgba(251, 191, 36, 0.38);
 }
 .rule-conflict-banner {
   display: flex;
