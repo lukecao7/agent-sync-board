@@ -1,6 +1,6 @@
 (() => {
-  const APP_VERSION = "2.5.0";
-  const HELPER_RELEASE = "2.5.0";
+  const APP_VERSION = "2.5.1";
+  const HELPER_RELEASE = "2.5.1";
   const AGENT_EXAMPLES = "WorkBuddy、Antigravity、Codex 或 Claude Code";
   const params = new URLSearchParams(window.location.search);
   const initTab = params.get("tab");
@@ -20,6 +20,7 @@
   const LS_BYO_KEY = "agent_sync_byo_github_v1";
   // Old quick toggles saved an indefinite override. Only pin an explicit choice in Appearance.
   const LS_THEME_KEY = "agent_sync_theme_mode";
+  const LS_RULES_ALERT_ACK = "agent_sync_rules_alert_ack_v1";
   const AUTO_REFRESH_DEBOUNCE_MS = 5000;
   const BOARD_FRESH_MS = 60_000;
   const HELPER_COOLDOWN_MS = 12000;
@@ -1025,17 +1026,40 @@
       elBtnHelperStatus.innerHTML = `<span class="connected">${svg("Laptop", 20)}</span><span class="devname">${esc(label)}</span>${svg("ChevronDown", 13)}`;
     }
   }
+  function rulesConflictKey() {
+    if (!rulesDiffer()) return "";
+    const dev = ui.state?.local_device;
+    const sha = dev?.rules?.canonical_source?.sha256_short || "";
+    const targets = (dev?.rules?.targets || [])
+      .filter((t) => t.status === "drifted")
+      .map((t) => `${t.client_id}:${t.mtime || ""}`)
+      .sort()
+      .join("|");
+    return `${sha}|${targets}`;
+  }
+  function shouldShowRulesBubble() {
+    if (isDemo() || !rulesDiffer()) return false;
+    const key = rulesConflictKey();
+    return Boolean(key) && readStorage(LS_RULES_ALERT_ACK) !== key;
+  }
+  function ackRulesAlert() {
+    const key = rulesConflictKey();
+    if (key) writeStorage(LS_RULES_ALERT_ACK, key);
+  }
   function navTabs() {
     const count = board.groups.reduce((n, g) => n + (g.device.automations || []).filter(running).length, 0);
-    const rulesAlert = !isDemo() && rulesDiffer();
+    if (ui.helperConnected && !rulesDiffer() && readStorage(LS_RULES_ALERT_ACK)) {
+      writeStorage(LS_RULES_ALERT_ACK, null);
+    }
+    const showBubble = shouldShowRulesBubble();
     return [
       ["skills", "Layers", "Skills", board.items.length, false],
-      ["rules", "FileText", "全局规则", rulesAlert ? "有差异" : null, rulesAlert],
+      ["rules", "FileText", "全局规则", showBubble ? "待合并" : null, showBubble],
       ["tasks", "Clock3", "定时任务", count, false],
     ]
       .map(
-        ([id, icon, title, n, isWarn]) =>
-          `<button type="button" class="${ui.activeTab === id ? "on" : ""}" data-tab="${id}" aria-pressed="${ui.activeTab === id}">${svg(icon, 17)}${title}${n != null ? '<span class="count' + (isWarn ? " is-warn" : "") + '">' + esc(n) + "</span>" : ""}</button>`,
+        ([id, icon, title, n, isBubble]) =>
+          `<button type="button" class="${ui.activeTab === id ? "on" : ""}" data-tab="${id}" aria-pressed="${ui.activeTab === id}">${svg(icon, 17)}${title}${n != null ? (isBubble ? '<span class="nav-bubble" aria-label="系统规则有差异待合并">' + esc(n) + "</span>" : '<span class="count">' + esc(n) + "</span>") : ""}</button>`,
       )
       .join("");
   }
@@ -2568,6 +2592,7 @@
     if (data.action) return runCommand(data.action);
     if (data.syncKind) return openSyncPlanModal(data.syncKind, data.syncId, data.syncAction, data.syncClient || "");
     if (data.tab) {
+      if (data.tab === "rules") ackRulesAlert();
       ui.activeTab = data.tab;
       render();
       if (!isDemo()) {
