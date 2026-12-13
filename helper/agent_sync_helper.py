@@ -42,7 +42,7 @@ import time
 from typing import Any
 from urllib.parse import parse_qs, urlparse
 
-HELPER_VERSION = "2.5.1"
+HELPER_VERSION = "2.5.2"
 DEFAULT_PORT = 4392
 WATCH_INTERVAL_SECONDS = 300
 SYNC_COOLDOWN_SECONDS = 8.0
@@ -335,12 +335,137 @@ def detect_macos_system_proxies() -> dict[str, str]:
     return dict(proxies)
 
 
+_NETWORK_RETRY_DELAYS: tuple[float, ...] = (0.4, 1.0)
+_TRANSIENT_NETWORK_MSG = "连接 GitHub 网络超时或中断，请检查网络或代理后重试。"
+_NON_TRANSIENT_ERROR_MARKERS = (
+    "http 400",
+    "http 401",
+    "http 403",
+    "http 404",
+    "http 409",
+    "http 422",
+    "not found",
+    "permission denied",
+    "repository not found",
+    "authentication failed",
+    "could not read username",
+    "gh auth login",
+    "not logged into",
+    "bad credentials",
+    "non-fast-forward",
+    "fetch first",
+    "[rejected]",
+)
+_TRANSIENT_NETWORK_MARKERS = (
+    ": eof",
+    "unexpected eof",
+    "early eof",
+    "end of file",
+    "connection reset",
+    "connection refused",
+    "connection closed",
+    "broken pipe",
+    "remote end hung up",
+    "tls handshake",
+    "ssl_error_syscall",
+    "ssl connect error",
+    "gnutls_handshake",
+    "schannel",
+    "http2",
+    "stream error",
+    "i/o timeout",
+    "timed out",
+    "operation timed out",
+    "context deadline exceeded",
+    "proxyconnect",
+    "proxy connect",
+    "could not resolve host",
+    "no such host",
+    "temporary failure in name resolution",
+    "network is unreachable",
+    "host is unreachable",
+    "http 500",
+    "http 502",
+    "http 503",
+    "http 504",
+    "bad gateway",
+    "service unavailable",
+    "gateway timeout",
+    "internal server error",
+    "unable to access 'https://",
+    "failed to connect to ",
+)
+_GH_AUTH_ERROR_MARKERS = (
+    "http 401",
+    "bad credentials",
+    "gh auth login",
+    "not logged into",
+    "authentication failed",
+    "no oauth token",
+)
+
+
+class TransientNetworkError(RuntimeError):
+    """Raised when GitHub / Git network calls fail due to transient transport or proxy errors."""
+
+
+def _is_transient_network_error(returncode: int, stderr: str) -> bool:
+    if returncode == 0:
+        return False
+    err = (stderr or "").lower()
+    if any(marker in err for marker in _NON_TRANSIENT_ERROR_MARKERS):
+        return False
+    if returncode == 124:
+        return True
+    if err.strip() == "eof":
+        return True
+    return any(marker in err for marker in _TRANSIENT_NETWORK_MARKERS)
+
+
+def _is_gh_auth_error(stderr: str) -> bool:
+    err = (stderr or "").lower()
+    return any(marker in err for marker in _GH_AUTH_ERROR_MARKERS)
+
+
+def _log_cmd_failure(
+    args: list[str],
+    result: subprocess.CompletedProcess[str],
+    *,
+    attempt: int = 1,
+    max_attempts: int = 1,
+) -> None:
+    try:
+        cmd_label = " ".join(args[:4])
+        cmd_label = scrub_home_path(cmd_label, Path.home())
+        err_lines = [line.strip() for line in (result.stderr or "").splitlines() if line.strip()]
+        picked = next((line for line in err_lines if not line.startswith("To ")), err_lines[0] if err_lines else "")
+        err_line = picked[:240]
+        err_line = scrub_home_path(err_line, Path.home())
+        err_line = re.sub(r"\bgh[opsu]_[A-Za-z0-9_]+\b", "gh***", err_line)
+        print(
+            f"[{now_local_iso()}] cmd failed ({attempt}/{max_attempts}) rc={result.returncode} cmd={cmd_label!r} err={err_line!r}",
+            file=sys.stderr,
+            flush=True,
+        )
+    except Exception:
+        pass
+
+
 def run_cmd(args: list[str], cwd: Path | None = None, timeout: float = 25.0, *, git_index: Path | None = None) -> subprocess.CompletedProcess[str]:
     env = dict(os.environ)
     if git_index:
         env["GIT_INDEX_FILE"] = str(git_index)
     if args[0] == "git":
         env["GIT_TERMINAL_PROMPT"] = "0"
+        try:
+            cfg_n = int(env.get("GIT_CONFIG_COUNT") or "0")
+        except ValueError:
+            cfg_n = 0
+        existing_keys = {env.get(f"GIT_CONFIG_KEY_{i}", "").lower() for i in range(cfg_n)}
+        if "http.version" not in existing_keys:
+            env["GIT_CONFIG_COUNT"] = str(cfg_n + 1)
+            env[f"GIT_CONFIG_KEY_{cfg_n}"] = "http.version"
+            env[f"GIT_CONFIG_VALUE_{cfg_n}"] = "HTTP/1.1"
     extra_paths = [
         str(Path.home() / ".local/bin"),
         "/opt/homebrew/bin",
@@ -374,6 +499,30 @@ def run_cmd(args: list[str], cwd: Path | None = None, timeout: float = 25.0, *, 
         )
     except OSError as exc:
         return subprocess.CompletedProcess(args=args, returncode=127, stdout="", stderr=str(exc))
+
+
+def _run_network_cmd(
+    args: list[str],
+    cwd: Path | None = None,
+    timeout: float = 30.0,
+    *,
+    git_index: Path | None = None,
+    max_attempts: int = 3,
+) -> subprocess.CompletedProcess[str]:
+    attempts = max(1, max_attempts)
+    result = subprocess.CompletedProcess(args=args, returncode=1, stdout="", stderr="")
+    for attempt in range(1, attempts + 1):
+        result = run_cmd(args, cwd=cwd, timeout=timeout, git_index=git_index)
+        if result.returncode == 0:
+            return result
+        _log_cmd_failure(args, result, attempt=attempt, max_attempts=attempts)
+        if attempt < attempts and _is_transient_network_error(result.returncode, result.stderr):
+            delay = _NETWORK_RETRY_DELAYS[min(attempt - 1, len(_NETWORK_RETRY_DELAYS) - 1)]
+            if delay > 0:
+                time.sleep(delay)
+            continue
+        break
+    return result
 
 
 # ---------------------------------------------------------------------------
@@ -1424,8 +1573,8 @@ def origin_skill_hash(repo: Path, skill_name: str, ref: str = "origin/main") -> 
 
 def read_remote_ledger_devices(repo: Path, local_device_id: str, *, fetch: bool = False) -> list[dict[str, Any]]:
     if fetch:
-        run_cmd(
-            ["git", "-c", "http.version=HTTP/1.1", "fetch", "--no-tags", "origin", "refs/heads/sync-ledger:refs/remotes/origin/sync-ledger"],
+        _run_network_cmd(
+            ["git", "fetch", "--no-tags", "origin", "refs/heads/sync-ledger:refs/remotes/origin/sync-ledger"],
             cwd=repo,
             timeout=15.0,
         )
@@ -1858,9 +2007,9 @@ def build_board_state(
     repo = get_active_repo_dir(home_path, cfg, explicit_repo=repo_dir)
     refresh_error = None
     if repo and fetch_remote:
-        refreshed = run_cmd(["git", "fetch", "--no-tags", "origin",
-                             "refs/heads/main:refs/remotes/origin/main",
-                             "refs/heads/sync-ledger:refs/remotes/origin/sync-ledger"], cwd=repo, timeout=20)
+        refreshed = _run_network_cmd(["git", "fetch", "--no-tags", "origin",
+                                      "refs/heads/main:refs/remotes/origin/main",
+                                      "refs/heads/sync-ledger:refs/remotes/origin/sync-ledger"], cwd=repo, timeout=20)
         if refreshed.returncode:
             refresh_error = "暂时无法更新 GitHub 数据，显示上次记录。"
     local_dev = collect_device_snapshot(home=home_path, repo_dir=repo, cfg=cfg)
@@ -2642,7 +2791,7 @@ def commit_removal(repo: Path, cfg: dict, name: str, revision: str, *, restore: 
         commit = git("-c", "user.name=Agent Sync", "-c", "user.email=agent-sync@users.noreply.github.com",
                      "commit-tree", git("write-tree"), "-p", revision, "-m", msg)
         _checked(["git", "push", "origin", f"{commit}:refs/heads/main"],
-                 "GitHub 写入失败，可能有其他电脑刚刚更新。请刷新后重试。", repo)
+                 "GitHub 写入失败，可能有其他电脑刚刚更新。请刷新后重试。", repo, retry_network=True)
         return commit
 
 
@@ -2736,9 +2885,16 @@ def apply_removal(home: Path, repo: Path, cfg: dict, plan: dict, backup: Path) -
         for src, dest in reversed(moved):
             if not os.path.lexists(src):
                 dest.rename(src)
-        return {"ok": False, "status": HTTPStatus.CONFLICT, "error": str(exc)}
+        status = HTTPStatus.BAD_GATEWAY if isinstance(exc, TransientNetworkError) else HTTPStatus.CONFLICT
+        return {"ok": False, "status": status, "error": str(exc)}
     managed_receipt(home, name).unlink(missing_ok=True)
-    ledger = publish_snapshot_to_ledger(home=home, repo_dir=repo, force=True, fetch_main=False)
+    ledger = publish_snapshot_to_ledger(
+        home=home,
+        repo_dir=repo,
+        force=True,
+        fetch_main=False,
+        skip_repo_verify=(action == "delete" and bool(cfg.get("verified_github"))),
+    )
     return {"ok": True, "action": action, "kind": "skill", "id": name, "ledger": ledger,
             "message": "已从本机删除" if action == "accept_delete" else "本机和 GitHub 已删除，其他电脑待确认。"}
 
@@ -2763,7 +2919,7 @@ def preview_action_plan(
         if not repo or kind != "skill":
             return None
         try:
-            _checked(["git", "fetch", "--no-tags", "origin", "main"], "无法连接 GitHub，请稍后重试。", repo)
+            _checked(["git", "fetch", "--no-tags", "origin", "main"], "无法连接 GitHub，请稍后重试。", repo, retry_network=True)
             return removal_plan(home, repo, cfg, item_id, action)
         except (OSError, RuntimeError, ValueError) as exc:
             return {"read_only_plan": True, "title": "无法处理这项技能", "summary": str(exc), "target": item_id}
@@ -2874,7 +3030,7 @@ def preview_action_plan(
     repo_name = cfg.get("github_repo") or "GitHub 私有库"
 
     if action in ("push", "pull"):
-        if run_cmd(["git", "fetch", "--no-tags", "origin", "main"], cwd=repo, timeout=15.0).returncode:
+        if _run_network_cmd(["git", "fetch", "--no-tags", "origin", "main"], cwd=repo, timeout=15.0).returncode:
             return {"read_only_plan": True, "summary": "无法读取最新版本，请检查网络后重试。", "title": "无法连接 GitHub"}
     deleted = removal_records(repo)
     if kind == "skill" and item_id in deleted:
@@ -3187,6 +3343,8 @@ def execute_action(
     if action == "push" and cfg.get("verified_github"):
         try:
             verify_private_repo(cfg["github_repo"], repo)
+        except TransientNetworkError as exc:
+            return {"ok": False, "status": HTTPStatus.BAD_GATEWAY, "error": str(exc)}
         except (RuntimeError, ValueError) as exc:
             return {"ok": False, "status": HTTPStatus.FORBIDDEN, "error": str(exc)}
 
@@ -3338,14 +3496,22 @@ def execute_action(
                 commit = git("-c", "user.name=Agent Sync", "-c", "user.email=agent-sync@users.noreply.github.com",
                              "commit-tree", new_tree, "-p", revision, "-m", commit_msg)
                 _checked(["git", "push", "origin", f"{commit}:refs/heads/main"],
-                         "推送失败，仓库可能已更新。请刷新并检查权限后重试。", repo)
+                         "推送失败，仓库可能已更新。请刷新并检查权限后重试。", repo, retry_network=True)
             head_sha = commit[:7]
+    except TransientNetworkError as exc:
+        return {"ok": False, "status": HTTPStatus.BAD_GATEWAY, "error": str(exc)}
     except RuntimeError as exc:
         return {"ok": False, "status": HTTPStatus.CONFLICT, "error": str(exc)}
     for rel in scoped_paths:
         if rel.startswith("skills/"):
             remember_managed_skill(home, repo, cfg, rel.split("/", 1)[1])
-    ledger_res = publish_snapshot_to_ledger(home=home, repo_dir=repo, force=True, fetch_main=False)
+    ledger_res = publish_snapshot_to_ledger(
+        home=home,
+        repo_dir=repo,
+        force=True,
+        fetch_main=False,
+        skip_repo_verify=bool(cfg.get("verified_github")),
+    )
     return {
         "ok": True,
         "action": "push",
@@ -3390,6 +3556,7 @@ def publish_snapshot_to_ledger(
     dry_run: bool = False,
     fetch_main: bool = True,
     binding: dict[str, Any] | None = None,
+    skip_repo_verify: bool = False,
 ) -> dict[str, Any]:
     home_path = (home or Path.home()).expanduser()
     cfg = binding or load_config(home_path)
@@ -3399,7 +3566,7 @@ def publish_snapshot_to_ledger(
     if not repo:
         return {"ok": True, "mode": "local", "changed": False, "pushed": False, "message": "单机模式无需上报云端"}
 
-    if fetch_main and run_cmd(["git", "fetch", "--no-tags", "origin", "main"], cwd=repo, timeout=15).returncode:
+    if fetch_main and _run_network_cmd(["git", "fetch", "--no-tags", "origin", "main"], cwd=repo, timeout=15).returncode:
         return {"ok": False, "error": "无法读取 GitHub 主分支。请检查网络和仓库权限。"}
 
     if fetch_main and not dry_run and not binding:
@@ -3453,7 +3620,7 @@ def publish_snapshot_to_ledger(
     if not re.fullmatch(r"[A-Za-z0-9_.-]+", device_id):
         return {"ok": False, "error": "设备编号无效"}
     try:
-        if cfg.get("verified_github"):
+        if cfg.get("verified_github") and not skip_repo_verify:
             verify_private_repo(cfg["github_repo"], repo)
         sha = write_device_record(repo, rel_file, payload_text)
     except RuntimeError as exc:
@@ -3465,9 +3632,23 @@ def publish_snapshot_to_ledger(
             "display_name": snap["device"]["display_name"], "commit": sha, "synced_at": now_s}
 
 
-def _checked(args: list[str], message: str, cwd: Path | None = None, *, index: Path | None = None) -> str:
-    result = run_cmd(args, cwd=cwd, timeout=30, git_index=index)
+def _checked(
+    args: list[str],
+    message: str,
+    cwd: Path | None = None,
+    *,
+    index: Path | None = None,
+    retry_network: bool = False,
+) -> str:
+    if retry_network:
+        result = _run_network_cmd(args, cwd=cwd, timeout=30, git_index=index)
+    else:
+        result = run_cmd(args, cwd=cwd, timeout=30, git_index=index)
+        if result.returncode:
+            _log_cmd_failure(args, result)
     if result.returncode:
+        if retry_network and _is_transient_network_error(result.returncode, result.stderr):
+            raise TransientNetworkError(_TRANSIENT_NETWORK_MSG)
         raise RuntimeError(message)
     return result.stdout.strip()
 
@@ -3480,7 +3661,13 @@ def write_device_record(repo: Path, rel_file: str, payload: str) -> str:
         index = Path(temp) / "index"
 
         def git(*args: str) -> str:
-            return _checked(["git", *args], f"设备状态写入失败（{args[0]}），请检查 GitHub 连接和权限。", repo, index=index)
+            return _checked(
+                ["git", *args],
+                f"设备状态写入失败（{args[0]}），请检查 GitHub 连接和权限。",
+                repo,
+                index=index,
+                retry_network=(args[0] in ("ls-remote", "fetch")),
+            )
 
         def put(name: str, content: str) -> None:
             file = Path(temp) / "blob"
@@ -3501,13 +3688,15 @@ def write_device_record(repo: Path, rel_file: str, payload: str) -> str:
             put(rel_file, payload)
             commit = git("-c", "user.name=Agent Sync", "-c", "user.email=agent-sync@users.noreply.github.com",
                          "commit-tree", git("write-tree"), *parent, "-m", f"Update {rel_file}")
-            pushed = run_cmd(["git", "push", "origin", f"{commit}:{ref}"], cwd=repo, timeout=25)
+            pushed = _run_network_cmd(["git", "push", "origin", f"{commit}:{ref}"], cwd=repo, timeout=25)
             if pushed.returncode == 0:
                 # Read back the remote record, allowing intervening commits by other devices.
                 git("fetch", "--no-tags", "origin", f"{ref}:{tracking}")
                 if git_read_ref_blob(repo, tracking, rel_file) == payload.encode():
                     return commit[:7]
                 raise RuntimeError("未能在 GitHub 核实这台电脑的记录，请刷新后重试。")
+            if _is_transient_network_error(pushed.returncode, pushed.stderr):
+                raise TransientNetworkError(_TRANSIENT_NETWORK_MSG)
             latest = git("ls-remote", "--heads", "origin", ref)
             if not latest or (parent and latest.split()[0] == parent[-1]):
                 break
@@ -3515,8 +3704,11 @@ def write_device_record(repo: Path, rel_file: str, payload: str) -> str:
 
 
 def github_login() -> str:
-    login = _checked(["gh", "api", "--hostname", "github.com", "user", "--jq", ".login"],
-                     "请安装 GitHub CLI 并在浏览器登录 GitHub，再重试。")
+    login = _checked(
+        ["gh", "api", "--hostname", "github.com", "user", "--jq", ".login"],
+        "请安装 GitHub CLI 并在浏览器登录 GitHub，再重试。",
+        retry_network=True,
+    )
     if not re.fullmatch(r"[A-Za-z0-9-]+", login):
         raise RuntimeError("无法确认 GitHub 账号。")
     return login
@@ -3527,7 +3719,14 @@ def verify_private_repo(slug: str, repo: Path | None = None) -> None:
         raise RuntimeError("仓库格式应为 用户名/仓库名")
     if slug.split("/")[0].lower() != github_login().lower():
         raise RuntimeError("登录账号与仓库所有者不符，请用第一台电脑的 GitHub 账号登录。")
-    raw = _checked(["gh", "api", "--hostname", "github.com", f"repos/{slug}"], "未找到同步仓库，或当前账号无权访问。")
+    result = _run_network_cmd(["gh", "api", "--hostname", "github.com", f"repos/{slug}"], timeout=30)
+    if result.returncode:
+        if _is_transient_network_error(result.returncode, result.stderr):
+            raise TransientNetworkError(_TRANSIENT_NETWORK_MSG)
+        if _is_gh_auth_error(result.stderr):
+            raise RuntimeError("GitHub 登录已失效，请重新运行 gh auth login 后重试。")
+        raise RuntimeError("未找到同步仓库，或当前账号无权访问。")
+    raw = result.stdout.strip()
     info = json.loads(raw)
     if (info.get("private") is not True or (info.get("full_name") or "").lower() != slug.lower()
             or not (info.get("permissions") or {}).get("push")):
@@ -3553,7 +3752,9 @@ def bind_github_repo(home: Path, repo_slug: str, *, local_repo_dir: Path | None 
         default_dir = expand_path(cfg["sync_repo_dir"], home) if cfg.get("sync_repo_dir") else agent_sync_dir(home) / "repo"
         target = (local_repo_dir or default_dir).expanduser()
         if create and not cfg.get("github_repo") and not (target / ".git").exists():
-            lookup = run_cmd(["gh", "api", "--hostname", "github.com", f"repos/{slug}", "--silent"])
+            lookup = _run_network_cmd(["gh", "api", "--hostname", "github.com", f"repos/{slug}", "--silent"])
+            if lookup.returncode and _is_transient_network_error(lookup.returncode, lookup.stderr):
+                raise TransientNetworkError(_TRANSIENT_NETWORK_MSG)
             if lookup.returncode and "404" in lookup.stderr:
                 _checked(["gh", "api", "--hostname", "github.com", "user/repos", "-f", "name=agent-sync-data", "-F", "private=true", "--silent"], "创建 GitHub 私有仓库失败。")
         verify_private_repo(slug)
@@ -3568,7 +3769,12 @@ def bind_github_repo(home: Path, repo_slug: str, *, local_repo_dir: Path | None 
             _checked(["git", "config", "--local", "--add", "credential.https://github.com.helper", "!gh auth git-credential"],
                      "无法配置同步仓库的登录方式。", target)
         def git(*args: str) -> str:
-            return _checked(["git", *args], f"仓库初始化失败（{args[0]}），请检查账号权限和网络。", target)
+            return _checked(
+                ["git", *args],
+                f"仓库初始化失败（{args[0]}），请检查账号权限和网络。",
+                target,
+                retry_network=(args[0] in ("ls-remote", "fetch", "push")),
+            )
 
         branches = git("ls-remote", "--heads", "origin")
         if not branches:
@@ -3597,7 +3803,14 @@ def bind_github_repo(home: Path, repo_slug: str, *, local_repo_dir: Path | None 
             if not read_remote_ledger_devices(target, cfg["device_id"]):
                 raise RuntimeError("未找到另一台电脑的记录，请先在第一台电脑开启同步。")
         cfg.update(mode="github", github_repo=slug, sync_repo_dir=str(target), verified_github=True)
-        ledger = publish_snapshot_to_ledger(home=home, repo_dir=target, force=True, fetch_main=False, binding=cfg)
+        ledger = publish_snapshot_to_ledger(
+            home=home,
+            repo_dir=target,
+            force=True,
+            fetch_main=False,
+            binding=cfg,
+            skip_repo_verify=True,
+        )
         if not ledger.get("ok"):
             return {"ok": False, "error": ledger.get("error") or "无法核实设备记录。"}
         save_config(home, cfg)

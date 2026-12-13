@@ -345,3 +345,121 @@ class Connections(unittest.TestCase):
                 self.assertEqual(health["device_id"], res["device"]["id"])
             finally:
                 server.shutdown()
+
+    def test_transient_network_errors_retry_and_report_truthfully(self):
+        a = self.first
+        skill = a / ".claude/skills/net-check/SKILL.md"
+        skill.parent.mkdir(parents=True)
+        skill.write_text("---\ndescription: network retry test\n---\nBody.\n")
+        self.check(self.connect(a, first=True))
+
+        # 1. Transient EOF on gh api repos/{slug} recovers automatically on retry.
+        repo_calls = {"n": 0}
+        real_stub = helper.run_cmd
+
+        def flaky_repo_stub(args, cwd=None, **kwargs):
+            if args[0] == "gh" and f"repos/{self.slug}" in args:
+                repo_calls["n"] += 1
+                if repo_calls["n"] <= 2:
+                    return subprocess.CompletedProcess(
+                        args, 1, "", f'Get "https://api.github.com/repos/{self.slug}": EOF\n'
+                    )
+            return real_stub(args, cwd=cwd, **kwargs)
+
+        with patch.object(helper, "_NETWORK_RETRY_DELAYS", (0.0, 0.0)), \
+                patch.object(helper, "run_cmd", side_effect=flaky_repo_stub):
+            res = helper.execute_action(
+                home=a, repo=a / ".agent-sync/repo", action="push", kind="skill", item_id="net-check"
+            )
+            self.check(res)
+            # 2 failed EOF attempts + 1 succeeded attempt, and no redundant second verify_private_repo in ledger publish
+            self.assertEqual(repo_calls["n"], 3)
+
+        # 2. Persistent EOF reports network error (HTTP 502), never misleading "repo not found / no access" (403).
+        skill.write_text("---\ndescription: network retry test\n---\nUpdated.\n")
+        eof_calls = {"n": 0}
+
+        def always_eof_stub(args, cwd=None, **kwargs):
+            if args[0] == "gh" and f"repos/{self.slug}" in args:
+                eof_calls["n"] += 1
+                return subprocess.CompletedProcess(
+                    args, 1, "", f'Get "https://api.github.com/repos/{self.slug}": EOF\n'
+                )
+            return real_stub(args, cwd=cwd, **kwargs)
+
+        with patch.object(helper, "_NETWORK_RETRY_DELAYS", (0.0, 0.0)), \
+                patch.object(helper, "run_cmd", side_effect=always_eof_stub):
+            failed = helper.execute_action(
+                home=a, repo=a / ".agent-sync/repo", action="push", kind="skill", item_id="net-check"
+            )
+            self.assertFalse(failed["ok"])
+            self.assertEqual(failed["status"], 502)
+            self.assertIn("网络", failed["error"])
+            self.assertNotIn("未找到同步仓库", failed["error"])
+            self.assertEqual(eof_calls["n"], 3)
+
+        # 3. Real HTTP 404 does not retry and keeps the missing-repo message.
+        not_found_calls = {"n": 0}
+
+        def not_found_stub(args, cwd=None, **kwargs):
+            if args[0] == "gh" and f"repos/{self.slug}" in args:
+                not_found_calls["n"] += 1
+                return subprocess.CompletedProcess(args, 1, "", "gh: Not Found (HTTP 404)\n")
+            return real_stub(args, cwd=cwd, **kwargs)
+
+        with patch.object(helper, "_NETWORK_RETRY_DELAYS", (0.0, 0.0)), \
+                patch.object(helper, "run_cmd", side_effect=not_found_stub):
+            missing = helper.execute_action(
+                home=a, repo=a / ".agent-sync/repo", action="push", kind="skill", item_id="net-check"
+            )
+            self.assertFalse(missing["ok"])
+            self.assertEqual(missing["status"], 403)
+            self.assertIn("未找到同步仓库", missing["error"])
+            self.assertEqual(not_found_calls["n"], 1)
+
+        # 4. Transient TLS timeout on github_login recovers and persistent timeout reports network error.
+        user_calls = {"n": 0}
+
+        def flaky_user_stub(args, cwd=None, **kwargs):
+            if args[0] == "gh" and "user" in args:
+                user_calls["n"] += 1
+                if user_calls["n"] == 1:
+                    return subprocess.CompletedProcess(
+                        args, 1, "", 'Get "https://api.github.com/user": net/http: TLS handshake timeout\n'
+                    )
+            return real_stub(args, cwd=cwd, **kwargs)
+
+        with patch.object(helper, "_NETWORK_RETRY_DELAYS", (0.0, 0.0)), \
+                patch.object(helper, "run_cmd", side_effect=flaky_user_stub):
+            self.assertEqual(helper.github_login(), self.login)
+            self.assertEqual(user_calls["n"], 2)
+
+        def always_timeout_user(args, cwd=None, **kwargs):
+            if args[0] == "gh" and "user" in args:
+                return subprocess.CompletedProcess(args, 124, "", "Command timed out after 30s")
+            return real_stub(args, cwd=cwd, **kwargs)
+
+        with patch.object(helper, "_NETWORK_RETRY_DELAYS", (0.0, 0.0)), \
+                patch.object(helper, "run_cmd", side_effect=always_timeout_user):
+            with self.assertRaises(helper.TransientNetworkError):
+                helper.github_login()
+
+        # 5. Transient SSL_ERROR_SYSCALL on git push recovers without misreporting permission error.
+        push_calls = {"n": 0}
+
+        def flaky_push_stub(args, cwd=None, **kwargs):
+            if args[0] == "git" and "push" in args:
+                push_calls["n"] += 1
+                if push_calls["n"] == 1:
+                    return subprocess.CompletedProcess(
+                        args,
+                        128,
+                        "",
+                        "fatal: unable to access 'https://github.com/alice/agent-sync-data.git/': LibreSSL SSL_ERROR_SYSCALL in connection to github.com:443\n",
+                    )
+            return real_stub(args, cwd=cwd, **kwargs)
+
+        with patch.object(helper, "_NETWORK_RETRY_DELAYS", (0.0, 0.0)), \
+                patch.object(helper, "run_cmd", side_effect=flaky_push_stub):
+            self.check(helper.publish_snapshot_to_ledger(home=a, force=True))
+            self.assertEqual(push_calls["n"], 2)
