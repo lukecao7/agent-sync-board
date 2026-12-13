@@ -293,7 +293,9 @@ test("public assets and install scripts stay synced and free of personal leaks o
   assert.ok(appJs.includes("openCrossDeviceModal"));
   assert.ok(appJs.includes("isLocalHostOrigin ? window.location.origin : DEFAULT_HELPER_BASE"));
   assert.ok(appJs.includes("agent_sync_theme"));
-  assert.ok(indexHtml.includes('id="btn-theme"'));
+  assert.match(indexHtml, /id="btn-theme"[^>]*data-menu="appearance"[^>]*aria-label="外观"/);
+  assert.match(indexHtml, /id="btn-feedback"[^>]*data-action="feedback"[^>]*aria-label="反馈"/);
+  assert.doesNotMatch(indexHtml + appJs, /btn-more/);
   assert.ok(stylesCss.includes(':root[data-theme="dark"]'));
 });
 

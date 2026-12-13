@@ -259,9 +259,6 @@ summary:focus-visible {
   color: var(--text);
   flex-shrink: 0;
 }
-.more .i {
-  stroke-width: 2.4;
-}
 .round:hover,
 .preview:hover,
 .dev:hover,
@@ -1907,9 +1904,6 @@ aside button:hover {
   }
   .tour {
     font-size: 13px;
-  }
-  [data-mode="welcome"] .appearance {
-    display: none;
   }
   dialog:not(#confirm),
   dialog.detail {
