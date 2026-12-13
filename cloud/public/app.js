@@ -1,6 +1,6 @@
 (() => {
   const APP_VERSION = "2.5.2";
-  const HELPER_RELEASE = "2.5.1";
+  const HELPER_RELEASE = "2.5.2";
   const AGENT_EXAMPLES = "WorkBuddy、Antigravity、Codex 或 Claude Code";
   const params = new URLSearchParams(window.location.search);
   const initTab = params.get("tab");
