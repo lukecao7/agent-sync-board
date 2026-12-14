@@ -329,7 +329,7 @@ test("both entry routes serve the app and upgrade prompts target the published h
   const demo = fs.readFileSync("api/_lib/demo-data.mjs", "utf8");
   assert.equal(demo.match(/const helperRelease = "([^"]+)"/)?.[1], version);
   const html = fs.readFileSync("public/index.html", "utf8");
-  assert.match(html, /\/app\.js\?v=16/);
+  assert.match(html, /\/app\.js\?v=17/);
 });
 
 test("installation, connecting and joining use separate prompts and the board route", () => {
@@ -357,6 +357,9 @@ test("installation, connecting and joining use separate prompts and the board ro
   assert.ok(join.indexOf("--review-setup") > join.indexOf("connected_peers"));
   assert.ok(prompts.enable_cross_device.indexOf("--review-setup") > prompts.enable_cross_device.indexOf("ledger.ok"));
   assert.match(join, /--join-github alice\/sync-data/);
+  assert.match(join, /--switch-repo/);
+  assert.match(prompts.enable_cross_device, /--join-github/);
+  assert.match(prompts.enable_cross_device, /pending_delete/);
   assert.doesNotMatch(join, /--connect-github/);
   assert.match(join, /connected_peers/);
 });

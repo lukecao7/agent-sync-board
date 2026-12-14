@@ -606,3 +606,49 @@ class Connections(unittest.TestCase):
         board_b = helper.build_board_state(home=b, fetch_remote=True)
         peer_names = [d["device"]["display_name"] for d in board_b["devices"]]
         self.assertIn("Personal Mac", peer_names)
+
+    def test_join_github_switch_repo_requires_flag_and_preserves_display_name(self):
+        a, b = self.first, self.second
+        # Device A initializes the primary repo (alice/agent-sync-data)
+        self.check(self.connect(a, first=True))
+        # Device B accidentally initialized a separate repo first and renamed itself to "Personal Mac"
+        other_bare = self.root / "other-bare.git"
+        other_slug = "alice/other-sync-repo"
+        self.assertEqual(self._real_run_cmd(["git", "init", "--bare", str(other_bare)]).returncode, 0)
+
+        real_run = helper.run_cmd
+
+        def dual_repo_stub(args, cwd=None, **kwargs):
+            if args[:2] == ["gh", "api"] and f"repos/{other_slug}" in args:
+                return subprocess.CompletedProcess(
+                    args,
+                    0,
+                    json.dumps({"private": True, "full_name": other_slug, "permissions": {"push": True}}),
+                    "",
+                )
+            if f"https://github.com/{other_slug}.git" in args:
+                patched = [str(other_bare) if a == f"https://github.com/{other_slug}.git" else a for a in args]
+                return self._real_run_cmd(patched, cwd=cwd, **kwargs)
+            if args[:3] == ["git", "remote", "get-url"]:
+                raw = self._real_run_cmd(args, cwd=cwd, **kwargs)
+                if raw.stdout.strip() == str(other_bare):
+                    return subprocess.CompletedProcess(args, 0, f"https://github.com/{other_slug}.git\n", "")
+            return real_run(args, cwd=cwd, **kwargs)
+
+        with patch.object(helper, "run_cmd", side_effect=dual_repo_stub):
+            self.check(helper.bind_github_repo(b, other_slug))
+            self.assertTrue(helper.HelperRuntime(b, 0).rename_device("Personal Mac", False)["ok"])
+            # Without --switch-repo, joining Device A's repo must be refused and point to --switch-repo.
+            refused = helper.bind_github_repo(b, self.slug, join=True)
+            self.assertFalse(refused["ok"])
+            self.assertIn("--switch-repo", refused["error"])
+            self.assertEqual(helper.load_config(b)["github_repo"], other_slug)
+            # With --switch-repo, Device B archives the old managed checkout, joins Device A's repo, and preserves "Personal Mac".
+            switched = self.check(helper.bind_github_repo(b, self.slug, join=True, switch_repo=True))
+            self.assertEqual(switched["github_repo"], self.slug)
+            self.assertEqual(switched["switched_from"], other_slug)
+            self.assertEqual(switched["device"], "Personal Mac")
+            self.assertTrue(switched["connected_peers"])
+            self.assertTrue(list((b / ".agent-sync/backups").glob("*-repo-switch")))
+            board_a = helper.build_board_state(home=a, fetch_remote=True)
+            self.assertIn("Personal Mac", [d["device"]["display_name"] for d in board_a["devices"]])
