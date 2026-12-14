@@ -349,3 +349,16 @@ test("installation, connecting and joining use separate prompts and the board ro
   assert.doesNotMatch(join, /--connect-github/);
   assert.match(join, /connected_peers/);
 });
+
+test("board uses local-first fetch before background remote refresh and caches versioned static assets", () => {
+  const app = fs.readFileSync("public/app.js", "utf8");
+  assert.match(app, /async function refreshRemoteInBackground/);
+  assert.match(app, /fetchRemote = "background"/);
+  const { headers } = JSON.parse(fs.readFileSync("vercel.json", "utf8"));
+  const assetRule = headers.find((h) => h.source.includes("styles") && h.source.includes("app"));
+  assert.ok(assetRule);
+  assert.match(
+    assetRule.headers.find((h) => h.key === "Cache-Control")?.value || "",
+    /immutable/,
+  );
+});

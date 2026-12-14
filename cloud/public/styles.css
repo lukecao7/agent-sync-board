@@ -2147,6 +2147,14 @@ aside button:hover {
   transform: rotate(180deg);
   transition: transform 0.22s;
 }
+@keyframes spin {
+  to {
+    transform: rotate(360deg);
+  }
+}
+.refresh.is-spinning svg {
+  animation: spin 0.9s linear infinite;
+}
 dialog {
   margin: auto;
 }

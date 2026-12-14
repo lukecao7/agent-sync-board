@@ -681,6 +681,40 @@ class TestAgentSyncV1(unittest.TestCase):
             self.assertIn("Office Mac", res2["connected_peers"])
             self.assertEqual(helper.load_config(home)["local_only_skills"], ["my-private-tool"])
 
+    def test_batch_git_skill_hash_cache_invalidates_on_new_commit_and_skips_binary_regex(self) -> None:
+        """Batch origin_skill_hash matches local hash, refreshes on new commit, and skips binary files in content_signals."""
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp) / "repo"
+            repo.mkdir()
+            for args in (
+                ["git", "init", "-b", "main"],
+                ["git", "config", "user.name", "Test"],
+                ["git", "config", "user.email", "test@example.com"],
+            ):
+                self.assertEqual(helper.run_cmd(args, cwd=repo).returncode, 0)
+            self._write(repo / "skills/alpha/SKILL.md", "---\nname: alpha\ndescription: v1\n---\n")
+            (repo / "skills/alpha/logo.png").write_bytes(b"\x89PNG\r\n\x1a\n\x00internal.corp.local")
+            self.assertEqual(helper.run_cmd(["git", "add", "."], cwd=repo).returncode, 0)
+            self.assertEqual(helper.run_cmd(["git", "commit", "-m", "v1"], cwd=repo).returncode, 0)
+
+            h1 = helper.origin_skill_hash(repo, "alpha", ref="HEAD")
+            local_h1, _ = helper.skill_hash_and_mtime(repo / "skills/alpha")
+            self.assertEqual(h1, local_h1)
+
+            # Binary PNG must not trigger internal_network false positive in content_signals
+            pairs = helper.read_skill_dir_files(repo / "skills/alpha")
+            sigs = helper.content_signals(pairs)
+            self.assertEqual(sigs, ())
+
+            # Updating the skill commit must produce a new hash without stale cache
+            self._write(repo / "skills/alpha/SKILL.md", "---\nname: alpha\ndescription: v2\n---\n")
+            self.assertEqual(helper.run_cmd(["git", "add", "."], cwd=repo).returncode, 0)
+            self.assertEqual(helper.run_cmd(["git", "commit", "-m", "v2"], cwd=repo).returncode, 0)
+            h2 = helper.origin_skill_hash(repo, "alpha", ref="HEAD")
+            local_h2, _ = helper.skill_hash_and_mtime(repo / "skills/alpha")
+            self.assertEqual(h2, local_h2)
+            self.assertNotEqual(h1, h2)
+
 
 if __name__ == "__main__":
     unittest.main()
