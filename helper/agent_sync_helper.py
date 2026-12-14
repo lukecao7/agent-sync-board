@@ -44,7 +44,7 @@ import time
 from typing import Any
 from urllib.parse import parse_qs, urlparse
 
-HELPER_VERSION = "2.5.4"
+HELPER_VERSION = "2.5.5"
 DEFAULT_PORT = 4392
 WATCH_INTERVAL_SECONDS = 300
 SYNC_COOLDOWN_SECONDS = 8.0
@@ -2275,8 +2275,13 @@ def _collect_device_snapshot_inner(
     }
 
 
-def _iso_key(iso: str | None) -> str:
-    return str(iso or "")
+def _iso_key(iso: str | None) -> float:
+    if not iso:
+        return 0.0
+    try:
+        return datetime.fromisoformat(str(iso).replace("Z", "+00:00")).timestamp()
+    except ValueError:
+        return 0.0
 
 
 def build_board_state(
@@ -2374,16 +2379,21 @@ def _build_board_state_inner(
             skill_names.add(s["name"])
 
     removed = removal_records(repo) if repo else {}
+    pending_removed: dict[str, dict[str, Any]] = {}
     history = []
     for name, entry in removed.items():
         local = next((item for item in local_dev.get("skills", []) if item["name"] == name), None)
         if (local and local.get("scope") == "local_only") or name in cfg.get("local_only_skills", []):
             continue
+        is_pending = bool(local and repo and is_deletion_newer_than_local(repo, name, entry, local))
+        if is_pending:
+            pending_removed[name] = entry
         if not local:
             skill_names.discard(name)
-        history.append({"name": name, "deleted_at": entry.get("deleted_at"), "pending": bool(local),
-                        "recoverable": can_restore(repo, entry), "device_id": entry.get("device_id")})
-    history.sort(key=lambda rec: str(rec.get("deleted_at") or ""), reverse=True)
+        if entry.get("source") != "git_history" or is_pending:
+            history.append({"name": name, "deleted_at": entry.get("deleted_at"), "pending": is_pending,
+                            "recoverable": can_restore(repo, entry), "device_id": entry.get("device_id")})
+    history.sort(key=lambda rec: _iso_key(rec.get("deleted_at")), reverse=True)
 
     unified_skills: list[dict[str, Any]] = []
     for name in sorted(skill_names):
@@ -2465,6 +2475,12 @@ def _build_board_state_inner(
             c_sha = latest_dev.get("content_sha_short")
             c_at = latest_dev.get("mtime")
 
+        pending_entry = pending_removed.get(name) if scope != "local_only" else None
+        is_pending_delete = bool(local_s and pending_entry)
+        if is_pending_delete and pending_entry:
+            c_at = pending_entry.get("deleted_at") or c_at
+            c_source = "origin/main"
+
         unified_skills.append(
             {
                 "name": name,
@@ -2474,7 +2490,9 @@ def _build_board_state_inner(
                 "scope": scope,
                 "sensitivity": sensitivity,
                 "github_synced": gh_synced,
-                "pending_delete": bool(local_s and name in removed and scope != "local_only"),
+                "pending_delete": is_pending_delete,
+                "deleted_at": pending_entry.get("deleted_at") if is_pending_delete and pending_entry else None,
+                "deleted_by_device_id": pending_entry.get("device_id") if is_pending_delete and pending_entry else None,
                 "github_at": origin_ref["at"] if origin_ref else None,
                 "origin_sha_short": origin_ref["sha"] if origin_ref else None,
                 "origin_at": origin_ref["at"] if origin_ref else None,
@@ -2960,6 +2978,7 @@ def removal_records(repo: Path, ref: str = "origin/main") -> dict[str, dict]:
     if hit:
         return copy.deepcopy(cached)
     records = {}
+    existing_skills = set(_origin_skill_hashes_for_ref(repo, commit_sha).keys())
     files = run_cmd(["git", "ls-tree", "--name-only", commit_sha, "--", REMOVALS + "/"], cwd=repo)
     for path in files.stdout.splitlines():
         if not path.endswith(".json"):
@@ -2971,13 +2990,92 @@ def removal_records(repo: Path, ref: str = "origin/main") -> dict[str, dict]:
                 continue
             if not re.fullmatch("[0-9a-f]{40,64}", str(record.get("previous", ""))):
                 continue
-            if git_read_ref_blob(repo, commit_sha, f"skills/{name}/SKILL.md") is not None:
+            if name in existing_skills or git_read_ref_blob(repo, commit_sha, f"skills/{name}/SKILL.md") is not None:
                 continue
+            record["source"] = "tombstone"
             records[name] = record
         except (ValueError, AttributeError, TypeError):
             continue
+
+    # Also detect skills deleted directly via git commits/PRs (without a tombstone file).
+    log = run_cmd(
+        [
+            "git",
+            "-c",
+            "core.quotePath=false",
+            "log",
+            "--diff-filter=D",
+            "--name-only",
+            "--format=COMMIT:%H|%P|%cI",
+            commit_sha,
+            "--",
+            "skills/*/SKILL.md",
+        ],
+        cwd=repo,
+        timeout=8.0,
+    )
+    if log.returncode == 0 and log.stdout:
+        cur_parents: list[str] = []
+        cur_iso: str | None = None
+        for line in log.stdout.splitlines():
+            if line.startswith("COMMIT:"):
+                parts = line[7:].split("|")
+                cur_parents = [p for p in (parts[1] if len(parts) > 1 else "").split() if re.fullmatch("[0-9a-f]{40,64}", p)]
+                raw_iso = parts[2].strip() if len(parts) > 2 else ""
+                cur_iso = None
+                if raw_iso:
+                    try:
+                        cur_iso = datetime.fromisoformat(raw_iso.replace("Z", "+00:00")).astimezone().isoformat(timespec="seconds")
+                    except ValueError:
+                        cur_iso = raw_iso
+                continue
+            if not cur_parents or not line.startswith("skills/") or not line.endswith("/SKILL.md"):
+                continue
+            segs = line.split("/")
+            if len(segs) != 3:
+                continue
+            sname = segs[1]
+            if not valid_skill_name(sname) or sname in existing_skills or sname in records:
+                continue
+            prev_commit = next(
+                (p for p in cur_parents if git_read_ref_blob(repo, p, f"skills/{sname}/SKILL.md") is not None),
+                None,
+            )
+            if not prev_commit:
+                continue
+            records[sname] = {
+                "name": sname,
+                "previous": prev_commit,
+                "deleted_at": cur_iso,
+                "device_id": None,
+                "source": "git_history",
+            }
+
     _lru_set(_git_removal_records_cache, cache_key, records, max_size=64)
     return copy.deepcopy(records)
+
+
+def is_deletion_newer_than_local(
+    repo: Path,
+    name: str,
+    record: dict[str, Any],
+    local_s: dict[str, Any] | None,
+) -> bool:
+    """Return True when a remote deletion supersedes this machine's local skill copy."""
+    if not local_s:
+        return False
+    local_sha = local_s.get("content_sha_short")
+    prev_commit = record.get("previous")
+    prev_sha = origin_skill_hash(repo, name, prev_commit) if prev_commit else None
+    if local_sha and prev_sha and local_sha == prev_sha:
+        return True
+    if local_s.get("github_synced"):
+        return True
+    deleted_at = record.get("deleted_at")
+    local_mtime = local_s.get("mtime")
+    if deleted_at and local_mtime:
+        return _iso_key(deleted_at) > _iso_key(local_mtime)
+    return record.get("source") != "git_history"
 
 
 def can_restore(repo: Path, record: dict, ref: str = "origin/main") -> bool:
@@ -3043,11 +3141,20 @@ def removal_plan(home: Path, repo: Path, cfg: dict, name: str, action: str) -> d
 
     if action != "restore":
         previous = record["previous"] if record else ref
+        allowed_hashes = set()
         expected = origin_skill_hash(repo, name, previous)
+        if expected:
+            allowed_hashes.add(expected)
+        if action == "accept_delete":
+            # Also allow unmodified older git versions (e.g. local HEAD is an ancestor of origin/main).
+            if run_cmd(["git", "merge-base", "--is-ancestor", "HEAD", ref], cwd=repo).returncode == 0:
+                head_hash = origin_skill_hash(repo, name, "HEAD")
+                if head_hash:
+                    allowed_hashes.add(head_hash)
         for path in targets:
             if path.is_symlink() and not path.exists() and path.resolve() == (repo / "skills" / name).resolve():
                 continue
-            if not expected or not path.is_dir() or skill_hash_and_mtime(path)[0] != expected:
+            if not allowed_hashes or not path.is_dir() or skill_hash_and_mtime(path)[0] not in allowed_hashes:
                 raise RuntimeError("本机有不同版本或未同步的改动，已保留。请先核对文件。")
             if classify_skill_sensitivity(name, path, local_only_overrides=set(cfg.get("local_only_skills", [])),
                                           sync_allowed_overrides=set(cfg.get("sync_allowed_skills", [])))["local_only"]:
@@ -3073,7 +3180,7 @@ def commit_removal(repo: Path, cfg: dict, name: str, revision: str, *, restore: 
             record = removal_records(repo, revision).get(name)
             if not record or not can_restore(repo, record, revision):
                 raise RuntimeError("删除前的历史已不可用。")
-            git("rm", "--cached", "-f", "--", marker)
+            git("rm", "--cached", "-f", "--ignore-unmatch", "--", marker)
             git("read-tree", f"--prefix=skills/{name}/", f"{record['previous']}:skills/{name}")
         else:
             if git_read_ref_blob(repo, revision, f"skills/{name}/SKILL.md") is None:
@@ -3330,7 +3437,14 @@ def preview_action_plan(
             return {"read_only_plan": True, "summary": "无法读取最新版本，请检查网络后重试。", "title": "无法连接 GitHub"}
     deleted = removal_records(repo)
     if kind == "skill" and item_id in deleted:
-        return {"read_only_plan": True, "title": "技能已删除", "summary": "请在「已删除」中处理该技能，避免意外重新上传。", "target": item_id}
+        rec = deleted[item_id]
+        block_deleted = rec.get("source") != "git_history"
+        if not block_deleted:
+            snap_check = collect_device_snapshot(home=home, repo_dir=repo, cfg=cfg)
+            local_item = next((s for s in snap_check.get("skills", []) if s["name"] == item_id), None)
+            block_deleted = is_deletion_newer_than_local(repo, item_id, rec, local_item)
+        if block_deleted:
+            return {"read_only_plan": True, "title": "技能已删除", "summary": "GitHub 上已删除此技能且删除时间更新。请在技能行或「已删除」中确认同步删除，避免意外重新上传。", "target": item_id}
     if action == "pull":
         if kind == "skill":
             blobs = list_git_tree_blobs(repo, "origin/main", f"skills/{item_id}")
@@ -3480,7 +3594,12 @@ def preview_action_plan(
             files: list[str] = []
             steps: list[str] = []
             for s in snap.get("skills", []):
-                if s.get("scope") == "local_only" or s.get("local_conflict") or s["name"] in deleted:
+                if s.get("scope") == "local_only" or s.get("local_conflict"):
+                    continue
+                if s["name"] in deleted and (
+                    deleted[s["name"]].get("source") != "git_history"
+                    or is_deletion_newer_than_local(repo, s["name"], deleted[s["name"]], s)
+                ):
                     continue
                 if not s.get("github_synced") and s.get("apps"):
                     files.append(f"skills/{s['name']}/")
@@ -4245,6 +4364,7 @@ class HelperRuntime:
             cfg["display_name"] = name.strip()
             save_config(self.home, cfg)
             self.last_result = None
+            self.last_mono = 0.0
             return {"ok": True, "display_name": cfg["display_name"], "device_id": cfg["device_id"]}
 
     def get_board(self, *, fetch_remote: bool = False) -> dict[str, Any]:

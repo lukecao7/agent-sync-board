@@ -362,3 +362,13 @@ test("board uses local-first fetch before background remote refresh and caches v
     /immutable/,
   );
 });
+
+test("status cells isolate clicks from detail modal, show pending-delete guidance, and await forced rename sync", () => {
+  const app = fs.readFileSync("public/app.js", "utf8");
+  assert.doesNotMatch(app, /<tr data-detail-kind="skill"/);
+  assert.match(app, /data-sync-hint/);
+  assert.match(app, /if \(data\.syncHint\) return showToast\(data\.syncHint, "warn"\);/);
+  assert.match(app, /gap\(title, "待删除"/);
+  assert.match(app, /deleted-mark.*已删除/);
+  assert.match(app, /if \(ui\.helperSyncPromise\)[\s\S]*await ui\.helperSyncPromise/);
+});

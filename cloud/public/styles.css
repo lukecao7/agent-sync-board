@@ -509,6 +509,9 @@ time span {
   color: var(--sub);
   padding-left: 2px;
 }
+td.status {
+  cursor: default;
+}
 .ok,
 .skip {
   display: inline-grid;
@@ -528,6 +531,11 @@ time span {
 .skip {
   color: var(--muted);
 }
+.deleted-mark {
+  font-size: 12.5px;
+  font-weight: 500;
+  color: var(--muted);
+}
 .warn,
 .mwarn {
   color: var(--amber);
@@ -539,13 +547,38 @@ time span {
   align-items: center;
   justify-content: center;
   height: 29px;
-  gap: 1px;
+  gap: 3px;
   background: var(--peach);
-  padding: 0 7px 0 9px;
+  padding: 0 10px;
   border-radius: 11px;
+  transition: box-shadow 0.12s, background 0.12s, transform 0.12s;
 }
-button.warn:hover {
-  box-shadow: inset 0 0 0 1px currentColor;
+button.warn.is-actionable {
+  cursor: pointer;
+  box-shadow: inset 0 0 0 1px color-mix(in srgb, currentColor 28%, transparent);
+}
+button.warn.is-actionable:hover {
+  box-shadow: inset 0 0 0 1.2px currentColor;
+  background: color-mix(in srgb, var(--peach) 82%, currentColor 18%);
+}
+button.warn.is-actionable:active {
+  transform: scale(0.97);
+}
+button.warn.is-delete {
+  color: var(--red, #dc2626);
+  background: color-mix(in srgb, var(--red, #dc2626) 11%, transparent);
+}
+button.warn.is-delete:hover {
+  background: color-mix(in srgb, var(--red, #dc2626) 18%, transparent);
+}
+button.warn.is-passive {
+  cursor: help;
+  background: color-mix(in srgb, var(--peach) 52%, transparent);
+  color: color-mix(in srgb, var(--amber) 82%, var(--sub));
+  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--amber) 24%, transparent);
+}
+button.warn.is-passive:hover {
+  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--amber) 48%, transparent);
 }
 .mmeta,
 .mstate {
