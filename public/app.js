@@ -1,6 +1,6 @@
 (() => {
-  const APP_VERSION = "2.5.5";
-  const HELPER_RELEASE = "2.5.5";
+  const APP_VERSION = "2.5.6";
+  const HELPER_RELEASE = "2.5.6";
   const AGENT_EXAMPLES = "WorkBuddy、Antigravity、Codex 或 Claude Code";
   const params = new URLSearchParams(window.location.search);
   const initTab = params.get("tab");
@@ -608,7 +608,7 @@
       `在当前对话给我一份简短方案，合并列出可补齐项。互相矛盾的地方各给一个推荐选项和理由。先问我是否照此执行，也可以跳过。没有待办就直接报告结果。`,
       `等我明确确认范围后，先备份再只改获准项目，优先使用助手的预览与同步功能。跳过仅本机、敏感和待删除项。完成后重新运行复核命令，分别报告已完成和保留的差异。`,
     ];
-    const crossReview = `把本机与仓库已有文件一起核对。not_shared 只有设备记录，请提醒先在来源电脑分享。分清本机补齐、从仓库拉取与上传，逐项标清方向。只有明确同意上传的内容才能通过助手写入 GitHub，连接成功不代表内容已同步。`;
+    const crossReview = `把本机与仓库已有文件一起核对。not_shared 只有设备记录，请提醒先在来源电脑分享；pending_delete 说明远端删除时间更新于本机版本，请提醒确认同步删除旧副本。分清本机补齐、从仓库拉取、同步删除与上传，逐项标清方向。只有明确同意上传的内容才能通过助手写入 GitHub，连接成功不代表内容已同步。`;
     const done = `结束或跳过后打开 ${origin}/board 查看结果。`;
     return {
       install_single: [
@@ -631,7 +631,7 @@
         `请在当前 Mac 上开启 Agent Sync 跨电脑同步，使用我自己的 GitHub 私有仓库。`,
         prepare,
         `2. 检查 Git 和 GitHub CLI，缺少时协助安装。运行 gh auth status -h github.com，未登录时引导我用 gh auth login -h github.com --web 授权。不要索取密码或令牌。`,
-        `3. 运行 \`python3 ~/.agent-sync/bin/agent_sync_helper.py --connect-github\`，自动识别账号，创建或复用 agent-sync-data 私有仓库。只同步设备状态。`,
+        `3. 运行 \`python3 ~/.agent-sync/bin/agent_sync_helper.py --connect-github\`，自动识别账号，创建或复用 agent-sync-data 私有仓库。若我已有其他电脑在用的 Agent Sync 私有仓库，请先向我确认并改用 \`--join-github <owner/repo>\` 接入同一仓库，避免两台电脑分裂在不同仓库。只同步设备状态。`,
         `4. 仅在 ok 和 ledger.ok 均为 true 后告诉我仓库名并继续，失败就停止。`,
         crossReview,
         ...review,
@@ -643,7 +643,7 @@
             `请把这台 Mac 接入现有的 Agent Sync 私有仓库 ${repoName}。`,
             prepare,
             `2. 检查 Git 和 GitHub CLI，缺少时协助安装。运行 gh auth status -h github.com，未登录时引导我用 gh auth login -h github.com --web 授权。不要索取密码或令牌。 请使用仓库所有者的账号。`,
-            `3. 执行 \`python3 ~/.agent-sync/bin/agent_sync_helper.py --join-github ${repoName}\`。不要另建仓库或覆盖本机技能和规则。`,
+            `3. 执行 \`python3 ~/.agent-sync/bin/agent_sync_helper.py --join-github ${repoName}\`。不要另建仓库或覆盖本机技能和规则。若提示本机已绑定其他仓库，先向我确认目标仓库为 ${repoName}，再附加 \`--switch-repo\` 切换绑定（若本机已有该仓库目录，可同时用 \`--repo-dir <目录>\` 复用；切换会保留本机设备名与文件，原托管目录先自动备份）。`,
             `4. 仅在 ok、ledger.ok 均为 true 且 connected_peers 有其他设备时，告诉我设备名并继续，失败就停止。`,
             crossReview,
             ...review,
