@@ -44,7 +44,7 @@ import time
 from typing import Any
 from urllib.parse import parse_qs, urlparse
 
-HELPER_VERSION = "2.5.5"
+HELPER_VERSION = "2.5.6"
 DEFAULT_PORT = 4392
 WATCH_INTERVAL_SECONDS = 300
 SYNC_COOLDOWN_SECONDS = 8.0
@@ -2629,7 +2629,7 @@ def build_user_prompts(*, board_origin: str = DEFAULT_BOARD_ORIGIN, github_repo:
         "在当前对话给我一份简短方案，合并列出可补齐项。互相矛盾的地方各给一个推荐选项和理由。先问我是否照此执行，也可以跳过。没有待办就直接报告结果。",
         "等我明确确认范围后，先备份再只改获准项目，优先使用助手的预览与同步功能。跳过仅本机、敏感和待删除项。完成后重新运行复核命令，分别报告已完成和保留的差异。",
     ]
-    cross_review = "把本机与仓库已有文件一起核对。not_shared 只有设备记录，请提醒先在来源电脑分享。分清本机补齐、从仓库拉取与上传，逐项标清方向。只有明确同意上传的内容才能通过助手写入 GitHub，连接成功不代表内容已同步。"
+    cross_review = "把本机与仓库已有文件一起核对。not_shared 只有设备记录，请提醒先在来源电脑分享；pending_delete 说明远端删除时间更新于本机版本，请提醒确认同步删除旧副本。分清本机补齐、从仓库拉取、同步删除与上传，逐项标清方向。只有明确同意上传的内容才能通过助手写入 GitHub，连接成功不代表内容已同步。"
     done = f"结束或跳过后打开 {origin}/board 查看结果。"
     return {
         "install_single": "\n".join([
@@ -2645,7 +2645,7 @@ def build_user_prompts(*, board_origin: str = DEFAULT_BOARD_ORIGIN, github_repo:
             "请在当前 Mac 上开启 Agent Sync 跨电脑同步，使用我自己的 GitHub 私有仓库。",
             f"1. {prepare}",
             f"2. {login}",
-            f"3. 运行 `{helper} --connect-github`，自动识别账号，创建或复用 agent-sync-data 私有仓库。只同步设备状态。",
+            f"3. 运行 `{helper} --connect-github`，自动识别账号，创建或复用 agent-sync-data 私有仓库。若我已有其他电脑在用的 Agent Sync 私有仓库，请先向我确认并改用 `--join-github <owner/repo>` 接入同一仓库，避免两台电脑分裂在不同仓库。只同步设备状态。",
             "4. 仅在 ok 和 ledger.ok 均为 true 后告诉我仓库名并继续，失败就停止。",
             cross_review,
             *review,
@@ -2656,7 +2656,7 @@ def build_user_prompts(*, board_origin: str = DEFAULT_BOARD_ORIGIN, github_repo:
             f"请把这台 Mac 接入现有的 Agent Sync 私有仓库 {github_repo}。",
             f"1. {prepare}",
             f"2. {login} 请使用仓库所有者的账号。",
-            f"3. 执行 `{helper} --join-github {github_repo}`。不要另建仓库或覆盖本机技能和规则。",
+            f"3. 执行 `{helper} --join-github {github_repo}`。不要另建仓库或覆盖本机技能和规则。若提示本机已绑定其他仓库，先向我确认目标仓库为 {github_repo}，再附加 `--switch-repo` 切换绑定（若本机已有该仓库目录，可同时用 `--repo-dir <目录>` 复用；切换会保留本机设备名与文件，原托管目录先自动备份）。",
             "4. 仅在 ok、ledger.ok 均为 true 且 connected_peers 有其他设备时，告诉我设备名并继续，失败就停止。",
             cross_review,
             *review,
@@ -4156,30 +4156,47 @@ def verify_private_repo(slug: str, repo: Path | None = None) -> None:
 
 
 def bind_github_repo(home: Path, repo_slug: str, *, local_repo_dir: Path | None = None,
-                     create: bool = False, join: bool = False) -> dict[str, Any]:
+                     create: bool = False, join: bool = False, switch_repo: bool = False) -> dict[str, Any]:
     """First Mac may create a private repo. Joining Macs can only use the exact existing repo."""
+    archived_managed_repo: tuple[Path, Path] | None = None
     try:
         cfg = load_config(home)
         slug = repo_slug.strip().removeprefix("https://github.com/").removesuffix(".git").strip("/")
         if create:
             slug = cfg.get("github_repo") or f"{github_login()}/agent-sync-data"
-        if cfg.get("github_repo") and cfg["github_repo"].lower() != slug.lower():
-            raise RuntimeError("本机已绑定其他仓库，已保留原连接。")
-        default_dir = expand_path(cfg["sync_repo_dir"], home) if cfg.get("sync_repo_dir") else agent_sync_dir(home) / "repo"
-        target = (local_repo_dir or default_dir).expanduser()
-        if create and not cfg.get("github_repo") and not (target / ".git").exists():
+        old_repo = cfg.get("github_repo")
+        switching = bool(old_repo and old_repo.lower() != slug.lower())
+        if switching and not switch_repo:
+            raise RuntimeError(f"本机已绑定其他仓库（{old_repo}），已保留原连接。若确认切换到 {slug}，请附加 --switch-repo 重试。")
+        managed_repo = agent_sync_dir(home) / "repo"
+        if local_repo_dir:
+            target = local_repo_dir.expanduser()
+        elif switching:
+            target = managed_repo
+        else:
+            default_dir = expand_path(cfg["sync_repo_dir"], home) if cfg.get("sync_repo_dir") else managed_repo
+            target = default_dir.expanduser()
+        if create and not old_repo and not (target / ".git").exists():
             lookup = _run_network_cmd(["gh", "api", "--hostname", "github.com", f"repos/{slug}", "--silent"])
             if lookup.returncode and _is_transient_network_error(lookup.returncode, lookup.stderr):
                 raise TransientNetworkError(_TRANSIENT_NETWORK_MSG)
             if lookup.returncode and "404" in lookup.stderr:
                 _checked(["gh", "api", "--hostname", "github.com", "user/repos", "-f", "name=agent-sync-data", "-F", "private=true", "--silent"], "创建 GitHub 私有仓库失败。")
         verify_private_repo(slug)
+        if switching and target == managed_repo and (target / ".git").exists():
+            existing_url = run_cmd(["git", "remote", "get-url", "origin"], cwd=target).stdout.strip().lower().removesuffix(".git")
+            allowed = ("https://github.com/", "git@github.com:", "ssh://git@github.com/")
+            if existing_url not in [prefix + slug.lower() for prefix in allowed]:
+                backup_dir = agent_sync_dir(home) / "backups" / f"{datetime.now().strftime('%Y%m%d-%H%M%S-%f')}-repo-switch"
+                backup_dir.parent.mkdir(parents=True, exist_ok=True)
+                target.rename(backup_dir)
+                archived_managed_repo = (target, backup_dir)
         if not (target / ".git").exists():
             target.parent.mkdir(parents=True, exist_ok=True)
             _checked(["git", "-c", "credential.helper=", "-c", "credential.helper=!gh auth git-credential",
                       "clone", f"https://github.com/{slug}.git", str(target)], "克隆私有仓库失败，请检查 GitHub 授权。")
         verify_private_repo(slug, target)
-        if target == agent_sync_dir(home) / "repo":
+        if target == managed_repo:
             _checked(["git", "config", "--local", "--replace-all", "credential.https://github.com.helper", ""],
                      "无法配置同步仓库的登录方式。", target)
             _checked(["git", "config", "--local", "--add", "credential.https://github.com.helper", "!gh auth git-credential"],
@@ -4205,7 +4222,7 @@ def bind_github_repo(home: Path, repo_slug: str, *, local_repo_dir: Path | None 
                 "commit", "-m", "Initialize Agent Sync repository", "--", "README.md")
             git("push", "-u", "origin", "main")
         git("fetch", "--no-tags", "origin", "main")
-        if (create or join) and not cfg.get("github_repo") and "refs/heads/sync-ledger" not in branches:
+        if (create or join) and (not old_repo or switching) and "refs/heads/sync-ledger" not in branches:
             if join or not (git_read_ref_blob(target, "origin/main", "README.md") or b"").startswith(b"# Agent Sync Data\n"):
                 raise RuntimeError("未找到 Agent Sync 设备记录，请在第一台电脑检查同步仓库。")
         if git("branch", "--show-current") != "main":
@@ -4214,7 +4231,7 @@ def bind_github_repo(home: Path, repo_slug: str, *, local_repo_dir: Path | None 
             git("checkout", "main")
         if join:
             git("fetch", "--no-tags", "origin", "refs/heads/sync-ledger:refs/remotes/origin/sync-ledger")
-            if not cfg.get("github_repo") and git_read_ref_blob(target, "origin/sync-ledger", f"devices/{cfg['device_id']}.json"):
+            if not old_repo and git_read_ref_blob(target, "origin/sync-ledger", f"devices/{cfg['device_id']}.json"):
                 cfg["device_id"] = "mac-" + secrets.token_hex(10)
             if not read_remote_ledger_devices(target, cfg["device_id"]):
                 raise RuntimeError("未找到另一台电脑的记录，请先在第一台电脑开启同步。")
@@ -4228,12 +4245,29 @@ def bind_github_repo(home: Path, repo_slug: str, *, local_repo_dir: Path | None 
             skip_repo_verify=True,
         )
         if not ledger.get("ok"):
-            return {"ok": False, "error": ledger.get("error") or "无法核实设备记录。"}
+            raise RuntimeError(ledger.get("error") or "无法核实设备记录。")
         save_config(home, cfg)
         peers = read_remote_ledger_devices(target, cfg["device_id"])
-        return {"ok": True, "github_repo": slug, "ledger": ledger, "device": cfg["display_name"],
-                "connected_peers": [d["device"]["display_name"] for d in peers]}
+        out: dict[str, Any] = {
+            "ok": True,
+            "github_repo": slug,
+            "ledger": ledger,
+            "device": cfg["display_name"],
+            "connected_peers": [d["device"]["display_name"] for d in peers],
+        }
+        if switching:
+            out["switched_from"] = old_repo
+        return out
     except (RuntimeError, OSError, ValueError) as exc:
+        if archived_managed_repo:
+            orig_target, backup_dir = archived_managed_repo
+            try:
+                if orig_target.exists():
+                    shutil.rmtree(orig_target, ignore_errors=True)
+                if backup_dir.exists() and not orig_target.exists():
+                    backup_dir.rename(orig_target)
+            except OSError:
+                pass
         return {"ok": False, "error": str(exc)}
 
 
@@ -4697,6 +4731,7 @@ def main() -> int:
     connect.add_argument("--join-github", help="Join an existing private sync repo with a verified peer.")
     connect.add_argument("--bind-github", default=None, help="Bind a user-owned private GitHub repo (owner/repo).")
     connect.add_argument("--review-setup", action="store_true", help="List setup differences without writing skills or rules.")
+    parser.add_argument("--switch-repo", action="store_true", help="Explicitly switch from an existing GitHub repo binding to the target repo.")
     parser.add_argument("--scan", action="store_true", help="Print current board state JSON.")
     args = parser.parse_args()
 
@@ -4710,7 +4745,7 @@ def main() -> int:
 
     if args.bind_github or args.connect_github or args.join_github:
         res = bind_github_repo(home, args.bind_github or args.join_github or "", local_repo_dir=repo,
-                               create=args.connect_github, join=bool(args.join_github))
+                               create=args.connect_github, join=bool(args.join_github), switch_repo=args.switch_repo)
         print(json.dumps(res, ensure_ascii=False, indent=2))
         return 0 if res.get("ok") else 1
 
