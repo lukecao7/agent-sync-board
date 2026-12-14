@@ -1,6 +1,6 @@
 (() => {
-  const APP_VERSION = "2.5.3";
-  const HELPER_RELEASE = "2.5.3";
+  const APP_VERSION = "2.5.4";
+  const HELPER_RELEASE = "2.5.4";
   const AGENT_EXAMPLES = "WorkBuddy、Antigravity、Codex 或 Claude Code";
   const params = new URLSearchParams(window.location.search);
   const initTab = params.get("tab");
@@ -99,6 +99,8 @@
     lastAutoTriggerAt: 0,
     lastHelperSyncAt: 0,
     loadingInFlight: false,
+    remoteRefreshing: false,
+    boardSeq: 0,
     helperConnected: false,
     helperSameOrigin: false,
     helperSyncing: false,
@@ -769,9 +771,38 @@
     </section></div>`;
   }
 
-  async function load({ silent = false, skipHelperSync = false } = {}) {
+  function updateRefreshSpin() {
+    document.querySelectorAll(".refresh").forEach((el) => {
+      el.classList.toggle("is-spinning", Boolean(ui.remoteRefreshing));
+      el.title = ui.remoteRefreshing ? "正在检查 GitHub 更新…" : "刷新看板";
+    });
+  }
+
+  async function refreshRemoteInBackground(seq) {
+    if (!ui.helperConnected || ui.remoteRefreshing) return;
+    ui.remoteRefreshing = true;
+    updateRefreshSpin();
+    try {
+      const res = await fetch(`${HELPER_BASE}/board?refresh=1`, { cache: "no-store" });
+      if (!res.ok) return;
+      const fresh = await res.json();
+      if (seq !== ui.boardSeq) return;
+      ui.state = fresh;
+      ui.viewMode = fresh.cross_device_enabled || fresh.github_enabled ? "local_multi" : "local_single";
+      ui.lastLoadedAt = Date.now();
+      render();
+    } catch {
+      // Keep already-rendered local snapshot on transient remote refresh failure.
+    } finally {
+      ui.remoteRefreshing = false;
+      updateRefreshSpin();
+    }
+  }
+
+  async function load({ silent = false, skipHelperSync = false, fetchRemote = "background" } = {}) {
     if (ui.loadingInFlight) return;
     ui.loadingInFlight = true;
+    const seq = ++ui.boardSeq;
     try {
       const helperInfo = await probeLocalHelper();
       if (publicRoot && !ui.lastLoadedAt && location.pathname === "/") {
@@ -783,27 +814,48 @@
         }
       }
 
-      // 1. Local Helper connected -> real local/cross-device board!
+      // 1. Local Helper connected -> local-first instant render, remote fetch in background!
       if (helperInfo) {
-        const res = await fetch(`${HELPER_BASE}/board?refresh=1`, { cache: "no-store" });
-        if (!res.ok) throw new Error(`本机助手返回 HTTP ${res.status}`);
-        const board = await res.json();
-        ui.state = board;
-        ui.viewMode = board.cross_device_enabled || board.github_enabled ? "local_multi" : "local_single";
-        ui.lastLoadedAt = Date.now();
-
-        render();
-        if (!skipHelperSync && board.github_enabled) {
-          triggerLocalHelperLedgerSync().then((sr) => {
-            if (sr?.ok === false) {
-              ui.syncError = "设备状态未上传，请检查网络和 GitHub 权限。";
-              if (ui.state === board) render();
-            } else if (sr?.pushed || sr?.changed || (sr?.ok && ui.syncError)) {
-              load({ silent: true, skipHelperSync: true });
-            }
-          });
+        const useForegroundRemote = fetchRemote === "foreground" && Boolean(ui.state);
+        if (useForegroundRemote) {
+          ui.remoteRefreshing = true;
+          updateRefreshSpin();
         }
-        return;
+        try {
+          const url = useForegroundRemote ? `${HELPER_BASE}/board?refresh=1` : `${HELPER_BASE}/board`;
+          const res = await fetch(url, { cache: "no-store" });
+          if (!res.ok) throw new Error(`本机助手返回 HTTP ${res.status}`);
+          const nextBoard = await res.json();
+          if (seq !== ui.boardSeq) return;
+          ui.state = nextBoard;
+          ui.viewMode = nextBoard.cross_device_enabled || nextBoard.github_enabled ? "local_multi" : "local_single";
+          ui.lastLoadedAt = Date.now();
+          render();
+
+          const shouldBgRemote = nextBoard.github_enabled && (fetchRemote === "background" || (fetchRemote === "foreground" && !useForegroundRemote));
+          const runLedgerSync = () => {
+            if (skipHelperSync || !nextBoard.github_enabled) return;
+            triggerLocalHelperLedgerSync().then((sr) => {
+              if (sr?.ok === false) {
+                ui.syncError = "设备状态未上传，请检查网络和 GitHub 权限。";
+                if (ui.boardSeq === seq) render();
+              } else if (sr?.pushed || sr?.changed || (sr?.ok && ui.syncError)) {
+                load({ silent: true, skipHelperSync: true, fetchRemote: "none" });
+              }
+            });
+          };
+          if (shouldBgRemote) {
+            refreshRemoteInBackground(seq).then(runLedgerSync);
+          } else {
+            runLedgerSync();
+          }
+          return;
+        } finally {
+          if (useForegroundRemote) {
+            ui.remoteRefreshing = false;
+            updateRefreshSpin();
+          }
+        }
       }
 
       // 2. Browser BYO-GitHub Remote View (if user configured on this browser)
@@ -1149,7 +1201,9 @@
     }
     const time = fmtDate(ui.state.generated_at);
     const label = local ? time.slice(-5) + " 扫描" : time + " 更新";
-    return `<div class="alt-summary"><h1>${esc(title)}</h1><div class="meta"><span class="lights ${attention ? "attention" : ""}">${svg(attention ? "CircleAlert" : "CircleCheck", 16)}${esc(status)}</span><span>·</span>${count}<span>·</span><span title="${esc(time)}">${esc(label)}</span>${command("refresh", svg("RefreshCw", 14), "round refresh", "刷新看板")}</div></div>${upgradeNotice()}`;
+    const refreshCls = ui.remoteRefreshing ? "round refresh is-spinning" : "round refresh";
+    const refreshLabel = ui.remoteRefreshing ? "正在检查 GitHub 更新…" : "刷新看板";
+    return `<div class="alt-summary"><h1>${esc(title)}</h1><div class="meta"><span class="lights ${attention ? "attention" : ""}">${svg(attention ? "CircleAlert" : "CircleCheck", 16)}${esc(status)}</span><span>·</span>${count}<span>·</span><span title="${esc(time)}">${esc(label)}</span>${command("refresh", svg("RefreshCw", 14), refreshCls, refreshLabel)}</div></div>${upgradeNotice()}`;
   }
   function targets(list) {
     return list
@@ -1675,7 +1729,7 @@
           });
           const out = await r.json().catch(() => ({}));
           if (!r.ok || !out.ok) throw new Error(out.error || "HTTP " + r.status);
-          await load({ silent: true, skipHelperSync: true });
+          await load({ silent: true, skipHelperSync: true, fetchRemote: "none" });
           if (version === dialogVersion) closeModal();
         } catch (err) {
           btn.disabled = false;
@@ -1755,7 +1809,7 @@
         submit.disabled = false;
         submit.textContent = "保存";
       } finally {
-        await load({ silent: true, skipHelperSync: true });
+        await load({ silent: true, skipHelperSync: true, fetchRemote: "none" });
       }
     };
   }
@@ -2109,7 +2163,7 @@
             : "";
           showToast((out.message || "同步完成") + repoSuffix, "ok");
         }
-        await load({ silent: true, skipHelperSync: true });
+        await load({ silent: true, skipHelperSync: true, fetchRemote: "none" });
       } catch (err) {
         restoreBtn();
         showToast(err.message || "操作失败", "err");
@@ -2137,7 +2191,7 @@
           return openRuleMergeModal(clientId);
         }
         openModal("检测到新的差异", '<p class="explain">已保留原文件。请在 Agent 对话中核对，确认后再操作。</p>');
-        await load({ silent: true, skipHelperSync: true });
+        await load({ silent: true, skipHelperSync: true, fetchRemote: "none" });
         return;
       }
       elModalTitle.textContent = plan.title;
@@ -2173,13 +2227,13 @@
             if (out.ledger?.ok === false) {
               elMsg.textContent = "文件已更新，但设备状态未上传。请检查 GitHub 连接后刷新。";
               elMsg.hidden = false;
-              await load({ silent: true, skipHelperSync: true });
+              await load({ silent: true, skipHelperSync: true, fetchRemote: "none" });
               return;
             }
             elMsg.textContent = out.message || "操作完成";
             elMsg.classList.add("is-ok");
             elMsg.hidden = false;
-            await load({ silent: true, skipHelperSync: true });
+            await load({ silent: true, skipHelperSync: true, fetchRemote: "none" });
             setTimeout(() => {
               if (version === dialogVersion) closeModal();
             }, 900);
@@ -2667,7 +2721,7 @@
         return logout();
       case "refresh":
         ui.lastHelperSyncAt = 0;
-        return load();
+        return load({ fetchRemote: "foreground" });
       case "device":
         return openDevice(+id);
       case "tasks":
