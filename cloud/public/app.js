@@ -1,6 +1,6 @@
 (() => {
-  const APP_VERSION = "2.5.4";
-  const HELPER_RELEASE = "2.5.4";
+  const APP_VERSION = "2.5.5";
+  const HELPER_RELEASE = "2.5.5";
   const AGENT_EXAMPLES = "WorkBuddy、Antigravity、Codex 或 Claude Code";
   const params = new URLSearchParams(window.location.search);
   const initTab = params.get("tab");
@@ -104,6 +104,7 @@
     helperConnected: false,
     helperSameOrigin: false,
     helperSyncing: false,
+    helperSyncPromise: null,
     helperToken: null,
     helperVersion: null,
     helperMode: "local",
@@ -153,17 +154,20 @@
   function dashMark(reason = "无需同步") {
     return `<span class="skip" title="${esc(reason)}" aria-label="${esc(reason)}">—</span>`;
   }
-  function gapMark(label, kind, id, action, client = "", note = "") {
-    if (!action || !canHelperAct(action))
-      return `<span class="warn" title="${esc(note || label)}">${esc(label)}</span>`;
+  function gapMark(label, kind, id, action, client = "", note = "", passiveHint = "") {
+    if (!action || !canHelperAct(action)) {
+      const hintText = passiveHint || note || label;
+      return `<button class="warn is-passive" type="button" data-sync-hint="${esc(hintText)}" title="${esc(hintText)}">${esc(label)}</button>`;
+    }
     const hint = {
-      align_local: "立即本机对齐（写入前自动备份）",
-      merge_rules: "查看差异并手动合并，保存前自动备份",
-      pull: "直接从 GitHub 拉取并同步到本机",
-      push: "直接上传到 GitHub 私有库",
-      accept_delete: "确认从本机删除，确认前保留当前文件",
+      align_local: "点击立即本机对齐（写入前自动备份）",
+      merge_rules: "点击查看差异并手动合并，保存前自动备份",
+      pull: "点击直接从 GitHub 拉取并同步到本机",
+      push: "点击直接上传到 GitHub 私有库",
+      accept_delete: "GitHub 已删除此技能，点击确认从本机同步删除（先自动备份）",
     };
-    return `<button class="warn" type="button" data-sync-kind="${esc(kind)}" data-sync-id="${esc(id)}" data-sync-action="${esc(action)}" data-sync-client="${esc(client)}" title="${esc([note, hint[action]].filter(Boolean).join(" · "))}">${esc(label)}${svg("ChevronRight", 12)}</button>`;
+    const cls = ["warn", "is-actionable", action === "accept_delete" ? "is-delete" : ""].filter(Boolean).join(" ");
+    return `<button class="${cls}" type="button" data-sync-kind="${esc(kind)}" data-sync-id="${esc(id)}" data-sync-action="${esc(action)}" data-sync-client="${esc(client)}" title="${esc([note, hint[action]].filter(Boolean).join(" · "))}">${esc(label)}</button>`;
   }
   function command(action, content, cls = "", label = "") {
     return `<button type="button" class="${cls}" data-action="${action}" ${label ? 'aria-label="' + esc(label) + '" title="' + esc(label) + '"' : ""}>${content}</button>`;
@@ -728,28 +732,36 @@
     if (!ui.helperConnected || ui.helperMode !== "github" || !ui.helperToken) return { ok: false };
     const now = Date.now();
     if (!force && ui.lastHelperSyncAt && now - ui.lastHelperSyncAt < HELPER_COOLDOWN_MS) return { skipped: true };
-    if (ui.helperSyncing) return { skipped: true };
-    ui.helperSyncing = true;
-    ui.lastHelperSyncAt = now;
-    updateTopActions();
-    try {
-      const res = await fetch(`${HELPER_BASE}/sync`, {
-        method: "POST",
-        cache: "no-store",
-        headers: {
-          "Content-Type": "application/json",
-          "X-Agent-Sync-Trigger": "web-board",
-          "X-Agent-Sync-Token": ui.helperToken,
-        },
-        body: JSON.stringify({ force }),
-      });
-      return await res.json().catch(() => ({ ok: false }));
-    } catch {
-      return { ok: false };
-    } finally {
-      ui.helperSyncing = false;
-      updateTopActions();
+    if (ui.helperSyncPromise) {
+      if (!force) return { skipped: true };
+      await ui.helperSyncPromise;
     }
+    ui.helperSyncing = true;
+    ui.lastHelperSyncAt = Date.now();
+    updateTopActions();
+    const run = (async () => {
+      try {
+        const res = await fetch(`${HELPER_BASE}/sync`, {
+          method: "POST",
+          cache: "no-store",
+          headers: {
+            "Content-Type": "application/json",
+            "X-Agent-Sync-Trigger": "web-board",
+            "X-Agent-Sync-Token": ui.helperToken,
+          },
+          body: JSON.stringify({ force }),
+        });
+        return await res.json().catch(() => ({ ok: false }));
+      } catch {
+        return { ok: false };
+      } finally {
+        ui.helperSyncing = false;
+        ui.helperSyncPromise = null;
+        updateTopActions();
+      }
+    })();
+    ui.helperSyncPromise = run;
+    return run;
   }
 
   // -------------------------------------------------------------------------
@@ -1234,35 +1246,14 @@
             at: u.canonical_at || pickLatestIso([u.origin_at, ...Object.values(byDevice).map((d) => d?.mtime)]),
           };
       const cells = [];
-      let issue = u.pending_delete ? "GitHub 已删除 · 本机仍保留" : "";
-      function gap(title, label, action, id, note) {
-        issue ||= title + " · " + label;
-        if (conflict && ["pull", "push", "align_local"].includes(action)) action = null;
-        return gapMark(label, "skill", u.name, action, id, note);
-      }
-      for (const g of groups) {
-        const ds = g.isLocal ? local : byDevice[g.id];
-        const align = g.isCurrent && ds ? "align_local" : null;
-        const pull = !single && !localOnly && g.isCurrent && u.github_synced && canHelperAct("pull") ? "pull" : null;
-        const matches = isDeviceSkillAligned(ds, baseline);
-        for (const [i, id] of g.apps.entries()) {
-          const title = clientTitle(g, id);
-          const m = ds?.mounts?.[id];
-          let cell;
-          if (u.pending_delete && (!ds || !m || m === "missing")) cell = dashMark("本机或远程未安装");
-          else if (localOnly && !g.isLocal) cell = dashMark("仅本机保留");
-          else if (!ds || ds.installed === false) cell = gap(title, "未安装", pull || align, id);
-          else if (m === "not_installed") cell = dashMark("工具未安装");
-          else if (!m || m === "missing") cell = gap(title, "未安装", (!matches && pull) || align, id);
-          else if (conflict && g.isLocal) cell = gap(title, "有差异", null, id, "已保留原文件，请在 Agent 对话中核对");
-          else if (m === "outdated")
-            cell = gap(title, "旧版", (!matches && pull) || align, id, fmtDate(ds.mount_versions?.[id]?.mtime));
-          else if (!single && !localOnly && !matches) cell = gap(title, "旧版", pull, id, fmtDate(ds.mtime));
-          else if (["symlink_ok", "synced_copy", "config_dir_mount", "local_only_ok"].includes(m)) cell = checkMark();
-          else cell = gap(title, "待检查", null, id);
-          cells.push({ id, title, cell, split: g !== groups[0] && i === 0 });
-        }
-      }
+      let issue = u.pending_delete ? "GitHub 已删除 · 本机待删除" : "";
+      const aheadGroup = !single && !localOnly && !u.github_synced && baseline.sha
+        ? groups.find((g) => {
+            const devCopy = g.isLocal ? local : byDevice[g.id];
+            return devCopy && isDeviceSkillAligned(devCopy, baseline);
+          })
+        : null;
+      const aheadName = aheadGroup ? deviceName(aheadGroup) : "";
       const currentCopy = current.isLocal ? local : byDevice[current.id];
       const canPush =
         !conflict &&
@@ -1272,14 +1263,82 @@
         !u.pending_delete &&
         canHelperAct("push") &&
         isDeviceSkillAligned(currentCopy, baseline);
+
+      function gap(title, label, action, id, note = "", passiveHint = "") {
+        issue ||= title + " · " + label;
+        if (conflict && ["pull", "push", "align_local"].includes(action)) action = null;
+        return gapMark(label, "skill", u.name, action, id, note, passiveHint);
+      }
+      for (const g of groups) {
+        const ds = g.isLocal ? local : byDevice[g.id];
+        const align = g.isCurrent && ds ? "align_local" : null;
+        const canPullFromOrigin =
+          !single &&
+          !localOnly &&
+          !u.pending_delete &&
+          g.isCurrent &&
+          Boolean(u.origin_sha_short) &&
+          canHelperAct("pull") &&
+          (u.github_synced || !ds || ds.content_sha_short !== u.origin_sha_short);
+        const pull = canPullFromOrigin ? "pull" : null;
+        const matches = isDeviceSkillAligned(ds, baseline);
+        const peerName = deviceName(g);
+        const peerSyncHint = !g.isCurrent
+          ? !u.github_synced && canPush
+            ? `请先点击右侧「未上传」上传到 GitHub，再到「${peerName}」同步`
+            : !u.github_synced && aheadName && aheadName !== peerName
+              ? `请先在「${aheadName}」上传新版到 GitHub，再到「${peerName}」同步`
+              : `「${peerName}」的本机文件需在该电脑上点击同步`
+          : !u.github_synced && aheadName && aheadName !== peerName
+            ? `新版在「${aheadName}」尚未上传，请先在该电脑上传到 GitHub，再到本机同步`
+            : "";
+        for (const [i, id] of g.apps.entries()) {
+          const title = clientTitle(g, id);
+          const m = ds?.mounts?.[id];
+          let cell;
+          if (u.pending_delete) {
+            if (m === "not_installed") cell = dashMark("工具未安装");
+            else if (!ds || ds.installed === false || !m || m === "missing") cell = dashMark("已同步删除");
+            else if (g.isCurrent) {
+              const delNote = u.deleted_at ? `GitHub 已于 ${fmtDate(u.deleted_at)} 删除` : "GitHub 已删除";
+              cell = gap(title, "待删除", canHelperAct("accept_delete") ? "accept_delete" : null, id, delNote);
+            } else {
+              cell = gap(
+                title,
+                "待删除",
+                null,
+                id,
+                "",
+                `「${peerName}」仍保留已删除的技能，需在该电脑确认同步删除`,
+              );
+            }
+          } else if (localOnly && !g.isLocal) cell = dashMark("仅本机保留");
+          else if (!ds || ds.installed === false) cell = gap(title, "未安装", pull || align, id, "", peerSyncHint);
+          else if (m === "not_installed") cell = dashMark("工具未安装");
+          else if (!m || m === "missing") cell = gap(title, "未安装", (!matches && pull) || align, id, "", peerSyncHint);
+          else if (conflict && g.isLocal)
+            cell = gap(title, "有差异", null, id, "已保留原文件，请在 Agent 对话中核对", "本机多工具版本不一致，已保留原文件，请在 Agent 对话中核对");
+          else if (m === "outdated")
+            cell = gap(title, "旧版", (!matches && pull) || align, id, fmtDate(ds.mount_versions?.[id]?.mtime), peerSyncHint);
+          else if (!single && !localOnly && !matches) cell = gap(title, "旧版", pull, id, fmtDate(ds.mtime), peerSyncHint);
+          else if (["symlink_ok", "synced_copy", "config_dir_mount", "local_only_ok"].includes(m)) cell = checkMark();
+          else cell = gap(title, "待检查", null, id, "", "请刷新看板核对状态");
+          cells.push({ id, title, cell, split: g !== groups[0] && i === 0 });
+        }
+      }
       if (!single) {
+        const ghPushHint = conflict
+          ? "本机多工具版本不一致，请先在 Agent 对话中核对后再上传"
+          : aheadName && aheadName !== deviceName(current)
+            ? `新版在「${aheadName}」上，请在该电脑点击「未上传」推送到 GitHub`
+            : "请先在拥有最新版本的电脑上传到 GitHub";
         const cell = u.pending_delete
-          ? gap("GitHub", "同步删除", "accept_delete")
+          ? `<span class="skip deleted-mark" title="${esc(u.deleted_at ? "GitHub 已于 " + fmtDate(u.deleted_at) + " 删除" : "GitHub 已删除")}">已删除</span>`
           : localOnly
             ? dashMark(u.sensitivity?.reason_summary || "仅本机保留，不上传 GitHub")
             : u.github_synced
               ? checkMark()
-              : gap("GitHub", "未上传", canPush ? "push" : null);
+              : gap("GitHub", "未上传", canPush ? "push" : null, "", "", ghPushHint);
         cells.push({ id: "github", title: "GitHub 私有库", cell, split: true });
       }
       items.push({
@@ -1289,7 +1348,7 @@
         issue,
         conflict,
         canPush,
-        latestAt: baseline.at,
+        latestAt: u.pending_delete ? u.deleted_at || baseline.at : baseline.at,
         catKey: localOnly ? "local_only" : u.category || "workflow",
         catLabel: localOnly ? "仅本机保留" : u.category_label || "工作流与效率",
       });
@@ -1392,15 +1451,16 @@
           : "";
         const desc = u.description || catLabel;
         const ver = fmtDateHtml(latestAt);
-        return `<tr data-detail-kind="skill" data-detail-id="${esc(u.name)}">
-        <td class="first"><button type="button" class="lead">${tile(skillIcon(u))}
+        const detailAttr = `data-detail-kind="skill" data-detail-id="${esc(u.name)}"`;
+        return `<tr>
+        <td class="first" ${detailAttr}><button type="button" class="lead">${tile(skillIcon(u))}
           <span class="labels"><strong>${esc(u.name)}${tag}</strong>
             <span class="desc" title="${esc(desc)}">${esc(desc)}</span>
             <span class="mmeta">${ver}${issue ? '<span class="mwarn">' + esc(issue) + "</span>" : ""}</span>
           </span><span class="mstate">${issue ? "" : checkMark()}${svg("ChevronRight", 17)}</span></button></td>
-        ${cat ? `<td class="cat">${esc(catLabel)}</td>` : ""}<td class="ver">${ver}</td>
+        ${cat ? `<td class="cat" ${detailAttr}>${esc(catLabel)}</td>` : ""}<td class="ver" ${detailAttr}>${ver}</td>
         ${cells.map((c) => `<td class="status ${c.split ? "split" : ""}">${c.cell}</td>`).join("")}
-        <td class="end">${svg("ChevronRight", 16)}</td></tr>`;
+        <td class="end" ${detailAttr}>${svg("ChevronRight", 16)}</td></tr>`;
       })
       .join("");
     const toolWidth = count < 7 ? 106 : count === 7 ? 95 : 88;
@@ -1460,6 +1520,13 @@
               : pull
                 ? "pull"
                 : null;
+          const peerRuleHint = !g.isCurrent
+            ? `「${deviceName(g)}」的规则文件需在该电脑上点击同步`
+            : review
+              ? "本机工具规则存在差异，请点击「查看差异并合并」处理"
+              : !ghSynced
+                ? "新版规则尚未上传到 GitHub，请先在拥有最新版本的电脑上传"
+                : "";
           cell = gapMark(
             outdated ? "旧版" : state === "missing" ? "未配置" : "有差异",
             "rule",
@@ -1467,6 +1534,7 @@
             canMerge ? "merge_rules" : g.isCurrent && !review ? action : null,
             outdated ? "" : id,
             outdated ? fmtDate(devSrc.mtime) : "",
+            peerRuleHint,
           );
         }
         cells.push({ id, title: clientTitle(g, id), cell });
@@ -1474,10 +1542,14 @@
     }
     if (!single) {
       if (!ghSynced) gaps++;
+      const ruleGhHint = review
+        ? "本机规则存在差异，请先点击「查看差异并合并」后再上传"
+        : "请先在拥有最新规则的电脑上传到 GitHub";
+      const canPushRules = !review && canHelperAct("push") && (!baseline.canonical_sha_short || src.sha256_short === baseline.canonical_sha_short);
       cells.push({
         id: "github",
         title: "GitHub 私有库",
-        cell: ghSynced ? checkMark() : gapMark("未上传", "rule", "global-rules", review ? null : "push"),
+        cell: ghSynced ? checkMark() : gapMark("未上传", "rule", "global-rules", canPushRules ? "push" : null, "", "", ruleGhHint),
       });
     }
     const missing = !(src.sha256_short || baseline.canonical_sha_short);
@@ -1800,8 +1872,10 @@
           submit.textContent = "同步中…";
           const synced = await triggerLocalHelperLedgerSync({ force: true });
           if (!synced.ok) throw new Error("名称已保存在本机。其他电脑将在下次成功同步后更新。");
+          ui.syncError = "";
         }
         if (version === dialogVersion) closeModal();
+        showToast(ui.helperMode === "github" ? "设备名称已更新并同步至 GitHub" : "设备名称已更新", "ok");
       } catch (err) {
         msg.textContent = err.message;
         msg.classList.remove("is-ok");
@@ -1816,9 +1890,18 @@
   function openDevice(index) {
     const g = board.groups[index] || board.groups[0];
     const label = here(g) ? "本机已连接" : isDemo() ? "示例设备" : "远程设备";
+    const scanned = g.device?.timestamps?.scanned_at ? "上次同步 " + fmtDate(g.device.timestamps.scanned_at) : "";
+    const repoSlug = ui.state?.repo?.name ? "仓库 " + ui.state.repo.name : "";
+    const metaParts = [
+      label,
+      `${g.apps.length} 款工具`,
+      here(g) && ui.helperVersion ? "助手 " + ui.helperVersion : "",
+      scanned,
+      repoSlug,
+    ].filter(Boolean);
     openModal(
       deviceName(g),
-      `<p class="sub">${label} · ${g.apps.length} 款工具${here(g) && ui.helperVersion ? " · 助手 " + esc(ui.helperVersion) : ""}</p>
+      `<p class="sub">${esc(metaParts.join(" · "))}</p>
      <div class="device-apps">${g.apps.map((id) => `<span class="cluster">${logo(id)}${esc(getClientName(g.device, id))}</span>`).join("")}</div>
      <div class="plan-actions">${here(g) ? command("rename", "修改本机名称", "secondary") : ""}${command("tasks-" + index, "查看定时任务", "primary")}</div>`,
     );
@@ -2768,6 +2851,7 @@
     closeMenu();
     if (data.action === "upgrade") return copyAgentPrompt(btn, true);
     if (data.action) return runCommand(data.action);
+    if (data.syncHint) return showToast(data.syncHint, "warn");
     if (data.syncKind) return openSyncPlanModal(data.syncKind, data.syncId, data.syncAction, data.syncClient || "", btn);
     if (data.tab) {
       if (data.tab === "rules") ackRulesAlert();
