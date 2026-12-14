@@ -326,13 +326,24 @@ test("both entry routes serve the app and upgrade prompts target the published h
   assert.ok(version);
   const app = fs.readFileSync("public/app.js", "utf8");
   assert.equal(app.match(/const HELPER_RELEASE = "([^"]+)"/)?.[1], version);
+  const demo = fs.readFileSync("api/_lib/demo-data.mjs", "utf8");
+  assert.equal(demo.match(/const helperRelease = "([^"]+)"/)?.[1], version);
+  const html = fs.readFileSync("public/index.html", "utf8");
+  assert.match(html, /\/app\.js\?v=15/);
 });
 
 test("installation, connecting and joining use separate prompts and the board route", () => {
   const prompts = buildPublicPrompts("https://sync.example.com");
   assert.match(prompts.install_single, /health_ok/);
+  assert.match(prompts.install_single, /NO_PROXY/);
+  assert.match(prompts.install_single, /绕过代理/);
   assert.match(prompts.install_single, /sync\.example\.com\/board/);
+  assert.match(prompts.install_single, /127\.0\.0\.1:4392/);
   assert.doesNotMatch(prompts.install_single, /--(join|connect)-github/);
+  assert.match(prompts.upgrade, /绕过代理/);
+  assert.match(prompts.upgrade, /NO_PROXY/);
+  assert.match(prompts.upgrade, /health_ok/);
+  assert.match(prompts.upgrade, /127\.0\.0\.1:4392\/board/);
   assert.match(prompts.enable_cross_device, /--connect-github/);
   assert.equal(prompts.join_second_device, "");
   const join = buildPublicPrompts("https://sync.example.com", "alice/sync-data").join_second_device;

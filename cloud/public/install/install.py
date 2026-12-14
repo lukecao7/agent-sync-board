@@ -31,21 +31,77 @@ import subprocess
 import sys
 import tempfile
 import time
-from urllib.error import URLError
+from urllib.error import HTTPError, URLError
 from urllib.request import ProxyHandler, Request, build_opener, urlopen
 
 LABEL = "com.agentsync.helper"
 DEFAULT_PORT = 4392
 DEFAULT_BASE_URL = "https://agentsync.vip"
 WEB_ASSETS = ("index.html", "styles.css", "app.js", "favicon.svg")
+_DOWNLOAD_RETRY_DELAY = 0.35
 
 
-def _download_bytes(url: str, timeout: float = 20.0) -> bytes:
-    req = Request(url, headers={"User-Agent": "agent-sync-installer/2.0"})
-    with urlopen(req, timeout=timeout) as resp:
+def _fetch_with_opener(opener, req: Request, timeout: float) -> bytes:
+    with opener.open(req, timeout=timeout) as resp:
         if resp.status != 200:
-            raise RuntimeError(f"HTTP {resp.status} downloading {url}")
+            raise RuntimeError(f"HTTP {resp.status} downloading {req.full_url}")
         return resp.read()
+
+
+def _download_via_curl(url: str, timeout: float) -> bytes:
+    proc = subprocess.run(
+        ["curl", "-fsSL", "--max-time", str(max(5, int(timeout))), url],
+        capture_output=True,
+        timeout=timeout + 5.0,
+    )
+    if proc.returncode != 0:
+        err = (proc.stderr or b"").decode("utf-8", errors="replace").strip()
+        raise RuntimeError(err or f"curl exited with {proc.returncode}")
+    return proc.stdout
+
+
+def _download_bytes(url: str, timeout: float = 15.0) -> bytes:
+    """Download an installer asset, preferring a direct connection before falling back to proxies."""
+    req = Request(url, headers={"User-Agent": "agent-sync-installer/2.0"})
+    direct_opener = build_opener(ProxyHandler({}))
+    direct_timeout = min(timeout, 12.0)
+    last_exc: Exception | None = None
+
+    # 1. Prefer direct connection (bypasses slow or unsupported SOCKS5 env/macOS system proxies).
+    for attempt in range(2):
+        try:
+            return _fetch_with_opener(direct_opener, req, direct_timeout)
+        except HTTPError as exc:
+            if exc.code == 404:
+                raise
+            last_exc = exc
+            if 400 <= exc.code < 500:
+                break
+        except (OSError, URLError, RuntimeError) as exc:
+            last_exc = exc
+        if attempt == 0 and _DOWNLOAD_RETRY_DELAY > 0:
+            time.sleep(_DOWNLOAD_RETRY_DELAY)
+
+    # 2. Fall back to default opener (supports corporate HTTP/HTTPS proxies when direct access is blocked).
+    try:
+        with urlopen(req, timeout=timeout) as resp:
+            if resp.status != 200:
+                raise RuntimeError(f"HTTP {resp.status} downloading {url}")
+            return resp.read()
+    except HTTPError as exc:
+        if exc.code == 404:
+            raise
+        last_exc = exc
+    except (OSError, URLError, RuntimeError) as exc:
+        last_exc = exc
+
+    # 3. Fall back to system curl (supports SOCKS5 proxies that stdlib urllib cannot open).
+    try:
+        return _download_via_curl(url, max(timeout, 20.0))
+    except (OSError, subprocess.SubprocessError, RuntimeError) as exc:
+        last_exc = exc
+
+    raise RuntimeError(f"下载 {url} 失败（已尝试直连与代理）：{last_exc}") from last_exc
 
 
 def _resolve_local_source_root() -> Path | None:
@@ -295,22 +351,40 @@ def _stop_existing_daemons(home: Path, port: int, obsolete_plists: list[tuple[st
     return cleaned
 
 
+def _terminal_install_command(base_url: str, port: int) -> str:
+    origin = base_url.rstrip("/")
+    port_arg = f" --port {port}" if port != DEFAULT_PORT else ""
+    return f"curl -fsSL {origin}/install/install.py | python3 - --base-url {origin}{port_arg}"
+
+
+def _launchagent_permission_error(base_url: str, port: int) -> RuntimeError:
+    cmd = _terminal_install_command(base_url, port)
+    return RuntimeError(
+        "macOS 未允许当前工具管理开机启动项，原服务和配置保持不变。"
+        "请在 Mac 的「终端」中运行下面这条命令（若代理导致超时，可在命令前加 `NO_PROXY='*' no_proxy='*'`），完成前请留在引导页。\n"
+        f"{cmd}"
+    )
+
+
 def _preflight(plist: Path, port: int, base_url: str) -> None:
     """Fail before replacing files or unloading the active helper, including in a sandboxed AI shell."""
     try:
         plist.parent.mkdir(parents=True, exist_ok=True)
-        with tempfile.NamedTemporaryFile(dir=plist.parent, prefix=".agent-sync-check-") as probe:
+        with tempfile.NamedTemporaryFile(dir=plist.parent, prefix=".agent-sync-check-", delete=False) as probe:
             probe.write(b"check")
             probe.flush()
+            src_probe = Path(probe.name)
+        dst_probe = plist.parent / f"{src_probe.name}.tmp"
+        try:
+            os.replace(src_probe, dst_probe)
+        finally:
+            src_probe.unlink(missing_ok=True)
+            dst_probe.unlink(missing_ok=True)
         if plist.exists():
             with plist.open("r+b"):
                 pass
     except PermissionError as exc:
-        raise RuntimeError(
-            "macOS 未允许当前工具管理开机启动项，原服务和配置保持不变。"
-            "请在 Mac 的「终端」中运行下面这条命令，完成前请留在引导页。\\n"
-            f"curl -fsSL {base_url.rstrip('/')}/install/install.py | python3 - --base-url {base_url.rstrip('/')} --port {port}"
-        ) from exc
+        raise _launchagent_permission_error(base_url, port) from exc
     with socket.socket() as sock:
         sock.settimeout(0.5)
         if sock.connect_ex(("127.0.0.1", port)) != 0:
@@ -424,12 +498,15 @@ def install_helper(
             "StandardErrorPath": str(err_path),
         }
         # Install a complete plist before unloading the old service.
-        with tempfile.NamedTemporaryFile(dir=plist_path.parent, prefix=".agent-sync-", delete=False) as fh:
-            plistlib.dump(plist_data, fh)
         try:
-            os.replace(fh.name, plist_path)
-        finally:
-            Path(fh.name).unlink(missing_ok=True)
+            with tempfile.NamedTemporaryFile(dir=plist_path.parent, prefix=".agent-sync-", delete=False) as fh:
+                plistlib.dump(plist_data, fh)
+            try:
+                os.replace(fh.name, plist_path)
+            finally:
+                Path(fh.name).unlink(missing_ok=True)
+        except PermissionError as exc:
+            raise _launchagent_permission_error(base_url, port) from exc
         cleaned_plists = _stop_existing_daemons(home_path, port, legacy_info.get("obsolete_plists") or [])
 
         uid = os.getuid()

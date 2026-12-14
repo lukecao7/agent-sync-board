@@ -472,3 +472,65 @@ class Connections(unittest.TestCase):
         self.assertEqual(ver.stdout.strip(), "HTTP/1.1")
         self.assertEqual(buf.returncode, 0)
         self.assertEqual(buf.stdout.strip(), "157286400")
+
+    def test_installer_download_prefers_direct_and_falls_back_to_proxy_and_curl(self):
+        class FakeResp:
+            def __init__(self, body: bytes):
+                self.status = 200
+                self._body = body
+
+            def read(self) -> bytes:
+                return self._body
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+        # 1. Direct opener succeeds immediately without touching default proxy urlopen or curl.
+        direct_opener = type("Opener", (), {"open": lambda self, req, timeout=None: FakeResp(b"direct-ok")})()
+        with patch.object(installer, "_DOWNLOAD_RETRY_DELAY", 0.0), \
+                patch.object(installer, "build_opener", return_value=direct_opener), \
+                patch.object(installer, "urlopen", side_effect=AssertionError("should not use proxy")) as uopen, \
+                patch.object(installer, "_download_via_curl", side_effect=AssertionError("should not use curl")) as curl_fn:
+            self.assertEqual(installer._download_bytes("https://agentsync.vip/app.js"), b"direct-ok")
+            uopen.assert_not_called()
+            curl_fn.assert_not_called()
+
+        # 2. Direct times out twice -> falls back to default proxy opener.
+        direct_attempts = {"n": 0}
+
+        def failing_direct(req, timeout=None):
+            direct_attempts["n"] += 1
+            raise TimeoutError("The read operation timed out")
+
+        slow_opener = type("Opener", (), {"open": staticmethod(failing_direct)})()
+        with patch.object(installer, "_DOWNLOAD_RETRY_DELAY", 0.0), \
+                patch.object(installer, "build_opener", return_value=slow_opener), \
+                patch.object(installer, "urlopen", return_value=FakeResp(b"proxy-ok")) as uopen, \
+                patch.object(installer, "_download_via_curl", side_effect=AssertionError("should not use curl")):
+            self.assertEqual(installer._download_bytes("https://agentsync.vip/app.js"), b"proxy-ok")
+            self.assertEqual(direct_attempts["n"], 2)
+            uopen.assert_called_once()
+
+        # 3. Direct fails and urllib rejects socks5 proxy -> falls back to system curl.
+        with patch.object(installer, "_DOWNLOAD_RETRY_DELAY", 0.0), \
+                patch.object(installer, "build_opener", return_value=slow_opener), \
+                patch.object(installer, "urlopen", side_effect=installer.URLError("unknown url type: socks5")), \
+                patch.object(installer, "_download_via_curl", return_value=b"curl-ok") as curl_fn:
+            self.assertEqual(installer._download_bytes("https://agentsync.vip/app.js"), b"curl-ok")
+            curl_fn.assert_called_once()
+
+    def test_preflight_catches_replace_permission_error_and_cleans_probes(self):
+        la_dir = self.first / "Library/LaunchAgents"
+        la_dir.mkdir(parents=True, exist_ok=True)
+        with patch.object(installer.sys, "platform", "darwin"), \
+                patch.object(installer.os, "replace", side_effect=PermissionError("Operation not permitted")), \
+                patch.object(installer, "_stop_existing_daemons") as stop, \
+                patch.object(installer, "_install_files") as files:
+            with self.assertRaisesRegex(RuntimeError, r"终端.*NO_PROXY"):
+                installer.install_helper(home=self.first)
+            stop.assert_not_called()
+            files.assert_not_called()
+        self.assertEqual(list(la_dir.glob(".agent-sync-check-*")), [])
