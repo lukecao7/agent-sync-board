@@ -1,0 +1,30 @@
+cloud/api/_lib/demo-data.mjs
+  h_b7c8ff4913fa1e 20,34,36,45,47
+cloud/public/app.js
+  h_b7c8ff4913fa1e 2-3,611,634,646
+cloud/public/index.html
+  h_b7c8ff4913fa1e 20,146
+cloud/public/install/agent_sync_helper.py
+  h_b7c8ff4913fa1e 47,2632,2648,2659,4159,4161,4167-4179,4186-4193,4199,4225,4234,4248,4251-4260,4262-4270,4734,4748
+cloud/tests/cloud.test.mjs
+  h_b7c8ff4913fa1e 349-351
+helper/agent_sync_helper.py
+  h_b7c8ff4913fa1e 47,2632,2648,2659,4159,4161,4167-4179,4186-4193,4199,4225,4234,4248,4251-4260,4262-4270,4734,4748
+public/app.js
+  h_b7c8ff4913fa1e 2-3,611,634,646
+public/index.html
+  h_b7c8ff4913fa1e 20,146
+test_connections.py
+  h_b7c8ff4913fa1e 547-592
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "89ea17d4b310e5d4b8b221a49767c3bbebb38096",
+  "prompts": {},
+  "humans": {
+    "h_b7c8ff4913fa1e": {
+      "author": "lukecao7 <lukecao7@users.noreply.github.com>"
+    }
+  }
+}
