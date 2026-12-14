@@ -1,7 +1,9 @@
 """Exercise the connection workflow without credentials, user's launchd or a network remote."""
 import io
 import json
+import os
 import sys
+import time
 from contextlib import redirect_stdout
 import subprocess
 import tempfile
@@ -534,3 +536,73 @@ class Connections(unittest.TestCase):
             stop.assert_not_called()
             files.assert_not_called()
         self.assertEqual(list(la_dir.glob(".agent-sync-check-*")), [])
+
+    def test_git_history_deletion_prompts_peer_to_delete_unless_local_is_newer(self):
+        a, b = self.first, self.second
+        _, peer = self._prepare_pair()
+        repo_a = a / ".agent-sync/repo"
+        # Simulate deleting the skill directly via git commit/PR without an Agent Sync tombstone marker.
+        self.assertEqual(self._real_run_cmd(["git", "fetch", "origin", "main"], cwd=repo_a).returncode, 0)
+        self.assertEqual(self._real_run_cmd(["git", "reset", "--hard", "origin/main"], cwd=repo_a).returncode, 0)
+        self.assertEqual(self._real_run_cmd(["git", "rm", "-rf", "skills/report-kit"], cwd=repo_a).returncode, 0)
+        self.assertEqual(
+            self._real_run_cmd(
+                [
+                    "git",
+                    "-c",
+                    "user.name=Alice",
+                    "-c",
+                    "user.email=alice@example.com",
+                    "commit",
+                    "-m",
+                    "Retire report-kit directly in git",
+                ],
+                cwd=repo_a,
+            ).returncode,
+            0,
+        )
+        self.assertEqual(self._real_run_cmd(["git", "push", "origin", "main"], cwd=repo_a).returncode, 0)
+
+        # Peer B still has the older copy -> must see pending_delete and be blocked from re-uploading.
+        board_b = helper.build_board_state(home=b, fetch_remote=True)
+        entry_b = next(u for u in board_b["cross_device_diff"]["unified_skills"] if u["name"] == "report-kit")
+        self.assertTrue(entry_b["pending_delete"])
+        self.assertTrue(entry_b["deleted_at"])
+        self.assertTrue(any(d["name"] == "report-kit" and d["pending"] and d["recoverable"] for d in board_b["deleted_skills"]))
+        self.assertTrue(helper.HelperRuntime(b, 0).preview(action="push", kind="skill", item_id="report-kit")["read_only_plan"])
+
+        # Peer B accepts deletion -> local file is backed up and removed, and git-history record no longer clutters deleted_skills.
+        self.check(self._confirm(b, "accept_delete"))
+        self.assertFalse(peer.exists())
+        after_b = helper.build_board_state(home=b, fetch_remote=True)
+        self.assertFalse(any(d["name"] == "report-kit" for d in after_b["deleted_skills"]))
+
+        # If Peer B later creates a strictly newer local version of report-kit, it is treated as a new local skill, not pending_delete.
+        peer.parent.mkdir(parents=True, exist_ok=True)
+        peer.write_text("---\ndescription: brand new report\n---\nRebuilt after deletion\n", encoding="utf-8")
+        future_ts = time.time() + 3600
+        os.utime(peer, (future_ts, future_ts))
+        rebuilt_b = helper.build_board_state(home=b, fetch_remote=False)
+        rebuilt_entry = next(u for u in rebuilt_b["cross_device_diff"]["unified_skills"] if u["name"] == "report-kit")
+        self.assertFalse(rebuilt_entry["pending_delete"])
+        plan_push = helper.HelperRuntime(b, 0).preview(action="push", kind="skill", item_id="report-kit")
+        self.assertFalse(plan_push["read_only_plan"])
+
+    def test_rename_device_bypasses_cooldown_and_syncs_new_name_to_peer(self):
+        a, b = self.first, self.second
+        self.check(self.connect(a, first=True))
+        self.check(self.connect(b))
+        rt_a = helper.HelperRuntime(a, 0)
+        # Prime cooldown with a normal ledger sync
+        self.check(rt_a.sync_ledger(force=True))
+        renamed = rt_a.rename_device("Personal Mac", False)
+        self.assertTrue(renamed["ok"])
+        self.assertEqual(rt_a.last_mono, 0.0)
+        # Immediate non-forced sync right after rename must not be coalesced and must push the new name.
+        synced = rt_a.sync_ledger(force=False)
+        self.assertTrue(synced["ok"])
+        self.assertFalse(synced.get("coalesced", False))
+        self.assertTrue(synced.get("pushed"))
+        board_b = helper.build_board_state(home=b, fetch_remote=True)
+        peer_names = [d["device"]["display_name"] for d in board_b["devices"]]
+        self.assertIn("Personal Mac", peer_names)

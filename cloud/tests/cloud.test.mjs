@@ -329,7 +329,7 @@ test("both entry routes serve the app and upgrade prompts target the published h
   const demo = fs.readFileSync("api/_lib/demo-data.mjs", "utf8");
   assert.equal(demo.match(/const helperRelease = "([^"]+)"/)?.[1], version);
   const html = fs.readFileSync("public/index.html", "utf8");
-  assert.match(html, /\/app\.js\?v=15/);
+  assert.match(html, /\/app\.js\?v=16/);
 });
 
 test("installation, connecting and joining use separate prompts and the board route", () => {
@@ -372,4 +372,14 @@ test("board uses local-first fetch before background remote refresh and caches v
     assetRule.headers.find((h) => h.key === "Cache-Control")?.value || "",
     /immutable/,
   );
+});
+
+test("status cells isolate clicks from detail modal, show pending-delete guidance, and await forced rename sync", () => {
+  const app = fs.readFileSync("public/app.js", "utf8");
+  assert.doesNotMatch(app, /<tr data-detail-kind="skill"/);
+  assert.match(app, /data-sync-hint/);
+  assert.match(app, /if \(data\.syncHint\) return showToast\(data\.syncHint, "warn"\);/);
+  assert.match(app, /gap\(title, "待删除"/);
+  assert.match(app, /deleted-mark.*已删除/);
+  assert.match(app, /if \(ui\.helperSyncPromise\)[\s\S]*await ui\.helperSyncPromise/);
 });
