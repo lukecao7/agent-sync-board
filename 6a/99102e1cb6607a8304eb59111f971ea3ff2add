@@ -1,0 +1,18 @@
+cloud/public/install/install.py
+  h_b7c8ff4913fa1e 305-317,329,374-413,415-448,450-465,469,474,526-527,529,549,552-579
+helper/install_helper.py
+  h_b7c8ff4913fa1e 305-317,329,374-413,415-448,450-465,469,474,526-527,529,549,552-579
+test_connections.py
+  h_b7c8ff4913fa1e 5,656-714
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.9",
+  "base_commit_sha": "6a99102e1cb6607a8304eb59111f971ea3ff2add",
+  "prompts": {},
+  "humans": {
+    "h_b7c8ff4913fa1e": {
+      "author": "lukecao7 <lukecao7@users.noreply.github.com>"
+    }
+  }
+}
