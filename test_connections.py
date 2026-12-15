@@ -34,6 +34,7 @@ class Connections(unittest.TestCase):
         self.login = "alice"
         self.private = True
         self.fail = ""
+        self.discovered_repos = None
         original = helper.run_cmd
         self._real_run_cmd = original
 
@@ -43,6 +44,26 @@ class Connections(unittest.TestCase):
             if args[0] == "scutil" and "--get" in args:
                 return result("MacBook Pro")
             if args[0] == "gh":
+                if "graphql" in args:
+                    nodes = self.discovered_repos
+                    if nodes is None:
+                        nodes = []
+                        if self.bare.is_dir():
+                            refs = original(["git", "show-ref", "--heads", "sync-ledger"], cwd=self.bare)
+                            if refs.returncode == 0 and refs.stdout.strip():
+                                nodes.append({
+                                    "nameWithOwner": self.slug,
+                                    "isArchived": False,
+                                    "ref": {
+                                        "name": "sync-ledger",
+                                        "target": {
+                                            "committedDate": "2026-12-15T12:00:00Z",
+                                            "tree": {"entries": [{"name": "README.md"}, {"name": "devices"}]},
+                                        },
+                                    },
+                                    "devicesTree": {"entries": [{"name": "mac-first.json"}]},
+                                })
+                    return result(json.dumps({"data": {"viewer": {"repositories": {"nodes": nodes}}}}))
                 if "user" in args:
                     return result(self.login)
                 if "user/repos" in args:
@@ -712,3 +733,112 @@ class Connections(unittest.TestCase):
             stop.assert_not_called()
             files.assert_not_called()
         self.assertEqual(existing.read_text(), "previous")
+
+    def test_connect_github_on_second_mac_reuses_default_repo_without_overwriting_peer(self):
+        a, b = self.first, self.second
+        first = self.check(self.connect(a, first=True))
+        # Simulate a second Mac whose local config starts with the exact same device_id before connecting.
+        cfg_b = helper.load_config(b)
+        cfg_b["device_id"] = first["ledger"]["device_id"]
+        helper.save_config(b, cfg_b)
+
+        second = self.check(self.connect(b, first=True))
+        self.assertTrue(second.get("reused_existing_repo"))
+        self.assertEqual(second["github_repo"], self.slug)
+        self.assertEqual(second["connected_peers"], [first["device"]])
+        self.assertNotEqual(second["ledger"]["device_id"], first["ledger"]["device_id"])
+
+        board_a = helper.build_board_state(home=a, fetch_remote=True)
+        board_b = helper.build_board_state(home=b, fetch_remote=True)
+        self.assertEqual(len(board_a["devices"]), 2)
+        self.assertEqual(len(board_b["devices"]), 2)
+
+    def test_connect_github_stops_when_custom_or_multiple_sync_repos_exist(self):
+        b = self.second
+        self.discovered_repos = [{
+            "nameWithOwner": "alice/custom-skills-sync",
+            "isArchived": False,
+            "ref": {
+                "name": "sync-ledger",
+                "target": {
+                    "committedDate": "2026-12-15T12:00:00Z",
+                    "tree": {"entries": [{"name": "README.md"}, {"name": "devices"}]},
+                },
+            },
+            "devicesTree": {"entries": [{"name": "work-mac.json"}]},
+        }]
+        res_custom = self.connect(b, first=True)
+        self.assertFalse(res_custom["ok"])
+        self.assertTrue(res_custom.get("needs_repo_choice"))
+        self.assertEqual([r["repo"] for r in res_custom["existing_sync_repos"]], ["alice/custom-skills-sync"])
+        self.assertIn("--join-github alice/custom-skills-sync", res_custom["recommended_command"])
+        self.assertFalse(self.bare.exists())
+
+        self.discovered_repos.append({
+            "nameWithOwner": self.slug,
+            "isArchived": False,
+            "ref": {
+                "name": "sync-ledger",
+                "target": {
+                    "committedDate": "2026-12-15T11:00:00Z",
+                    "tree": {"entries": [{"name": "README.md"}, {"name": "devices"}]},
+                },
+            },
+            "devicesTree": {"entries": [{"name": "personal-mac.json"}]},
+        })
+        res_multi = self.connect(b, first=True)
+        self.assertFalse(res_multi["ok"])
+        self.assertTrue(res_multi.get("needs_repo_choice"))
+        self.assertEqual(len(res_multi["existing_sync_repos"]), 2)
+        self.assertIn("--join-github <owner/repo>", res_multi["recommended_command"])
+        self.assertFalse(self.bare.exists())
+
+    def test_switch_repo_materializes_client_symlinks_pointing_to_old_repo(self):
+        a, b = self.first, self.second
+        # Device A pushes `shared-kit` to the primary repo.
+        skill_a = a / ".claude/skills/shared-kit/SKILL.md"
+        skill_a.parent.mkdir(parents=True)
+        skill_a.write_text("---\ndescription: from A\n---\nVersion A\n", encoding="utf-8")
+        self.check(self.connect(a, first=True))
+        self.check(helper.execute_action(home=a, repo=a / ".agent-sync/repo", action="push", kind="skill", item_id="shared-kit"))
+
+        # Device B binds to a separate repo and links two local skills into its old managed repo.
+        other_bare = self.root / "other-switch.git"
+        other_slug = "alice/other-sync-repo"
+        self.assertEqual(self._real_run_cmd(["git", "init", "--bare", "-b", "main", str(other_bare)]).returncode, 0)
+        real_run = helper.run_cmd
+
+        def dual_repo_stub(args, cwd=None, **kwargs):
+            if args[:2] == ["gh", "api"] and f"repos/{other_slug}" in args:
+                return subprocess.CompletedProcess(
+                    args, 0, json.dumps({"private": True, "full_name": other_slug, "permissions": {"push": True}}), ""
+                )
+            if f"https://github.com/{other_slug}.git" in args:
+                patched = [str(other_bare) if a == f"https://github.com/{other_slug}.git" else a for a in args]
+                return self._real_run_cmd(patched, cwd=cwd, **kwargs)
+            if args[:3] == ["git", "remote", "get-url"]:
+                raw = self._real_run_cmd(args, cwd=cwd, **kwargs)
+                if raw.stdout.strip() == str(other_bare):
+                    return subprocess.CompletedProcess(args, 0, f"https://github.com/{other_slug}.git\n", "")
+            return real_run(args, cwd=cwd, **kwargs)
+
+        with patch.object(helper, "run_cmd", side_effect=dual_repo_stub):
+            self.check(helper.bind_github_repo(b, other_slug))
+            for name, body in (("shared-kit", "Version B"), ("only-old", "Only in old repo")):
+                p = b / ".claude/skills" / name
+                p.mkdir(parents=True, exist_ok=True)
+                (p / "SKILL.md").write_text(f"---\ndescription: {name}\n---\n{body}\n", encoding="utf-8")
+                self.check(helper.execute_action(home=b, repo=b / ".agent-sync/repo", action="push", kind="skill", item_id=name))
+            # Confirm both skills are now symlinks pointing into ~/.agent-sync/repo/skills/*
+            self.assertTrue((b / ".claude/skills/shared-kit").is_symlink())
+            self.assertTrue((b / ".claude/skills/only-old").is_symlink())
+
+            # Switch Device B to Device A's repo. Both skills must remain intact with Device B's content.
+            switched = self.check(helper.bind_github_repo(b, self.slug, join=True, switch_repo=True))
+            self.assertEqual(switched["github_repo"], self.slug)
+            self.assertEqual(switched["switched_from"], other_slug)
+            for name, expected in (("shared-kit", "Version B"), ("only-old", "Only in old repo")):
+                local_dir = b / ".claude/skills" / name
+                self.assertFalse(local_dir.is_symlink())
+                self.assertTrue((local_dir / "SKILL.md").is_file())
+                self.assertIn(expected, (local_dir / "SKILL.md").read_text(encoding="utf-8"))

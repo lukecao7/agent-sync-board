@@ -12,7 +12,7 @@ export function resolveRequestOrigin(req) {
 export function buildPublicPrompts(boardOrigin = DEFAULT_BOARD_ORIGIN, repoName = null) {
   const origin = String(boardOrigin || DEFAULT_BOARD_ORIGIN).replace(/\/$/, "");
   const helperBase = "http://127.0.0.1:4392";
-  const helperRelease = "2.5.7";
+  const helperRelease = "2.5.8";
   const install = `curl -fsSL ${origin}/install/install.py | python3 - --base-url ${origin}`;
   const directHint = `优先绕过代理直连执行 \`${install}\`（如加 \`NO_PROXY='*' no_proxy='*'\` 与 \`curl --noproxy '*'\`），直连不通再走系统代理`;
   const check = `若启动权限受限，停下并给我可在「终端」执行的命令（代理超时时附带直连前缀），等「终端」输出 ok 和 health_ok 均为 true 后再继续。安装后须核实 ok 和 health_ok 均为 true。`;
@@ -34,6 +34,7 @@ export function buildPublicPrompts(boardOrigin = DEFAULT_BOARD_ORIGIN, repoName 
       `此次只处理本机，保留现有跨端连接，不上传。`,
       ...review,
       done,
+      `如需多台电脑同步，可在看板右上角点击「同步到 GitHub」（登录同一账号会自动识别已有同步仓库）或从另一台已连接的 Mac 点「添加电脑」。`,
     ].join("\n"),
     upgrade: [
       `请将这台 Mac 上的 Agent Sync 本机助手升级到 ${helperRelease} 或更高版本。保留设备标识、名称、现有同步配置、技能、全局规则和备份。`,
@@ -46,8 +47,8 @@ export function buildPublicPrompts(boardOrigin = DEFAULT_BOARD_ORIGIN, repoName 
       `请在当前 Mac 上开启 Agent Sync 跨电脑同步，使用我自己的 GitHub 私有仓库。`,
       prepare,
       `2. 检查 Git 和 GitHub CLI，缺少时协助安装。运行 gh auth status -h github.com，未登录时引导我用 gh auth login -h github.com --web 授权。不要索取密码或令牌。`,
-      `3. 运行 \`python3 ~/.agent-sync/bin/agent_sync_helper.py --connect-github\`，自动识别账号，创建或复用 agent-sync-data 私有仓库。若我已有其他电脑在用的 Agent Sync 私有仓库，请先向我确认并改用 \`--join-github <owner/repo>\` 接入同一仓库，避免两台电脑分裂在不同仓库。只同步设备状态。`,
-      `4. 仅在 ok 和 ledger.ok 均为 true 后告诉我仓库名并继续，失败就停止。`,
+      `3. 运行 \`python3 ~/.agent-sync/bin/agent_sync_helper.py --connect-github\`。它会自动识别当前账号下是否已有其他电脑在用的 Agent Sync 私有仓库：若无则新建 agent-sync-data；若已有默认同步仓库会自动接入同一仓库并分配独立设备标识（不覆盖原有设备）；若检测到其他名称或多个已有同步仓库（返回 existing_sync_repos），不要另建仓库，先向我确认目标仓库后改用 \`--join-github <owner/repo>\` 接入同一仓库。只同步设备状态。`,
+      `4. 仅在 ok 和 ledger.ok 均为 true 后告诉我仓库名与已发现的其他设备（connected_peers）并继续；若返回 existing_sync_repos，先向我确认仓库名再按第 3 步接入，其他失败就停止。`,
       crossReview,
       ...review,
       done,
@@ -57,7 +58,7 @@ export function buildPublicPrompts(boardOrigin = DEFAULT_BOARD_ORIGIN, repoName 
       `请把这台 Mac 接入现有的 Agent Sync 私有仓库 ${repoName}。`,
       prepare,
       `2. 检查 Git 和 GitHub CLI，缺少时协助安装。运行 gh auth status -h github.com，未登录时引导我用 gh auth login -h github.com --web 授权。不要索取密码或令牌。 请使用仓库所有者的账号。`,
-      `3. 执行 \`python3 ~/.agent-sync/bin/agent_sync_helper.py --join-github ${repoName}\`。不要另建仓库或覆盖本机技能和规则。若提示本机已绑定其他仓库，先向我确认目标仓库为 ${repoName}，再附加 \`--switch-repo\` 切换绑定（若本机已有该仓库目录，可同时用 \`--repo-dir <目录>\` 复用；切换会保留本机设备名与文件，原托管目录先自动备份）。`,
+      `3. 执行 \`python3 ~/.agent-sync/bin/agent_sync_helper.py --join-github ${repoName}\`（若本机已有该仓库的本地目录，可附加 \`--repo-dir <目录>\` 复用）。不要另建仓库或覆盖本机技能和规则。若提示本机已绑定其他仓库，先向我确认目标仓库为 ${repoName}，再附加 \`--switch-repo\` 切换绑定（切换会自动保留本机设备名、实体技能文件并备份原托管目录）。`,
       `4. 仅在 ok、ledger.ok 均为 true 且 connected_peers 有其他设备时，告诉我设备名并继续，失败就停止。`,
       crossReview,
       ...review,

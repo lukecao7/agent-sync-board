@@ -1,6 +1,6 @@
 (() => {
-  const APP_VERSION = "2.5.7";
-  const HELPER_RELEASE = "2.5.7";
+  const APP_VERSION = "2.5.8";
+  const HELPER_RELEASE = "2.5.8";
   const AGENT_EXAMPLES = "WorkBuddy、Antigravity、Codex 或 Claude Code";
   const params = new URLSearchParams(window.location.search);
   const initTab = params.get("tab");
@@ -621,6 +621,7 @@
         `此次只处理本机，保留现有跨端连接，不上传。`,
         ...review,
         done,
+        `如需多台电脑同步，可在看板右上角点击「同步到 GitHub」（登录同一账号会自动识别已有同步仓库）或从另一台已连接的 Mac 点「添加电脑」。`,
       ].join("\n"),
       upgrade: [
         `请将这台 Mac 上的 Agent Sync 本机助手升级到 ${HELPER_RELEASE} 或更高版本。保留设备标识、名称、现有同步配置、技能、全局规则和备份。`,
@@ -633,8 +634,8 @@
         `请在当前 Mac 上开启 Agent Sync 跨电脑同步，使用我自己的 GitHub 私有仓库。`,
         prepare,
         `2. 检查 Git 和 GitHub CLI，缺少时协助安装。运行 gh auth status -h github.com，未登录时引导我用 gh auth login -h github.com --web 授权。不要索取密码或令牌。`,
-        `3. 运行 \`python3 ~/.agent-sync/bin/agent_sync_helper.py --connect-github\`，自动识别账号，创建或复用 agent-sync-data 私有仓库。若我已有其他电脑在用的 Agent Sync 私有仓库，请先向我确认并改用 \`--join-github <owner/repo>\` 接入同一仓库，避免两台电脑分裂在不同仓库。只同步设备状态。`,
-        `4. 仅在 ok 和 ledger.ok 均为 true 后告诉我仓库名并继续，失败就停止。`,
+        `3. 运行 \`python3 ~/.agent-sync/bin/agent_sync_helper.py --connect-github\`。它会自动识别当前账号下是否已有其他电脑在用的 Agent Sync 私有仓库：若无则新建 agent-sync-data；若已有默认同步仓库会自动接入同一仓库并分配独立设备标识（不覆盖原有设备）；若检测到其他名称或多个已有同步仓库（返回 existing_sync_repos），不要另建仓库，先向我确认目标仓库后改用 \`--join-github <owner/repo>\` 接入同一仓库。只同步设备状态。`,
+        `4. 仅在 ok 和 ledger.ok 均为 true 后告诉我仓库名与已发现的其他设备（connected_peers）并继续；若返回 existing_sync_repos，先向我确认仓库名再按第 3 步接入，其他失败就停止。`,
         crossReview,
         ...review,
         done,
@@ -645,7 +646,7 @@
             `请把这台 Mac 接入现有的 Agent Sync 私有仓库 ${repoName}。`,
             prepare,
             `2. 检查 Git 和 GitHub CLI，缺少时协助安装。运行 gh auth status -h github.com，未登录时引导我用 gh auth login -h github.com --web 授权。不要索取密码或令牌。 请使用仓库所有者的账号。`,
-            `3. 执行 \`python3 ~/.agent-sync/bin/agent_sync_helper.py --join-github ${repoName}\`。不要另建仓库或覆盖本机技能和规则。若提示本机已绑定其他仓库，先向我确认目标仓库为 ${repoName}，再附加 \`--switch-repo\` 切换绑定（若本机已有该仓库目录，可同时用 \`--repo-dir <目录>\` 复用；切换会保留本机设备名与文件，原托管目录先自动备份）。`,
+            `3. 执行 \`python3 ~/.agent-sync/bin/agent_sync_helper.py --join-github ${repoName}\`（若本机已有该仓库的本地目录，可附加 \`--repo-dir <目录>\` 复用）。不要另建仓库或覆盖本机技能和规则。若提示本机已绑定其他仓库，先向我确认目标仓库为 ${repoName}，再附加 \`--switch-repo\` 切换绑定（切换会自动保留本机设备名、实体技能文件并备份原托管目录）。`,
             `4. 仅在 ok、ledger.ok 均为 true 且 connected_peers 有其他设备时，告诉我设备名并继续，失败就停止。`,
             crossReview,
             ...review,
@@ -786,9 +787,11 @@
   }
 
   function updateRefreshSpin() {
+    const label = ui.remoteRefreshing ? "正在检查 GitHub 更新…" : "刷新看板";
     document.querySelectorAll(".refresh").forEach((el) => {
       el.classList.toggle("is-spinning", Boolean(ui.remoteRefreshing));
-      el.title = ui.remoteRefreshing ? "正在检查 GitHub 更新…" : "刷新看板";
+      el.title = label;
+      el.setAttribute("aria-label", label);
     });
   }
 
@@ -2482,8 +2485,8 @@
         `
         <div class="github-note">
           <span>${logo("github")}</span>
-          <div><h3>单机也可备份到 GitHub 私有仓库</h3>
-          <p>即使只有一台电脑，也可以把可共享的 Skills 与全局规则同步到自己的 GitHub 私有仓库，换机或新增电脑时直接恢复。没有 GitHub 账号也不影响继续纯单机使用。</p></div>
+          <div><h3>单机也可备份，多台电脑自动统一仓库</h3>
+          <p>把可共享的 Skills 与全局规则同步到你自己的 GitHub 私有仓库，换机或新增电脑时直接恢复。若另一台电脑已开启同步，登录同一个 GitHub 账号会自动识别并接入已有同步仓库，避免分裂在不同仓库。</p></div>
         </div>
         <div class="modal-meta"><div><strong>发给本机 Agent 一键连接</strong><p>AI 会识别你的 GitHub 账号，创建或复用私有仓库，并在对话中确认要上传的内容。</p></div>
         <button id="btn-copy-cross" class="btn-navy" type="button">${svg("Copy", 16)}复制提示词</button></div>
@@ -2509,7 +2512,7 @@
         <div class="github-note">
           <span>${logo("github")}</span>
           <div><h3>${repoName ? "请登录同一个 GitHub 账号" : "跨电脑同步通过你的 GitHub 私有仓库中转"}</h3>
-          <p>${repoName ? "新电脑将接入你的私有仓库 <strong>" + esc(repoName) + "</strong>。请使用 " + esc(repoName.split("/")[0]) + " 登录。" : "每台 Mac 登录同一个 GitHub 账号即可同步。先在这台 Mac 连接私有仓库，完成后再点「添加电脑」把新指令词发给另一台 Mac。"}</p></div>
+          <p>${repoName ? "新电脑将接入你的私有仓库 <strong>" + esc(repoName) + "</strong>。请使用 " + esc(repoName.split("/")[0]) + " 登录。" : "每台 Mac 登录同一个 GitHub 账号即可统一到同一个私有仓库。先在这台 Mac 连接（若另一台电脑已开启同步会自动识别已有仓库），完成后再点「添加电脑」接入其他 Mac。"}</p></div>
         </div>
         <div class="modal-meta"><div><strong>${stage}</strong><p>${repoName ? "发给新电脑上的 Agent，在对话中确认要从仓库补齐的内容。" : "发给本机 Agent，连接完成后再点「添加电脑」接入第二台 Mac。"}</p></div>
         <button id="btn-copy-cross" class="btn-navy" type="button">${svg("Copy", 16)}复制提示词</button></div>
