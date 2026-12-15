@@ -302,9 +302,21 @@ def _update_config(
     return cfg, migrated_repo
 
 
+def _clean_obsolete_plists(domain: str, obsolete_plists: list[tuple[str, Path]]) -> list[str]:
+    cleaned: list[str] = []
+    for old_label, old_plist in obsolete_plists:
+        subprocess.run(["launchctl", "bootout", f"{domain}/{old_label}"], capture_output=True, text=True)
+        subprocess.run(["launchctl", "unload", str(old_plist)], capture_output=True, text=True)
+        try:
+            old_plist.unlink(missing_ok=True)
+            cleaned.append(str(old_plist))
+        except OSError:
+            pass
+    return cleaned
+
+
 def _stop_existing_daemons(home: Path, port: int, obsolete_plists: list[tuple[str, Path]]) -> list[str]:
     """Stop old LaunchAgents and any stray agent_sync_helper process occupying the port."""
-    cleaned: list[str] = []
     uid = os.getuid()
     domain = f"gui/{uid}"
     main_plist = home / "Library/LaunchAgents" / f"{LABEL}.plist"
@@ -314,14 +326,7 @@ def _stop_existing_daemons(home: Path, port: int, obsolete_plists: list[tuple[st
     if main_plist.exists():
         subprocess.run(["launchctl", "unload", str(main_plist)], capture_output=True, text=True)
 
-    for old_label, old_plist in obsolete_plists:
-        subprocess.run(["launchctl", "bootout", f"{domain}/{old_label}"], capture_output=True, text=True)
-        subprocess.run(["launchctl", "unload", str(old_plist)], capture_output=True, text=True)
-        try:
-            old_plist.unlink(missing_ok=True)
-            cleaned.append(str(old_plist))
-        except OSError:
-            pass
+    cleaned = _clean_obsolete_plists(domain, obsolete_plists)
 
     # If a stray manual `agent_sync_helper.py` process is still listening on `port`, terminate it cleanly
     try:
@@ -366,34 +371,107 @@ def _launchagent_permission_error(base_url: str, port: int) -> RuntimeError:
     )
 
 
-def _preflight(plist: Path, port: int, base_url: str) -> None:
-    """Fail before replacing files or unloading the active helper, including in a sandboxed AI shell."""
+def _build_plist_data(home_path: Path, port: int, helper_script: Path | None = None) -> dict:
+    script = helper_script or (home_path / ".agent-sync/bin/agent_sync_helper.py")
+    state_dir = home_path / ".agent-sync/logs"
+    log_path = state_dir / "helper.log"
+    err_path = state_dir / "helper.err.log"
+    path_env = ":".join(
+        [
+            str(home_path / ".local/bin"),
+            "/opt/homebrew/bin",
+            "/usr/local/bin",
+            "/usr/bin",
+            "/bin",
+            "/usr/sbin",
+            "/sbin",
+        ]
+    )
+    return {
+        "Label": LABEL,
+        "ProgramArguments": [
+            sys.executable,
+            str(script),
+            "--serve",
+            "--port",
+            str(port),
+        ],
+        "EnvironmentVariables": {
+            "PATH": path_env,
+            "PYTHONUNBUFFERED": "1",
+        },
+        "RunAtLoad": True,
+        "KeepAlive": True,
+        "StandardOutPath": str(log_path),
+        "StandardErrorPath": str(err_path),
+    }
+
+
+def _plist_matches(plist_path: Path, expected: dict) -> bool:
+    """Return True when an existing LaunchAgent plist already runs the same helper configuration."""
+    if not plist_path.is_file():
+        return False
     try:
-        plist.parent.mkdir(parents=True, exist_ok=True)
-        with tempfile.NamedTemporaryFile(dir=plist.parent, prefix=".agent-sync-check-", delete=False) as probe:
-            probe.write(b"check")
-            probe.flush()
-            src_probe = Path(probe.name)
-        dst_probe = plist.parent / f"{src_probe.name}.tmp"
+        with plist_path.open("rb") as fh:
+            existing = plistlib.load(fh)
+    except Exception:
+        return False
+    if not isinstance(existing, dict):
+        return False
+    for key in ("Label", "EnvironmentVariables", "RunAtLoad", "KeepAlive", "StandardOutPath", "StandardErrorPath"):
+        if existing.get(key) != expected.get(key):
+            return False
+    cur_args = existing.get("ProgramArguments")
+    exp_args = expected.get("ProgramArguments")
+    if not (isinstance(cur_args, list) and isinstance(exp_args, list)):
+        return False
+    if len(cur_args) != len(exp_args) or cur_args[1:] != exp_args[1:]:
+        return False
+    cur_py, exp_py = str(cur_args[0]), str(exp_args[0])
+    if cur_py == exp_py:
+        return True
+    try:
+        if Path(cur_py).resolve() == Path(exp_py).resolve():
+            return True
+    except OSError:
+        pass
+    return os.path.isfile(cur_py) and os.access(cur_py, os.X_OK)
+
+
+def _preflight(plist: Path, port: int, base_url: str, expected_plist: dict | None = None) -> bool:
+    """Fail before replacing files or unloading the active helper, including in a sandboxed AI shell.
+
+    Returns True when an existing LaunchAgent plist already matches `expected_plist`, so upgrades can
+    restart the service in place via `launchctl kickstart -k` without rewriting protected plist files.
+    """
+    plist_unchanged = bool(expected_plist and _plist_matches(plist, expected_plist))
+    if not plist_unchanged:
         try:
-            os.replace(src_probe, dst_probe)
-        finally:
-            src_probe.unlink(missing_ok=True)
-            dst_probe.unlink(missing_ok=True)
-        if plist.exists():
-            with plist.open("r+b"):
-                pass
-    except PermissionError as exc:
-        raise _launchagent_permission_error(base_url, port) from exc
+            plist.parent.mkdir(parents=True, exist_ok=True)
+            with tempfile.NamedTemporaryFile(dir=plist.parent, prefix=".agent-sync-check-", delete=False) as probe:
+                probe.write(b"check")
+                probe.flush()
+                src_probe = Path(probe.name)
+            dst_probe = plist.parent / f"{src_probe.name}.tmp"
+            try:
+                os.replace(src_probe, dst_probe)
+            finally:
+                src_probe.unlink(missing_ok=True)
+                dst_probe.unlink(missing_ok=True)
+            if plist.exists():
+                with plist.open("r+b"):
+                    pass
+        except PermissionError as exc:
+            raise _launchagent_permission_error(base_url, port) from exc
     with socket.socket() as sock:
         sock.settimeout(0.5)
         if sock.connect_ex(("127.0.0.1", port)) != 0:
-            return
+            return plist_unchanged
     # Only replace a recognized Agent Sync service. Never shut down an unrelated port owner.
     try:
         with build_opener(ProxyHandler({})).open(f"http://127.0.0.1:{port}/health", timeout=2) as resp:
             if json.load(resp).get("service") == "agent-sync-helper":
-                return
+                return plist_unchanged
     except (OSError, URLError, ValueError, AttributeError):
         pass
     raise RuntimeError(f"本机端口 {port} 已被其他程序占用。请先释放端口，再重试安装。")
@@ -445,8 +523,10 @@ def install_helper(
     local_root = _resolve_local_source_root()
 
     plist_path = home_path / "Library/LaunchAgents" / f"{LABEL}.plist"
+    expected_plist = _build_plist_data(home_path, port)
+    plist_unchanged = False
     if not skip_launchctl:
-        _preflight(plist_path, port, base_url)
+        plist_unchanged = _preflight(plist_path, port, base_url, expected_plist=expected_plist)
 
     # 1. Inspect existing LaunchAgents BEFORE overwriting so legacy `--repo-dir` & device ID are preserved
     legacy_info = _inspect_existing_launchagents(home_path)
@@ -461,62 +541,42 @@ def install_helper(
 
     state_dir = home_path / ".agent-sync/logs"
     state_dir.mkdir(parents=True, exist_ok=True)
-    log_path = state_dir / "helper.log"
-    err_path = state_dir / "helper.err.log"
 
     health = None
     cleaned_plists: list[str] = []
 
     if not skip_launchctl:
-        path_env = ":".join(
-            [
-                str(home_path / ".local/bin"),
-                "/opt/homebrew/bin",
-                "/usr/local/bin",
-                "/usr/bin",
-                "/bin",
-                "/usr/sbin",
-                "/sbin",
-            ]
-        )
-        plist_data = {
-            "Label": LABEL,
-            "ProgramArguments": [
-                sys.executable,
-                str(helper_script),
-                "--serve",
-                "--port",
-                str(port),
-            ],
-            "EnvironmentVariables": {
-                "PATH": path_env,
-                "PYTHONUNBUFFERED": "1",
-            },
-            "RunAtLoad": True,
-            "KeepAlive": True,
-            "StandardOutPath": str(log_path),
-            "StandardErrorPath": str(err_path),
-        }
-        # Install a complete plist before unloading the old service.
-        try:
-            with tempfile.NamedTemporaryFile(dir=plist_path.parent, prefix=".agent-sync-", delete=False) as fh:
-                plistlib.dump(plist_data, fh)
-            try:
-                os.replace(fh.name, plist_path)
-            finally:
-                Path(fh.name).unlink(missing_ok=True)
-        except PermissionError as exc:
-            raise _launchagent_permission_error(base_url, port) from exc
-        cleaned_plists = _stop_existing_daemons(home_path, port, legacy_info.get("obsolete_plists") or [])
-
+        plist_data = _build_plist_data(home_path, port, helper_script=helper_script)
         uid = os.getuid()
         domain = f"gui/{uid}"
-        boot = subprocess.run(["launchctl", "bootstrap", domain, str(plist_path)], capture_output=True, text=True)
-        if boot.returncode != 0:
-            subprocess.run(["launchctl", "unload", str(plist_path)], capture_output=True, text=True)
-            load_res = subprocess.run(["launchctl", "load", "-w", str(plist_path)], capture_output=True, text=True)
-            if load_res.returncode != 0:
-                raise RuntimeError("macOS 未能启动助手。请在 Mac 的「终端」中重新运行安装命令。")
+        restarted_in_place = False
+        if plist_unchanged and _plist_matches(plist_path, plist_data):
+            cleaned_plists = _clean_obsolete_plists(domain, legacy_info.get("obsolete_plists") or [])
+            kick = subprocess.run(["launchctl", "kickstart", "-k", f"{domain}/{LABEL}"], capture_output=True, text=True)
+            if kick.returncode == 0:
+                restarted_in_place = True
+            else:
+                _stop_existing_daemons(home_path, port, [])
+        else:
+            # Install a complete plist before unloading the old service.
+            try:
+                with tempfile.NamedTemporaryFile(dir=plist_path.parent, prefix=".agent-sync-", delete=False) as fh:
+                    plistlib.dump(plist_data, fh)
+                try:
+                    os.replace(fh.name, plist_path)
+                finally:
+                    Path(fh.name).unlink(missing_ok=True)
+            except PermissionError as exc:
+                raise _launchagent_permission_error(base_url, port) from exc
+            cleaned_plists = _stop_existing_daemons(home_path, port, legacy_info.get("obsolete_plists") or [])
+
+        if not restarted_in_place:
+            boot = subprocess.run(["launchctl", "bootstrap", domain, str(plist_path)], capture_output=True, text=True)
+            if boot.returncode != 0:
+                subprocess.run(["launchctl", "unload", str(plist_path)], capture_output=True, text=True)
+                load_res = subprocess.run(["launchctl", "load", "-w", str(plist_path)], capture_output=True, text=True)
+                if load_res.returncode != 0:
+                    raise RuntimeError("macOS 未能启动助手。请在 Mac 的「终端」中重新运行安装命令。")
 
         health = _verify_running(port, helper, cfg, web_dir)
     else:
