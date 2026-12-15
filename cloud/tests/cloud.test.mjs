@@ -329,7 +329,8 @@ test("both entry routes serve the app and upgrade prompts target the published h
   const demo = fs.readFileSync("api/_lib/demo-data.mjs", "utf8");
   assert.equal(demo.match(/const helperRelease = "([^"]+)"/)?.[1], version);
   const html = fs.readFileSync("public/index.html", "utf8");
-  assert.match(html, /\/app\.js\?v=17/);
+  assert.match(html, /\/styles\.css\?v=17/);
+  assert.match(html, /\/app\.js\?v=18/);
 });
 
 test("installation, connecting and joining use separate prompts and the board route", () => {
@@ -385,4 +386,17 @@ test("status cells isolate clicks from detail modal, show pending-delete guidanc
   assert.match(app, /gap\(title, "待删除"/);
   assert.match(app, /deleted-mark.*已删除/);
   assert.match(app, /if \(ui\.helperSyncPromise\)[\s\S]*await ui\.helperSyncPromise/);
+});
+
+test("multi-device matrix highlights local device columns and adapts layout across viewport widths", () => {
+  const app = fs.readFileSync("public/app.js", "utf8");
+  const css = fs.readFileSync("public/styles.css", "utf8");
+  assert.match(app, /is-local-group/);
+  assert.match(app, /is-local-col/);
+  assert.match(app, /is-local-target/);
+  assert.match(app, /<span class="local-pill">本机<\/span>/);
+  assert.match(css, /\.group th\.is-local-group/);
+  assert.match(css, /td\.status\.is-local-col/);
+  assert.match(css, /@media \(max-width: 1240px\)/);
+  assert.match(css, /min\(1480px/);
 });

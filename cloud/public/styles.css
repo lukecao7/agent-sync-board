@@ -29,6 +29,11 @@
   --backdrop: rgba(12, 15, 20, 0.21);
   --drop: 0 13px 45px #181e2821, 0 3px 10px #161a2010, 0 0 0 1px var(--line);
   --accent: #007aff;
+  --local-head-bg: #eef5ff;
+  --local-col-bg: #f6faff;
+  --local-col-hover: #ebf3ff;
+  --local-edge: #c7dfff;
+  --local-pill-bg: rgba(0, 104, 216, 0.12);
 }
 :root[data-theme="dark"] {
   color-scheme: dark;
@@ -60,6 +65,11 @@
   --pop: rgba(45, 45, 47, 0.95);
   --backdrop: #0008;
   --accent: #329cff;
+  --local-head-bg: #1c2838;
+  --local-col-bg: #19212c;
+  --local-col-hover: #202b3a;
+  --local-edge: #2f4e74;
+  --local-pill-bg: rgba(102, 180, 255, 0.18);
 }
 * {
   box-sizing: border-box;
@@ -620,12 +630,75 @@ td.split {
   border-left: 1px solid var(--edge);
 }
 .group th {
-  height: 32px;
+  height: 36px;
   border-bottom: none;
   font-size: 12px;
 }
+.group th.group-span {
+  height: auto;
+  font-size: 13px;
+  border-bottom: 1px solid var(--edge);
+}
+.group th.is-local-group {
+  background: var(--local-head-bg);
+  color: var(--blue);
+  font-weight: 600;
+  border-left-color: var(--local-edge);
+  box-shadow: inset 0 2.5px 0 var(--blue);
+}
+.group th.is-local-group + th.split {
+  border-left-color: var(--local-edge);
+}
+.group-device {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  max-width: 100%;
+  padding: 0 6px;
+}
+.local-pill {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  padding: 2px 6px;
+  border-radius: 999px;
+  font-size: 11px;
+  line-height: 1.25;
+  font-weight: 600;
+  letter-spacing: 0;
+  background: var(--local-pill-bg);
+  color: var(--blue);
+  flex-shrink: 0;
+}
+th.client.is-local-col {
+  background: var(--local-head-bg);
+  color: var(--ink);
+}
+td.status.is-local-col {
+  background: var(--local-col-bg);
+}
+tbody tr:hover td.status.is-local-col {
+  background: var(--local-col-hover);
+}
+th.is-local-start,
+td.is-local-start,
+th.is-local-end + th.split,
+td.is-local-end + td.split {
+  border-left-color: var(--local-edge);
+}
+.clients .target.is-local-target {
+  background: var(--local-col-bg);
+  box-shadow: inset 0 0 0 1px var(--local-edge);
+}
+.target .cluster {
+  min-width: 0;
+}
+.target-title {
+  min-width: 0;
+}
 .multi .first {
-  padding-left: 23px;
+  padding-left: 22px;
 }
 .empty {
   border-top: 1px solid var(--edge);
@@ -1158,12 +1231,12 @@ textarea {
   height: 66px;
 }
 :root .wrap {
-  width: min(1340px, 94%);
+  width: min(1480px, calc(100% - 48px));
 }
 :root body:not([data-mode="welcome"]) .shell {
   display: grid;
-  grid-template-columns: 216px minmax(0, 1fr);
-  gap: 34px;
+  grid-template-columns: 192px minmax(0, 1fr);
+  gap: 28px;
 }
 aside {
   border-right: 1px solid var(--line);
@@ -1235,7 +1308,7 @@ aside button:hover {
   padding-left: 20px;
 }
 :root td {
-  height: 65px;
+  height: 70px;
 }
 :root .tile {
   color: var(--ink);
@@ -1246,8 +1319,8 @@ aside button:hover {
   width: 20px;
 }
 :root .labels {
-  gap: 2px;
-  padding-block: 10px;
+  gap: 3px;
+  padding-block: 12px;
 }
 :root .labels strong {
   font-size: 15px;
@@ -1385,17 +1458,17 @@ aside button:hover {
 [data-theme="dark"] .logo.codex {
   border-radius: 22%;
 }
-@media (max-width: 1340px) {
+@media (max-width: 1360px) {
   .multi .client > span {
     flex-direction: column;
-    gap: 1px;
+    gap: 2px;
   }
   .multi .client {
-    height: 55px;
+    height: 58px;
   }
   :root body:not([data-mode="welcome"]) .shell {
-    grid-template-columns: 187px minmax(0, 1fr);
-    gap: 21px;
+    grid-template-columns: 176px minmax(0, 1fr);
+    gap: 22px;
   }
   :root .client {
     width: 12%;
@@ -1407,15 +1480,34 @@ aside button:hover {
     font-size: 12px;
   }
   :root .ver {
-    width: 14%;
+    width: 12%;
   }
   :root td.ver time {
     font-size: 13px;
   }
 }
+@media (max-width: 1240px) {
+  :root body:not([data-mode="welcome"]) .shell {
+    display: block;
+  }
+  :root .workspace aside,
+  aside {
+    display: none;
+  }
+  :root .bar .main-nav {
+    display: flex;
+  }
+  :root body:not([data-mode="welcome"]) .workspace {
+    padding: 4px 0 32px;
+  }
+  .alt-summary {
+    margin: 22px 0 18px;
+  }
+}
 @media (max-width: 1190px) {
+  :root .wrap,
   .wrap {
-    width: 94%;
+    width: calc(100% - 32px);
   }
   .client b {
     font-size: 12px;
@@ -1451,12 +1543,9 @@ aside button:hover {
   }
 }
 @media (max-width: 1060px) {
-  .bar .devname {
-    display: none;
-  }
   .matrix .client > span {
     flex-direction: column;
-    gap: 1px;
+    gap: 2px;
   }
   .matrix .client {
     height: 57px;
@@ -1464,12 +1553,6 @@ aside button:hover {
   .matrix .client b,
   :root .matrix .client b {
     font-size: 11px;
-  }
-  .multi .client b {
-    display: none;
-  }
-  .matrix .multi .client {
-    height: 44px;
   }
   .matrix .cat {
     width: 11%;
@@ -1485,22 +1568,6 @@ aside button:hover {
   td.cat {
     font-size: 12px;
   }
-  :root body:not([data-mode="welcome"]) .shell {
-    display: block;
-  }
-  :root .workspace aside,
-  aside {
-    display: none;
-  }
-  :root .bar .main-nav {
-    display: flex;
-  }
-  :root body:not([data-mode="welcome"]) .workspace {
-    padding: 0 0 25px;
-  }
-  .alt-summary {
-    margin: 25px 0 20px;
-  }
   .clients {
     grid-template-columns: repeat(2, 1fr);
   }
@@ -1510,6 +1577,11 @@ aside button:hover {
   .setting .targets .target {
     border: none !important;
     padding: 0 4px !important;
+  }
+}
+@media (max-width: 960px) {
+  .bar .devname {
+    display: none;
   }
 }
 @media (max-width: 880px) {
@@ -2211,25 +2283,26 @@ a,
     width: var(--tool-width);
   }
   .matrix.multi .version-col {
-    width: 105px;
+    width: 84px;
   }
   .matrix.multi .end-col {
-    width: 30px;
+    width: 32px;
   }
   :root .matrix.multi .client {
-    height: 56px;
+    height: 60px;
   }
   :root .matrix.multi .client > span {
     flex-direction: column;
-    gap: 1px;
+    gap: 3px;
   }
   :root .matrix.multi .client b {
     display: block;
-    font-size: 11px;
+    font-size: 11.5px;
+    line-height: 1.2;
     overflow-wrap: anywhere;
   }
   :root .matrix.multi .ver {
-    width: 110px;
+    width: 84px;
   }
   .matrix.multi time {
     display: grid;
