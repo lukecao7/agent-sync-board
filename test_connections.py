@@ -2,6 +2,7 @@
 import io
 import json
 import os
+import plistlib
 import sys
 import time
 from contextlib import redirect_stdout
@@ -652,3 +653,62 @@ class Connections(unittest.TestCase):
             self.assertTrue(list((b / ".agent-sync/backups").glob("*-repo-switch")))
             board_a = helper.build_board_state(home=a, fetch_remote=True)
             self.assertIn("Personal Mac", [d["device"]["display_name"] for d in board_a["devices"]])
+
+    def test_upgrade_skips_rewriting_matching_protected_plist_and_kickstarts(self):
+        port = 14392
+        la_dir = self.first / "Library/LaunchAgents"
+        la_dir.mkdir(parents=True, exist_ok=True)
+        plist_path = la_dir / f"{installer.LABEL}.plist"
+        plist_data = installer._build_plist_data(self.first, port)
+        with plist_path.open("wb") as fh:
+            plistlib.dump(plist_data, fh)
+        original_bytes = plist_path.read_bytes()
+
+        calls = []
+        real_replace = os.replace
+
+        def fake_replace(src, dst):
+            if Path(dst).parent == la_dir:
+                raise PermissionError("Operation not permitted")
+            return real_replace(src, dst)
+
+        def fake_run(args, **kwargs):
+            calls.append(list(args))
+            return subprocess.CompletedProcess(args, 0, "", "")
+
+        with patch.object(installer.sys, "platform", "darwin"), \
+                patch.object(installer.os, "replace", side_effect=fake_replace), \
+                patch.object(installer.subprocess, "run", side_effect=fake_run), \
+                patch.object(installer, "_verify_running", return_value={"ok": True, "helper_version": helper.HELPER_VERSION}) as verify:
+            res = installer.install_helper(home=self.first, port=port)
+
+        self.assertTrue(res["ok"])
+        self.assertTrue(res["upgraded"])
+        self.assertTrue(res["health_ok"])
+        self.assertEqual(plist_path.read_bytes(), original_bytes)
+        verify.assert_called_once()
+        kick_calls = [c for c in calls if c[:3] == ["launchctl", "kickstart", "-k"]]
+        self.assertEqual(len(kick_calls), 1)
+        self.assertTrue(kick_calls[0][3].endswith(f"/{installer.LABEL}"))
+        self.assertFalse(any(c[:2] == ["launchctl", "bootstrap"] for c in calls))
+
+    def test_upgrade_still_fails_cleanly_when_protected_plist_differs(self):
+        existing = self.first / ".agent-sync/bin/agent_sync_helper.py"
+        existing.parent.mkdir(parents=True, exist_ok=True)
+        existing.write_text("previous")
+        la_dir = self.first / "Library/LaunchAgents"
+        la_dir.mkdir(parents=True, exist_ok=True)
+        plist_path = la_dir / f"{installer.LABEL}.plist"
+        # Existing plist targets a different port, so it must be rewritten rather than reused.
+        with plist_path.open("wb") as fh:
+            plistlib.dump(installer._build_plist_data(self.first, 14399), fh)
+
+        with patch.object(installer.sys, "platform", "darwin"), \
+                patch.object(installer.os, "replace", side_effect=PermissionError("Operation not permitted")), \
+                patch.object(installer, "_stop_existing_daemons") as stop, \
+                patch.object(installer, "_install_files") as files:
+            with self.assertRaisesRegex(RuntimeError, r"终端.*NO_PROXY"):
+                installer.install_helper(home=self.first, port=14392)
+            stop.assert_not_called()
+            files.assert_not_called()
+        self.assertEqual(existing.read_text(), "previous")
