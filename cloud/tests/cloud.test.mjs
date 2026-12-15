@@ -330,7 +330,7 @@ test("both entry routes serve the app and upgrade prompts target the published h
   assert.equal(demo.match(/const helperRelease = "([^"]+)"/)?.[1], version);
   const html = fs.readFileSync("public/index.html", "utf8");
   assert.match(html, /\/styles\.css\?v=17/);
-  assert.match(html, /\/app\.js\?v=18/);
+  assert.match(html, /\/app\.js\?v=19/);
 });
 
 test("installation, connecting and joining use separate prompts and the board route", () => {
@@ -355,14 +355,19 @@ test("installation, connecting and joining use separate prompts and the board ro
     assert.match(instruction, /跳过/);
   }
   assert.match(prompts.install_single, /upgraded 为 false/);
+  assert.match(prompts.install_single, /自动识别已有同步仓库/);
   assert.ok(join.indexOf("--review-setup") > join.indexOf("connected_peers"));
   assert.ok(prompts.enable_cross_device.indexOf("--review-setup") > prompts.enable_cross_device.indexOf("ledger.ok"));
   assert.match(join, /--join-github alice\/sync-data/);
+  assert.match(join, /--repo-dir/);
   assert.match(join, /--switch-repo/);
   assert.match(prompts.enable_cross_device, /--join-github/);
+  assert.match(prompts.enable_cross_device, /existing_sync_repos/);
   assert.match(prompts.enable_cross_device, /pending_delete/);
   assert.doesNotMatch(join, /--connect-github/);
   assert.match(join, /connected_peers/);
+  assert.match(fs.readFileSync("public/app.js", "utf8"), /existing_sync_repos/);
+  assert.match(fs.readFileSync("public/app.js", "utf8"), /setAttribute\("aria-label", label\)/);
 });
 
 test("board uses local-first fetch before background remote refresh and caches versioned static assets", () => {
