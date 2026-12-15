@@ -1222,8 +1222,8 @@
   function targets(list) {
     return list
       .map(
-        ({ id, title, cell }) =>
-          `<div class="target"><span class="cluster">${logo(id)}${esc(title)}</span>${cell}</div>`,
+        ({ id, title, cell, isLocal }) =>
+          `<div class="target${isLocal ? " is-local-target" : ""}"><span class="cluster">${logo(id)}<span class="target-title">${esc(title)}</span>${isLocal ? '<span class="local-pill">本机</span>' : ""}</span>${cell}</div>`,
       )
       .join("");
   }
@@ -1325,7 +1325,16 @@
           else if (!single && !localOnly && !matches) cell = gap(title, "旧版", pull, id, fmtDate(ds.mtime), peerSyncHint);
           else if (["symlink_ok", "synced_copy", "config_dir_mount", "local_only_ok"].includes(m)) cell = checkMark();
           else cell = gap(title, "待检查", null, id, "", "请刷新看板核对状态");
-          cells.push({ id, title, cell, split: g !== groups[0] && i === 0 });
+          const isLocal = !single && here(g);
+          cells.push({
+            id,
+            title,
+            cell,
+            split: !single && i === 0,
+            isLocal,
+            localStart: isLocal && i === 0,
+            localEnd: isLocal && i === g.apps.length - 1,
+          });
         }
       }
       if (!single) {
@@ -1438,11 +1447,23 @@
     const dense = !single || count > 4;
     const tier = single
       ? ""
-      : `<tr class="group"><th colspan="2"></th>${groups.map((g, i) => `<th class="${i ? "split" : ""}" colspan="${g.apps.length}">${esc(g.label)}${here(g) ? " · 本机" : ""}</th>`).join("")}<th class="split">私有库</th><th></th></tr>`;
+      : `<tr class="group"><th class="first group-span" scope="col" rowspan="2">技能名称</th><th class="ver group-span" scope="col" rowspan="2">最新版本</th>${groups
+          .map((g) => {
+            const localHere = here(g);
+            const labelHtml = localHere
+              ? `<span class="group-device"><span>${esc(g.label)}</span><span class="local-pill">本机</span></span>`
+              : esc(g.label);
+            return `<th class="split${localHere ? " is-local-group" : ""}" colspan="${g.apps.length}">${labelHtml}</th>`;
+          })
+          .join("")}<th class="split">私有库</th><th class="end group-span" rowspan="2"></th></tr>`;
+    const cellClasses = (c) =>
+      [c.split ? "split" : "", c.isLocal ? "is-local-col" : "", c.localStart ? "is-local-start" : "", c.localEnd ? "is-local-end" : ""]
+        .filter(Boolean)
+        .join(" ");
     const headers = items[0].cells
       .map(
         (c) =>
-          `<th scope="col" class="client ${c.split ? "split" : ""}"><span title="${esc(c.title)}">${logo(c.id)}<b>${esc(c.id === "github" ? "GitHub" : c.title.split(" · ").pop())}</b></span></th>`,
+          `<th scope="col" class="client ${cellClasses(c)}"><span title="${esc(c.title)}">${logo(c.id)}<b>${esc(c.id === "github" ? "GitHub" : c.title.split(" · ").pop())}</b></span></th>`,
       )
       .join("");
     const rows = items
@@ -1461,11 +1482,11 @@
             <span class="mmeta">${ver}${issue ? '<span class="mwarn">' + esc(issue) + "</span>" : ""}</span>
           </span><span class="mstate">${issue ? "" : checkMark()}${svg("ChevronRight", 17)}</span></button></td>
         ${cat ? `<td class="cat" ${detailAttr}>${esc(catLabel)}</td>` : ""}<td class="ver" ${detailAttr}>${ver}</td>
-        ${cells.map((c) => `<td class="status ${c.split ? "split" : ""}">${c.cell}</td>`).join("")}
+        ${cells.map((c) => `<td class="status ${cellClasses(c)}">${c.cell}</td>`).join("")}
         <td class="end" ${detailAttr}>${svg("ChevronRight", 16)}</td></tr>`;
       })
       .join("");
-    const toolWidth = count < 7 ? 106 : count === 7 ? 95 : 88;
+    const toolWidth = count <= 4 ? 92 : count <= 6 ? 84 : count <= 8 ? 78 : 72;
     const ghIndex = items[0].cells.findIndex((c) => c.id === "github");
     const ghSplit = ghIndex >= 0 && items[0].cells[ghIndex].split ? "split" : "";
     const beforeCols = 2 + (cat ? 1 : 0) + ghIndex;
@@ -1474,9 +1495,9 @@
       canPushAll && ghIndex >= 0
         ? `<tfoot><tr class="bulk-row"><td class="bulk-spacer" colspan="${beforeCols}"></td><td class="status ${ghSplit} bulk-cell"><button type="button" class="link push-all" data-sync-action="push" data-sync-kind="bundle" data-sync-id="all-local" title="全部上传至 GitHub">全部上传</button></td><td class="end bulk-end"${afterCols > 1 ? ` colspan="${afterCols}"` : ""}></td></tr></tfoot>`
         : "";
-    return `<table class="matrix ${dense ? "multi" : ""}" style="--tool-width:${toolWidth}px;--min:${dense ? 395 + count * toolWidth : 330 + count * 100}px" aria-label="技能同步状态">
+    return `<table class="matrix ${dense ? "multi" : ""}" style="--tool-width:${toolWidth}px;--min:${dense ? 476 + count * toolWidth : 330 + count * 100}px" aria-label="技能同步状态">
       ${dense ? `<colgroup><col><col class="version-col"><col span="${count}" class="app-col"><col class="end-col"></colgroup>` : ""}
-      <thead>${tier}<tr class="${single ? "tier-single" : "tier-multi"}"><th class="first" scope="col">技能名称</th>${cat ? '<th class="cat">分类</th>' : ""}<th class="ver">最新版本</th>${headers}<th class="end"></th></tr></thead><tbody>${rows}</tbody>${bulkFoot}</table>`;
+      <thead>${tier}<tr class="${single ? "tier-single" : "tier-multi"}">${single ? `<th class="first" scope="col">技能名称</th>${cat ? '<th class="cat">分类</th>' : ""}<th class="ver">最新版本</th>${headers}<th class="end"></th>` : headers}</tr></thead><tbody>${rows}</tbody>${bulkFoot}</table>`;
   }
 
   function rulesDiffer() {
@@ -1539,7 +1560,7 @@
             peerRuleHint,
           );
         }
-        cells.push({ id, title: clientTitle(g, id), cell });
+        cells.push({ id, title: clientTitle(g, id), cell, isLocal: !single && here(g) });
       }
     }
     if (!single) {
