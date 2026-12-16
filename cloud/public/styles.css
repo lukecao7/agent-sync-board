@@ -805,22 +805,27 @@ aside h4 {
   border: 0;
   border-top: 1px solid var(--line);
 }
-.current-device {
+.device-row {
   display: grid;
   grid-template-columns: 36px minmax(0, 1fr);
   align-items: stretch;
 }
-.current-device .edit-device {
+.device-row .edit-device {
   color: var(--blue);
   padding-left: 4px;
   border-radius: 12px;
   outline-offset: -3px;
 }
-.current-device .edit-device:hover {
+.device-row .edit-device:hover {
   background: var(--rail);
 }
-.current-device .choice {
+.device-row .choice {
   padding-left: 4px;
+}
+.device-row .choice > span:first-child {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 .choice {
   display: flex;

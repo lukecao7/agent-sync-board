@@ -141,6 +141,22 @@ async function ghJson(url, token) {
   return res.json();
 }
 
+function resolveDeviceDisplayName(raw, override) {
+  if (!override || typeof override !== "object") return null;
+  const newName = String(override.display_name || "").trim();
+  if (!newName || newName.length > 40) return null;
+  const dev = raw?.device || {};
+  const devUpdated = isoSortKey(dev.display_name_updated_at);
+  const ovUpdated = isoSortKey(override.updated_at);
+  if (devUpdated) return ovUpdated > devUpdated ? newName : null;
+  const currentName = String(dev.display_name || "").trim();
+  const replaced = new Set((override.replaced_names || []).map((x) => String(x || "").trim()).filter(Boolean));
+  if (!currentName || currentName === newName || replaced.has(currentName)) return newName;
+  const scanned = isoSortKey(raw?.timestamps?.scanned_at);
+  if (!scanned || ovUpdated >= scanned) return newName;
+  return null;
+}
+
 export function buildMergedCloudState({
   repoName,
   mainCommit,
@@ -148,6 +164,7 @@ export function buildMergedCloudState({
   mainRulesMd,
   mainRulesAt,
   ledgerDevices,
+  deviceNames = {},
   boardOrigin = DEFAULT_BOARD_ORIGIN,
 }) {
   const primaryHint = (process.env.PRIMARY_DEVICE_ID || "").toLowerCase();
@@ -211,12 +228,17 @@ export function buildMergedCloudState({
       in_git_repo: Boolean(rulesSha && (raw.rules?.source_sha256_short === rulesSha || raw.rules?.source_in_git_repo)),
     };
 
+    const devId = raw.device?.id || `device-${idx + 1}`;
+    const resolvedName = resolveDeviceDisplayName(raw, deviceNames?.[devId]);
+    const displayName = resolvedName || raw.device?.display_name || raw.device?.id || `电脑 ${idx + 1}`;
+    const shortLabel = resolvedName || raw.device?.short_label || displayName;
+
     return {
       schema_version: raw.schema_version || "2.0",
       device: {
-        id: raw.device?.id || `device-${idx + 1}`,
-        display_name: raw.device?.display_name || raw.device?.id || `电脑 ${idx + 1}`,
-        short_label: raw.device?.short_label || raw.device?.display_name || `电脑 ${idx + 1}`,
+        id: devId,
+        display_name: displayName,
+        short_label: shortLabel,
         platform: raw.device?.platform || "macOS",
       },
       timestamps: { scanned_at: toShanghaiIso(raw.timestamps?.scanned_at) },
@@ -374,13 +396,14 @@ export function buildMergedCloudState({
 
 async function fetchLiveFromGitHub(repoName, token, boardOrigin) {
   const base = `https://api.github.com/repos/${repoName}`;
-  const [mainCommitRaw, mainTreeRaw, skillsDirRaw, rulesFileRaw, rulesCommitsRaw, devicesDirRaw] = await Promise.all([
+  const [mainCommitRaw, mainTreeRaw, skillsDirRaw, rulesFileRaw, rulesCommitsRaw, devicesDirRaw, deviceNamesRaw] = await Promise.all([
     ghJson(`${base}/commits/main`, token),
     ghJson(`${base}/git/trees/main?recursive=1`, token).catch(() => null),
     ghJson(`${base}/contents/skills?ref=main`, token).catch(() => []),
     ghJson(`${base}/contents/rules/AGENTS.global.md?ref=main`, token).catch(() => null),
     ghJson(`${base}/commits?path=rules/AGENTS.global.md&sha=main&per_page=1`, token).catch(() => []),
     ghJson(`${base}/contents/devices?ref=sync-ledger`, token).catch(() => []),
+    ghJson(`${base}/contents/device-names.json?ref=sync-ledger`, token).catch(() => null),
   ]);
 
   const mainCommit = {
@@ -467,7 +490,17 @@ async function fetchLiveFromGitHub(repoName, token, boardOrigin) {
     )
   ).filter(Boolean);
 
-  const state = buildMergedCloudState({ repoName, mainCommit, mainSkills, mainRulesMd, mainRulesAt, ledgerDevices, boardOrigin });
+  let deviceNames = {};
+  if (deviceNamesRaw?.content) {
+    try {
+      const parsedNames = JSON.parse(decodeBase64Content(deviceNamesRaw));
+      if (parsedNames?.names && typeof parsedNames.names === "object") deviceNames = parsedNames.names;
+    } catch {
+      deviceNames = {};
+    }
+  }
+
+  const state = buildMergedCloudState({ repoName, mainCommit, mainSkills, mainRulesMd, mainRulesAt, ledgerDevices, deviceNames, boardOrigin });
   return { state, details };
 }
 
