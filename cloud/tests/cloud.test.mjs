@@ -9,6 +9,7 @@ import { buildPublicPrompts } from "../api/_lib/demo-data.mjs";
 import stateHandler from "../api/state.mjs";
 import detailHandler from "../api/detail.mjs";
 import authHandler from "../api/auth.mjs";
+import healthHandler from "../api/health.mjs";
 import feedbackHandler, { buildFeishuPayload, buildGitHubIssuePayload, deliverFeedback, resetRateLimiterForTests } from "../api/feedback.mjs";
 
 function mockRes() {
@@ -327,10 +328,10 @@ test("both entry routes serve the app and upgrade prompts target the published h
   const app = fs.readFileSync("public/app.js", "utf8");
   assert.equal(app.match(/const HELPER_RELEASE = "([^"]+)"/)?.[1], version);
   const demo = fs.readFileSync("api/_lib/demo-data.mjs", "utf8");
-  assert.equal(demo.match(/const helperRelease = "([^"]+)"/)?.[1], version);
+  assert.equal(demo.match(/export const HELPER_RELEASE = "([^"]+)"/)?.[1], version);
   const html = fs.readFileSync("public/index.html", "utf8");
-  assert.match(html, /\/styles\.css\?v=18/);
-  assert.match(html, /\/app\.js\?v=20/);
+  assert.match(html, /\/styles\.css\?v=19/);
+  assert.match(html, /\/app\.js\?v=21/);
 });
 
 test("installation, connecting and joining use separate prompts and the board route", () => {
@@ -464,4 +465,37 @@ test("all connected devices expose edit icons in device menu and cloud merges de
   assert.equal(byId["dev-a"], "Personal Mac");
   assert.equal(byId["dev-b"], "Work Mac Pro");
   assert.equal(byId["dev-c"], "Self Renamed Mac");
+});
+
+test("cloud health API publishes release versions with CORS and board checks updates + renders animated sync progress", () => {
+  const helper = fs.readFileSync("public/install/agent_sync_helper.py", "utf8");
+  const version = helper.match(/^HELPER_VERSION = "(\d+\.\d+\.\d+)"$/m)?.[1];
+  assert.ok(version);
+
+  const rHealth = mockRes();
+  healthHandler({ method: "GET", headers: {} }, rHealth);
+  assert.equal(rHealth.statusCode, 200);
+  assert.equal(rHealth.headers["access-control-allow-origin"], "*");
+  const h = rHealth.json();
+  assert.equal(h.version, version);
+  assert.equal(h.app_version, version);
+  assert.equal(h.helper_release, version);
+
+  const rOpt = mockRes();
+  healthHandler({ method: "OPTIONS", headers: {} }, rOpt);
+  assert.equal(rOpt.statusCode, 204);
+  assert.equal(rOpt.headers["access-control-allow-origin"], "*");
+
+  const app = fs.readFileSync("public/app.js", "utf8");
+  const css = fs.readFileSync("public/styles.css", "utf8");
+  assert.match(app, /async function checkLatestRelease/);
+  assert.match(app, /getTargetHelperRelease/);
+  assert.match(app, /网页看板已更新/);
+  assert.match(app, /function startSyncTracker/);
+  assert.match(app, /function renderSyncProgressDock/);
+  assert.match(app, /info\?\.active_action/);
+  assert.match(app, /sync-spinner/);
+  assert.match(css, /button\.warn\.is-syncing/);
+  assert.match(css, /\.sync-progress\s*\{/);
+  assert.match(css, /@keyframes sync-shimmer/);
 });

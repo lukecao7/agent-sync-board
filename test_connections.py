@@ -912,3 +912,50 @@ class Connections(unittest.TestCase):
         rt_local = helper.HelperRuntime(local_only, 0)
         self.assertNotIn("rename_peer_device", rt_local.health_payload()["capabilities"])
         self.assertFalse(rt_local.rename_device("Other Mac", False, device_id="peer-1")["ok"])
+
+    def test_pull_uses_batch_archive_skips_duplicate_fetch_and_reports_progress(self):
+        a, b = self.first, self.second
+        self.check(self.connect(a, first=True))
+        self.check(self.connect(b))
+        skill_dir = a / ".claude/skills/design-kit"
+        (skill_dir / "assets").mkdir(parents=True)
+        (skill_dir / "SKILL.md").write_text("---\ndescription: visual kit\n---\nBody\n")
+        (skill_dir / "assets/模板.html").write_text("<h1>Hello</h1>\n")
+        script = skill_dir / "run.sh"
+        script.write_text("#!/bin/sh\necho ok\n")
+        script.chmod(0o755)
+        self.check(helper.execute_action(home=a, repo=a / ".agent-sync/repo", action="push", kind="skill", item_id="design-kit"))
+
+        rt_b = helper.HelperRuntime(b, 0)
+        self.assertIsNone(rt_b.health_payload().get("active_action"))
+        plan = rt_b.preview(action="pull", kind="skill", item_id="design-kit")
+        self.assertIsNotNone(plan)
+        self.assertFalse(plan["read_only_plan"])
+        self.assertIsNone(rt_b.health_payload().get("active_action"))
+
+        seen_stages = []
+        fetch_calls = []
+        orig_set = rt_b._set_active_action
+        orig_net = helper._run_network_cmd
+
+        def spy_set(**kwargs):
+            seen_stages.append((kwargs["stage"], kwargs["percent"], kwargs["label"]))
+            return orig_set(**kwargs)
+
+        def spy_net(args, *a_args, **kw):
+            if len(args) >= 4 and args[:4] == ["git", "fetch", "--no-tags", "origin"] and "main" in args:
+                fetch_calls.append(list(args))
+            return orig_net(args, *a_args, **kw)
+
+        with patch.object(rt_b, "_set_active_action", side_effect=spy_set), patch.object(helper, "_run_network_cmd", side_effect=spy_net):
+            res = self.check(rt_b.apply(action="pull", kind="skill", item_id="design-kit", expected_revision=plan["revision"]))
+
+        self.assertEqual(fetch_calls, [], "pull immediately after preview must skip redundant origin/main fetch")
+        stage_names = [s[0] for s in seen_stages]
+        for expected_stage in ("backup", "downloading", "aligning", "syncing_ledger", "done"):
+            self.assertIn(expected_stage, stage_names)
+        self.assertIsNone(rt_b.health_payload().get("active_action"))
+        dest = b / ".claude/skills/design-kit"
+        self.assertEqual((dest / "assets/模板.html").read_text(), "<h1>Hello</h1>\n")
+        self.assertTrue(os.access(dest / "run.sh", os.X_OK))
+        self.assertTrue(res["ledger"]["ok"])
