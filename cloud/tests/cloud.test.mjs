@@ -330,8 +330,8 @@ test("both entry routes serve the app and upgrade prompts target the published h
   const demo = fs.readFileSync("api/_lib/demo-data.mjs", "utf8");
   assert.equal(demo.match(/export const HELPER_RELEASE = "([^"]+)"/)?.[1], version);
   const html = fs.readFileSync("public/index.html", "utf8");
-  assert.match(html, /\/styles\.css\?v=19/);
-  assert.match(html, /\/app\.js\?v=21/);
+  assert.match(html, /\/styles\.css\?v=20/);
+  assert.match(html, /\/app\.js\?v=22/);
 });
 
 test("installation, connecting and joining use separate prompts and the board route", () => {
@@ -498,4 +498,44 @@ test("cloud health API publishes release versions with CORS and board checks upd
   assert.match(css, /button\.warn\.is-syncing/);
   assert.match(css, /\.sync-progress\s*\{/);
   assert.match(css, /@keyframes sync-shimmer/);
+});
+
+test("public launch readiness: open-source metadata, zero-prompt landing on /, WorkBuddy demo, locations, and Agent cleanup", async () => {
+  const rootDir = path.resolve(process.cwd(), "..");
+  const license = fs.readFileSync(path.join(rootDir, "LICENSE"), "utf8");
+  assert.match(license, /MIT License/);
+
+  const html = fs.readFileSync("public/index.html", "utf8");
+  assert.match(html, /rel="canonical" href="https:\/\/agentsync\.vip\/"/);
+  assert.match(html, /property="og:title"/);
+  assert.match(html, /property="og:description"/);
+  assert.match(html, /id="btn-github"[^>]*github\.com\/lukecao7\/agent-sync-board/);
+
+  const app = fs.readFileSync("public/app.js", "utf8");
+  assert.match(app, /const hasKnownConnection = Boolean\(readStorage\(LS_DEVICE_KEY\) \|\| readStorage\(LS_BYO_KEY\)\)/);
+  assert.match(app, /\(publicRoot && params\.get\("remote"\) !== "1" && !hasKnownConnection\)/);
+  assert.match(app, /class="trust-strip"/);
+  assert.match(app, /class="os-notice"/);
+  assert.match(app, /function mountOverlay\(el\)/);
+  assert.match(app, /function openSkillCleanupModal\(\)/);
+  assert.match(app, /function buildSkillAuditPrompt\(\)/);
+  assert.match(app, /function buildSkillCleanupPrompt\(/);
+  assert.match(app, /class="detail-locations"/);
+  assert.match(app, /btn-copy-skill-cleanup/);
+
+  const css = fs.readFileSync("public/styles.css", "utf8");
+  assert.match(css, /\.trust-strip\s*\{/);
+  assert.match(css, /dialog > \.sync-toast/);
+
+  const rState = mockRes();
+  await stateHandler({ method: "GET", url: "/api/state?demo=1", headers: { host: "agentsync.vip" } }, rState);
+  const demo = rState.json();
+  assert.ok(demo.local_device.clients.some((c) => c.id === "workbuddy"), "demo primary clients should showcase WorkBuddy");
+  assert.ok(demo.devices[1].clients.some((c) => c.id === "workbuddy"), "demo secondary clients should showcase WorkBuddy cross-device sync");
+
+  const rDetail = mockRes();
+  await detailHandler({ method: "GET", url: "/api/detail?kind=skill&id=plain-writing", headers: { host: "agentsync.vip" } }, rDetail);
+  const det = rDetail.json().detail;
+  assert.ok(Array.isArray(det.locations) && det.locations.length >= 3);
+  assert.ok(det.locations.some((loc) => loc.path.startsWith("~/.workbuddy/skills/")));
 });

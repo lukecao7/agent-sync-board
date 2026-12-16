@@ -1,9 +1,10 @@
 # Agent Sync
 
-免费的多 AI 客户端 Skills、全局协作规则与定时任务同步看板（本机安装脚本透明可读）。
+免费开源（MIT）的本地 AI 客户端 Skills、全局协作规则与定时任务同步看板。无需克隆仓库，直接打开 [agentsync.vip](https://agentsync.vip/) 即可使用，本机安装脚本透明可读。
 
 - **单机免登录开箱即用**：无需注册账号、无需密码、无需 GitHub，纯本地运行（`http://127.0.0.1:4392`），离线秒开。
-- **主流 AI 工具原生适配**：自动识别本机已安装的 Claude Code、Cursor、Codex、Antigravity、WorkBuddy、OpenClaw、Hermes、OpenCode、Windsurf（Orca 自动复用 Claude Code / Codex / OpenCode 目录；其他工具支持在 `~/.agent-sync/config.json` 自定义扩展）。
+- **主流 AI 工具原生适配**：自动识别本机已安装的 Antigravity、Codex、WorkBuddy、Claude Code、Cursor、OpenClaw、Hermes、OpenCode、Windsurf（Orca 自动复用 Claude Code / Codex / OpenCode 目录；其他工具支持在 `~/.agent-sync/config.json` 自定义扩展）。
+- **隐藏目录一览与 Agent 协助梳理**：把散落在各工具隐藏目录里的 Skills 汇入一张看板，详情可查看脱敏后的实际目录位置与软链状态；支持在看板中一键生成「盘点建议」或「勾选清理」指令词，交给你的 Agent 备份后安全移除。
 - **公司敏感技能自动保护**：基于内网域名、私有 IP、凭据特征与内部声明等通用规则，自动将内部技能设为「仅本机保留」——支持在本机不同 AI 工具间安全对齐，默认彻底禁止上传至 GitHub。
 - **渐进式跨电脑同步**：有双机需求时再绑定自己的 GitHub 私有库，无需自己部署 Vercel；也支持手机或未装助手的浏览器直连自己的 GitHub 只读查看（凭据仅存浏览器本地，可选本机口令加密）。
 
@@ -15,7 +16,7 @@
 curl -fsSL https://agentsync.vip/install/install.py | python3 - --base-url https://agentsync.vip
 ```
 
-[首页](https://agentsync.vip/)会检查本机助手。检测成功后进入[我的看板](https://agentsync.vip/board)，未检测到或浏览器未授权时进入[新手页](https://agentsync.vip/start)。直接打开新手页只展示安装入口和示例数据。已安装的用户可以点击「我的看板」重新连接，或直接打开 <http://127.0.0.1:4392/>。
+首次访问[首页](https://agentsync.vip/)会直接展示说明和示例看板，不主动弹出本地网络权限提示；已连接过本机助手的浏览器访问首页或点击右上角「我的看板」时自动进入[我的看板](https://agentsync.vip/board)，也可随时直接打开 <http://127.0.0.1:4392/>。
 
 看板检测到本机助手有新版时会显示当前版本和目标版本。点击「复制升级指令词」，把内容发给这台 Mac 上能运行终端命令的 Agent。升级完成后刷新看板，提示会自动消失。
 

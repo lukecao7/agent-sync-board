@@ -516,7 +516,7 @@ def install_helper(
     if sys.platform != "darwin" and not skip_launchctl:
         raise RuntimeError(
             "Agent Sync 开机自启安装程序当前仅支持 macOS。"
-            "Windows / Linux 用户请使用 `python3 ~/.agent-sync/bin/agent_sync_helper.py --serve` 前台运行，或在看板反馈中留言催更。"
+            "如需在 Linux / Windows 体验，请先加 `--skip-launchctl` 参数下载文件，再运行 `python3 ~/.agent-sync/bin/agent_sync_helper.py --serve` 前台启动，或在看板反馈中留言催更原生支持。"
         )
 
     home_path = (home or Path.home()).expanduser()
