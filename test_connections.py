@@ -10,6 +10,8 @@ import subprocess
 import tempfile
 import threading
 import unittest
+import urllib.error
+import urllib.request
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from unittest.mock import patch
@@ -959,3 +961,81 @@ class Connections(unittest.TestCase):
         self.assertEqual((dest / "assets/模板.html").read_text(), "<h1>Hello</h1>\n")
         self.assertTrue(os.access(dest / "run.sh", os.X_OK))
         self.assertTrue(res["ledger"]["ok"])
+
+    def test_skill_detail_exposes_sanitized_locations_and_large_rule_merge_body(self):
+        home = self.root / "detail-and-body"
+        store_skill = home / ".agent-sync/store/skills/demo-kit"
+        store_skill.mkdir(parents=True)
+        (store_skill / "SKILL.md").write_text("---\ndescription: demo\n---\nHello\n", encoding="utf-8")
+        (home / ".codex/skills").mkdir(parents=True)
+        (home / ".codex/skills/demo-kit").symlink_to(store_skill)
+        wb_copy = home / ".workbuddy/skills/demo-kit"
+        wb_copy.mkdir(parents=True)
+        (wb_copy / "SKILL.md").write_text("---\ndescription: demo\n---\nHello\n", encoding="utf-8")
+
+        detail = helper.get_item_detail("skill", "demo-kit", home=home)
+        self.assertIsNotNone(detail)
+        locs = detail.get("locations") or []
+        by_client = {item["client_id"]: item for item in locs}
+        self.assertIn("codex", by_client)
+        self.assertTrue(by_client["codex"]["is_symlink"])
+        self.assertEqual(by_client["codex"]["path"], "~/.codex/skills/demo-kit")
+        self.assertEqual(by_client["codex"]["target"], "~/.agent-sync/store/skills/demo-kit")
+        self.assertIn("workbuddy", by_client)
+        self.assertFalse(by_client["workbuddy"]["is_symlink"])
+        for loc in locs:
+            self.assertNotIn(str(home), loc["path"])
+
+        # Verify HTTP POST accepts >16 KB merge_rules payload and rejects >256 KB cleanly
+        (home / ".codex/AGENTS.md").write_text("- old rule\n", encoding="utf-8")
+        server, runtime = helper.create_helper_server(home=home, port=0)
+        port = server.server_address[1]
+        token = runtime.health_payload(include_token=True)["token"]
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            large_rules = "- 规则条目\n" * 2400  # ~26 KB > old 16 KB cap
+            req_ok = urllib.request.Request(
+                f"http://127.0.0.1:{port}/apply-action",
+                data=json.dumps({
+                    "action": "merge_rules",
+                    "kind": "rule",
+                    "id": "global-rules",
+                    "merged_content": large_rules,
+                    "confirmed": True,
+                }).encode("utf-8"),
+                headers={
+                    "Content-Type": "application/json",
+                    "X-Agent-Sync-Token": token,
+                    "X-Agent-Sync-Confirm": "1",
+                },
+                method="POST",
+            )
+            with urllib.request.urlopen(req_ok, timeout=5) as resp:
+                body = json.loads(resp.read().decode("utf-8"))
+                self.assertEqual(resp.status, 200)
+                self.assertTrue(body["ok"])
+
+            too_big = json.dumps({"merged_content": "x" * 270000}).encode("utf-8")
+            req_big = urllib.request.Request(
+                f"http://127.0.0.1:{port}/apply-action",
+                data=too_big,
+                headers={
+                    "Content-Type": "application/json",
+                    "X-Agent-Sync-Token": token,
+                    "X-Agent-Sync-Confirm": "1",
+                },
+                method="POST",
+            )
+            with self.assertRaises(urllib.error.HTTPError) as ctx:
+                urllib.request.urlopen(req_big, timeout=5)
+            self.assertEqual(ctx.exception.code, 400)
+        finally:
+            server.shutdown()
+            server.server_close()
+
+        # Verify non-macOS installer error message accurately mentions --skip-launchctl
+        with patch.object(installer.sys, "platform", "win32"):
+            with self.assertRaises(RuntimeError) as err:
+                installer.install_helper(home=home, skip_launchctl=False)
+            self.assertIn("--skip-launchctl", str(err.exception))

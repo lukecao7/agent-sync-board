@@ -46,7 +46,7 @@ import time
 from typing import Any
 from urllib.parse import parse_qs, urlparse
 
-HELPER_VERSION = "2.5.10"
+HELPER_VERSION = "2.5.11"
 DEFAULT_PORT = 4392
 WATCH_INTERVAL_SECONDS = 300
 SYNC_COOLDOWN_SECONDS = 8.0
@@ -292,8 +292,12 @@ def expand_path(raw: str, home: Path) -> Path:
 
 def scrub_home_path(text: str, home: Path) -> str:
     out = str(text)
-    h = str(home)
-    if h and h != "/":
+    candidates: list[str] = []
+    for cand in (home, home.resolve()):
+        s = str(cand)
+        if s and s != "/" and s not in candidates:
+            candidates.append(s)
+    for h in sorted(candidates, key=len, reverse=True):
         out = out.replace(h, "~")
     if home.name:
         out = out.replace(f"/Users/{home.name}", "~").replace(f"/home/{home.name}", "~")
@@ -2945,6 +2949,7 @@ def get_item_detail(kind: str, item_id: str, *, home: Path | None = None, repo_d
                 local_only_overrides=set(cfg.get("local_only_skills") or []),
                 sync_allowed_overrides=set(cfg.get("sync_allowed_skills") or []),
             )
+            locations = collect_skill_locations(home_path, cfg, adapters, repo, item_id)
             return {
                 "title": item_id,
                 "subtitle": extract_skill_description(sdir),
@@ -2952,6 +2957,7 @@ def get_item_detail(kind: str, item_id: str, *, home: Path | None = None, repo_d
                 "markdown": scrub_home_path(md, home_path),
                 "files": files[:40],
                 "file_count": len(files),
+                "locations": locations,
                 "scope": "local_only" if sens["local_only"] else "shared",
                 "sensitivity": sens,
             }
@@ -2995,6 +3001,56 @@ def get_item_detail(kind: str, item_id: str, *, home: Path | None = None, repo_d
         }
 
     return None
+
+
+def collect_skill_locations(
+    home: Path,
+    cfg: dict[str, Any],
+    adapters: list[dict[str, Any]],
+    repo: Path | None,
+    name: str,
+) -> list[dict[str, Any]]:
+    """List sanitized on-disk locations where a skill is installed or stored on this Mac."""
+    locations: list[dict[str, Any]] = []
+    seen: set[str] = set()
+    for adapter in adapters:
+        if not is_adapter_installed(home, adapter):
+            continue
+        for root in discover_client_skill_dirs(home, adapter):
+            found = scan_skills_in_dir(root, nested=bool(adapter.get("nested_skills")))
+            path = found.get(name)
+            if not path:
+                continue
+            display_path = scrub_home_path(str(path), home)
+            if display_path in seen:
+                continue
+            seen.add(display_path)
+            is_link = path.is_symlink()
+            target_path = scrub_home_path(str(path.resolve()), home) if is_link else None
+            locations.append(
+                {
+                    "client_id": adapter["id"],
+                    "client_name": adapter["name"],
+                    "path": display_path,
+                    "is_symlink": is_link,
+                    "target": target_path,
+                }
+            )
+    store_skill = get_store_dir(home, cfg) / "skills" / name
+    if (store_skill / "SKILL.md").is_file():
+        store_display = scrub_home_path(str(store_skill), home)
+        if store_display not in seen:
+            seen.add(store_display)
+            locations.append(
+                {
+                    "client_id": "github" if repo else "store",
+                    "client_name": "同步仓库目录" if repo else "共享目录",
+                    "path": store_display,
+                    "is_symlink": store_skill.is_symlink(),
+                    "target": scrub_home_path(str(store_skill.resolve()), home) if store_skill.is_symlink() else None,
+                }
+            )
+    return locations
 
 
 def client_skill_copies(home: Path, adapters: list[dict[str, Any]], name: str) -> list[Path]:
@@ -5248,7 +5304,9 @@ def make_handler(runtime: HelperRuntime):
         def _read_json_body(self) -> dict[str, Any] | None:
             try:
                 length = int(self.headers.get("Content-Length", "0"))
-                raw = self.rfile.read(min(max(length, 0), 16384))
+                if length < 0 or length > 262144:
+                    return None
+                raw = self.rfile.read(length) if length else b""
                 return json.loads(raw.decode("utf-8")) if raw else {}
             except (ValueError, json.JSONDecodeError):
                 return None

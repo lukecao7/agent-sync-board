@@ -1,6 +1,6 @@
 export const DEFAULT_BOARD_ORIGIN = "https://agentsync.vip";
-export const APP_VERSION = "2.5.10";
-export const HELPER_RELEASE = "2.5.10";
+export const APP_VERSION = "2.5.11";
+export const HELPER_RELEASE = "2.5.11";
 
 export function resolveRequestOrigin(req) {
   const host = String(req?.headers?.["x-forwarded-host"] || req?.headers?.host || "").trim();
@@ -73,15 +73,15 @@ export function buildPublicPrompts(boardOrigin = DEFAULT_BOARD_ORIGIN, repoName 
 export function buildDemoBoard(boardOrigin = DEFAULT_BOARD_ORIGIN) {
   const now = "2026-12-10T10:30:00+08:00";
   const primaryClients = [
-    { id: "claude_code", name: "Claude Code", installed: true, rules_status: "synced" },
-    { id: "cursor", name: "Cursor", installed: true, rules_status: "drifted" },
-    { id: "codex", name: "Codex", installed: true, rules_status: "synced" },
     { id: "antigravity", name: "Antigravity", installed: true, rules_status: "synced" },
+    { id: "codex", name: "Codex", installed: true, rules_status: "synced" },
+    { id: "workbuddy", name: "WorkBuddy", installed: true, rules_status: "drifted" },
+    { id: "claude_code", name: "Claude Code", installed: true, rules_status: "synced" },
   ];
   const secondaryClients = [
-    { id: "claude_code", name: "Claude Code", installed: true, rules_status: "synced" },
-    { id: "cursor", name: "Cursor", installed: true, rules_status: "synced" },
+    { id: "workbuddy", name: "WorkBuddy", installed: true, rules_status: "synced" },
     { id: "codex", name: "Codex", installed: true, rules_status: "drifted" },
+    { id: "cursor", name: "Cursor", installed: true, rules_status: "synced" },
   ];
 
   const rulesDigest = [
@@ -132,7 +132,7 @@ export function buildDemoBoard(boardOrigin = DEFAULT_BOARD_ORIGIN) {
         content_sha_short: "a1b2c3d4e5",
         mtime: "2026-12-10T09:20:00+08:00",
         github_synced: true,
-        mounts: { claude_code: "symlink_ok", cursor: "symlink_ok", codex: "symlink_ok", antigravity: "symlink_ok" },
+        mounts: { antigravity: "symlink_ok", codex: "symlink_ok", workbuddy: "symlink_ok", claude_code: "symlink_ok" },
       },
       {
         name: "plain-writing",
@@ -143,8 +143,8 @@ export function buildDemoBoard(boardOrigin = DEFAULT_BOARD_ORIGIN) {
         content_sha_short: "f6e5d4c3b2",
         mtime: "2026-12-09T21:40:00+08:00",
         github_synced: true,
-        mounts: { claude_code: "symlink_ok", cursor: "outdated", codex: "symlink_ok", antigravity: "symlink_ok" },
-        mount_versions: { cursor: { sha: "old1111111", mtime: "2026-12-04T14:00:00+08:00" } },
+        mounts: { antigravity: "symlink_ok", codex: "symlink_ok", workbuddy: "outdated", claude_code: "symlink_ok" },
+        mount_versions: { workbuddy: { sha: "old1111111", mtime: "2026-12-04T14:00:00+08:00" } },
       },
       {
         name: "code-review-checklist",
@@ -155,7 +155,7 @@ export function buildDemoBoard(boardOrigin = DEFAULT_BOARD_ORIGIN) {
         content_sha_short: "c9d8e7f6a5",
         mtime: "2026-12-09T18:10:00+08:00",
         github_synced: true,
-        mounts: { claude_code: "symlink_ok", cursor: "symlink_ok", codex: "symlink_ok", antigravity: "missing" },
+        mounts: { antigravity: "missing", codex: "symlink_ok", workbuddy: "symlink_ok", claude_code: "symlink_ok" },
       },
       {
         name: "git-release-flow",
@@ -166,7 +166,7 @@ export function buildDemoBoard(boardOrigin = DEFAULT_BOARD_ORIGIN) {
         content_sha_short: "b7a6958473",
         mtime: "2026-12-10T10:05:00+08:00",
         github_synced: false,
-        mounts: { claude_code: "symlink_ok", cursor: "symlink_ok", codex: "symlink_ok", antigravity: "symlink_ok" },
+        mounts: { antigravity: "symlink_ok", codex: "symlink_ok", workbuddy: "symlink_ok", claude_code: "symlink_ok" },
       },
       {
         name: "internal-deploy-helper",
@@ -183,7 +183,7 @@ export function buildDemoBoard(boardOrigin = DEFAULT_BOARD_ORIGIN) {
         content_sha_short: "e1e2e3e4e5",
         mtime: "2026-12-08T16:30:00+08:00",
         github_synced: false,
-        mounts: { claude_code: "symlink_ok", cursor: "symlink_ok", codex: "missing", antigravity: "symlink_ok" },
+        mounts: { antigravity: "symlink_ok", codex: "missing", workbuddy: "symlink_ok", claude_code: "symlink_ok" },
       },
     ],
     automations: [
@@ -248,21 +248,21 @@ export function buildDemoBoard(boardOrigin = DEFAULT_BOARD_ORIGIN) {
         content_sha_short: "a1b2c3d4e5",
         mtime: "2026-12-10T09:20:00+08:00",
         github_synced: true,
-        mounts: { claude_code: "symlink_ok", cursor: "symlink_ok", codex: "symlink_ok" },
+        mounts: { workbuddy: "symlink_ok", codex: "symlink_ok", cursor: "symlink_ok" },
       },
       {
         name: "plain-writing",
         content_sha_short: "f6e5d4c3b2",
         mtime: "2026-12-09T21:40:00+08:00",
         github_synced: true,
-        mounts: { claude_code: "symlink_ok", cursor: "symlink_ok", codex: "symlink_ok" },
+        mounts: { workbuddy: "symlink_ok", codex: "symlink_ok", cursor: "symlink_ok" },
       },
       {
         name: "code-review-checklist",
         content_sha_short: "old0000111",
         mtime: "2026-12-02T11:00:00+08:00",
         github_synced: true,
-        mounts: { claude_code: "symlink_ok", cursor: "symlink_ok", codex: "symlink_ok" },
+        mounts: { workbuddy: "symlink_ok", codex: "symlink_ok", cursor: "symlink_ok" },
       },
     ],
     automations: [
@@ -321,6 +321,12 @@ export function buildDemoBoard(boardOrigin = DEFAULT_BOARD_ORIGIN) {
       files: ["SKILL.md", "references/tokens.md"],
       file_count: 2,
       scope: "shared",
+      locations: [
+        { client_id: "antigravity", client_name: "Antigravity", path: "~/.agents/skills/ui-design-system", is_symlink: true, target: "~/.agent-sync/store/skills/ui-design-system" },
+        { client_id: "codex", client_name: "Codex", path: "~/.codex/skills/ui-design-system", is_symlink: true, target: "~/.agent-sync/store/skills/ui-design-system" },
+        { client_id: "workbuddy", client_name: "WorkBuddy", path: "~/.workbuddy/skills/ui-design-system", is_symlink: true, target: "~/.agent-sync/store/skills/ui-design-system" },
+        { client_id: "claude_code", client_name: "Claude Code", path: "~/.claude/skills/ui-design-system", is_symlink: true, target: "~/.agent-sync/store/skills/ui-design-system" },
+      ],
     },
     "skill:plain-writing": {
       title: "plain-writing",
@@ -330,6 +336,12 @@ export function buildDemoBoard(boardOrigin = DEFAULT_BOARD_ORIGIN) {
       files: ["SKILL.md"],
       file_count: 1,
       scope: "shared",
+      locations: [
+        { client_id: "antigravity", client_name: "Antigravity", path: "~/.agents/skills/plain-writing", is_symlink: true, target: "~/.agent-sync/store/skills/plain-writing" },
+        { client_id: "codex", client_name: "Codex", path: "~/.codex/skills/plain-writing", is_symlink: true, target: "~/.agent-sync/store/skills/plain-writing" },
+        { client_id: "workbuddy", client_name: "WorkBuddy", path: "~/.workbuddy/skills/plain-writing", is_symlink: false, target: null },
+        { client_id: "claude_code", client_name: "Claude Code", path: "~/.claude/skills/plain-writing", is_symlink: true, target: "~/.agent-sync/store/skills/plain-writing" },
+      ],
     },
     "skill:code-review-checklist": {
       title: "code-review-checklist",
@@ -339,6 +351,11 @@ export function buildDemoBoard(boardOrigin = DEFAULT_BOARD_ORIGIN) {
       files: ["SKILL.md"],
       file_count: 1,
       scope: "shared",
+      locations: [
+        { client_id: "codex", client_name: "Codex", path: "~/.codex/skills/code-review-checklist", is_symlink: true, target: "~/.agent-sync/store/skills/code-review-checklist" },
+        { client_id: "workbuddy", client_name: "WorkBuddy", path: "~/.workbuddy/skills/code-review-checklist", is_symlink: true, target: "~/.agent-sync/store/skills/code-review-checklist" },
+        { client_id: "claude_code", client_name: "Claude Code", path: "~/.claude/skills/code-review-checklist", is_symlink: true, target: "~/.agent-sync/store/skills/code-review-checklist" },
+      ],
     },
     "skill:git-release-flow": {
       title: "git-release-flow",
@@ -348,16 +365,27 @@ export function buildDemoBoard(boardOrigin = DEFAULT_BOARD_ORIGIN) {
       files: ["SKILL.md"],
       file_count: 1,
       scope: "shared",
+      locations: [
+        { client_id: "antigravity", client_name: "Antigravity", path: "~/.agents/skills/git-release-flow", is_symlink: true, target: "~/.agent-sync/store/skills/git-release-flow" },
+        { client_id: "codex", client_name: "Codex", path: "~/.codex/skills/git-release-flow", is_symlink: true, target: "~/.agent-sync/store/skills/git-release-flow" },
+        { client_id: "workbuddy", client_name: "WorkBuddy", path: "~/.workbuddy/skills/git-release-flow", is_symlink: true, target: "~/.agent-sync/store/skills/git-release-flow" },
+        { client_id: "claude_code", client_name: "Claude Code", path: "~/.claude/skills/git-release-flow", is_symlink: true, target: "~/.agent-sync/store/skills/git-release-flow" },
+      ],
     },
     "skill:internal-deploy-helper": {
       title: "internal-deploy-helper",
       subtitle: "内网发布流水线与灰度环境检查助手",
       updated_at: "2026-12-08T16:30:00+08:00",
-      markdown: "### 示例说明：自动隐私隔离\n\n这是一个示例内部技能。当 Agent Sync 扫描到某项技能包含企业内网域名、私有 IP、凭据特征或「仅限内部使用」声明时，会自动将其标记为 **仅本机保留**：\n\n- 仍可在同一台工作电脑的不同 AI 工具之间安全对齐\n- 默认彻底禁止上传至 GitHub 私有库或远程状态账本\n- 随时可在详情顶部手动切换同步策略",
+      markdown: "### 示例说明：自动隐私隔离\n\n这是一个示例内部技能。当 Agent Sync 扫描到某项技能包含企业内网域名、私有 IP、凭据特征或「仅限内部使用」声明时，会自动将其标记为 **仅本机保留**：\n\n- 仍可在同一台工作电脑的不同 AI 工具之间安全对齐\n- 默认彻底禁止上传至 GitHub 私有库或远程状态账本\n- 安装本机助手后，可随时在详情顶部手动切换同步策略",
       files: ["SKILL.md"],
       file_count: 1,
       scope: "local_only",
       sensitivity: homeDevice.skills[4].sensitivity,
+      locations: [
+        { client_id: "antigravity", client_name: "Antigravity", path: "~/.agents/skills/internal-deploy-helper", is_symlink: true, target: "~/.agent-sync/store/skills/internal-deploy-helper" },
+        { client_id: "workbuddy", client_name: "WorkBuddy", path: "~/.workbuddy/skills/internal-deploy-helper", is_symlink: true, target: "~/.agent-sync/store/skills/internal-deploy-helper" },
+        { client_id: "claude_code", client_name: "Claude Code", path: "~/.claude/skills/internal-deploy-helper", is_symlink: true, target: "~/.agent-sync/store/skills/internal-deploy-helper" },
+      ],
     },
     "rule:global-rules": {
       title: "全局协作规则（示例）",
