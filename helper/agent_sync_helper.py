@@ -25,6 +25,7 @@ import difflib
 import hashlib
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import io
 import ipaddress
 import json
 import os
@@ -38,13 +39,14 @@ import socket
 import sqlite3
 import subprocess
 import sys
+import tarfile
 import tempfile
 import threading
 import time
 from typing import Any
 from urllib.parse import parse_qs, urlparse
 
-HELPER_VERSION = "2.5.9"
+HELPER_VERSION = "2.5.10"
 DEFAULT_PORT = 4392
 WATCH_INTERVAL_SECONDS = 300
 SYNC_COOLDOWN_SECONDS = 8.0
@@ -1771,6 +1773,88 @@ def list_git_tree_blobs(repo: Path, ref: str, dir_relpath: str) -> list[tuple[st
     return out
 
 
+def extract_git_tree_blobs(
+    repo: Path,
+    ref: str,
+    dir_relpath: str,
+    blobs: list[tuple[str, str, str]],
+    target_dir: Path,
+    *,
+    on_progress: Any = None,
+) -> tuple[bool, str | None]:
+    """Extract skill files in a single `git archive` batch (fast on partial clones),
+    falling back per missing file to `git cat-file` when needed."""
+    expected = {rel: (mode, sha) for rel, mode, sha in blobs}
+    total = max(len(blobs), 1)
+    prefix = dir_relpath.rstrip("/") + "/"
+    cmd = ["git", "-c", "core.quotePath=false", "archive", "--format=tar", ref, "--", dir_relpath]
+    written: set[str] = set()
+    try:
+        proc = subprocess.run(
+            cmd,
+            cwd=str(repo),
+            capture_output=True,
+            timeout=60.0,
+            env=_build_cmd_env(cmd),
+        )
+        if proc.returncode == 0 and proc.stdout:
+            with tarfile.open(fileobj=io.BytesIO(proc.stdout), mode="r:") as tf:
+                for member in tf.getmembers():
+                    if not member.isfile():
+                        continue
+                    name = member.name.lstrip("./")
+                    if not name.startswith(prefix):
+                        continue
+                    rel = name[len(prefix) :]
+                    if rel not in expected:
+                        continue
+                    rel_path = Path(rel)
+                    if rel_path.is_absolute() or ".." in rel_path.parts:
+                        continue
+                    extracted = tf.extractfile(member)
+                    if extracted is None:
+                        continue
+                    out_p = target_dir / rel_path
+                    out_p.parent.mkdir(parents=True, exist_ok=True)
+                    out_p.write_bytes(extracted.read())
+                    if expected[rel][0] == "100755":
+                        os.chmod(out_p, 0o755)
+                    written.add(rel)
+                    if on_progress:
+                        on_progress(len(written), total, rel)
+    except Exception:
+        pass
+
+    if len(written) == len(expected):
+        return True, None
+
+    for rel, mode, blob_sha in blobs:
+        if rel in written:
+            continue
+        blob_cmd = ["git", "cat-file", "blob", blob_sha]
+        try:
+            proc = subprocess.run(
+                blob_cmd,
+                cwd=str(repo),
+                capture_output=True,
+                timeout=30.0,
+                env=_build_cmd_env(blob_cmd),
+            )
+        except Exception:
+            return False, f"读取远端文件失败：{rel}"
+        if proc.returncode != 0:
+            return False, f"读取远端文件失败：{rel}"
+        out_p = target_dir / rel
+        out_p.parent.mkdir(parents=True, exist_ok=True)
+        out_p.write_bytes(proc.stdout)
+        if mode == "100755":
+            os.chmod(out_p, 0o755)
+        written.add(rel)
+        if on_progress:
+            on_progress(len(written), total, rel)
+    return True, None
+
+
 def _origin_skill_hashes_for_ref(repo: Path, ref: str = "origin/main") -> dict[str, str]:
     commit_sha = _git_rev_parse(repo, ref)
     if not commit_sha:
@@ -3467,6 +3551,7 @@ def preview_action_plan(
     kind: str,
     item_id: str,
     target_client: str | None = None,
+    skip_fetch: bool = False,
 ) -> dict[str, Any] | None:
     cfg = load_config(home)
     adapters = get_all_adapters(cfg)
@@ -3588,7 +3673,7 @@ def preview_action_plan(
 
     repo_name = cfg.get("github_repo") or "GitHub 私有库"
 
-    if action in ("push", "pull"):
+    if action in ("push", "pull") and not skip_fetch:
         if _run_network_cmd(["git", "fetch", "--no-tags", "origin", "main"], cwd=repo, timeout=15.0).returncode:
             return {"read_only_plan": True, "summary": "无法读取最新版本，请检查网络后重试。", "title": "无法连接 GitHub"}
     deleted = removal_records(repo)
@@ -3793,7 +3878,13 @@ def execute_action(
     target_client: str | None = None,
     expected_revision: str | None = None,
     merged_content: str | None = None,
+    skip_fetch: bool = False,
+    progress_cb: Any = None,
 ) -> dict[str, Any]:
+    def emit_progress(stage: str, label: str, percent: int, *, done: int | None = None, total: int | None = None) -> None:
+        if callable(progress_cb):
+            progress_cb(stage, label, percent, done=done, total=total)
+
     cfg = load_config(home)
     adapters = get_all_adapters(cfg)
 
@@ -3841,7 +3932,20 @@ def execute_action(
             "message": f"已备份原文件并同步全局规则至：{'、'.join(updated_apps) or '已更新'}",
         }
 
-    plan = preview_action_plan(home=home, repo=repo, action=action, kind=kind, item_id=item_id, target_client=target_client)
+    emit_progress(
+        "checking",
+        "核对远端版本与安全规则…" if action in ("pull", "push") else "核对本机同步状态…",
+        18 if skip_fetch else 12,
+    )
+    plan = preview_action_plan(
+        home=home,
+        repo=repo,
+        action=action,
+        kind=kind,
+        item_id=item_id,
+        target_client=target_client,
+        skip_fetch=skip_fetch,
+    )
     if repo and action in ("pull", "push"):
         revision = run_cmd(["git", "rev-parse", "origin/main"], cwd=repo).stdout.strip()
         if expected_revision and expected_revision != revision:
@@ -3863,9 +3967,12 @@ def execute_action(
             src = find_best_local_skill_dir(home, cfg, adapters, repo, item_id)
             if not src:
                 return {"ok": False, "status": HTTPStatus.NOT_FOUND, "error": f"找不到本机技能：{item_id}"}
+            emit_progress("backup", "备份并整理本机技能…", 35)
             store_skill = store_dir / "skills" / item_id
             copy_skill_to_store(src, store_skill, backup_root)
+            emit_progress("aligning", "对齐本机 AI 工具…", 78)
             linked = align_skill_symlinks_local(home, adapters, store_skill, item_id, backup_root, target_client_id=target_client)
+            emit_progress("done", "本机对齐完成", 100)
             return {
                 "ok": True,
                 "action": "align_local",
@@ -3878,6 +3985,7 @@ def execute_action(
             _, ctext, _ = resolve_canonical_rules(home, cfg, adapters, repo)
             if not ctext:
                 return {"ok": False, "status": HTTPStatus.NOT_FOUND, "error": "未找到全局协作规则源"}
+            emit_progress("aligning", "备份并无损对齐全局规则…", 55)
             store_rules = agent_sync_dir(home) / "store/rules.md"
             atomic_write(store_rules, ctext.strip() + "\n")
             updated_apps: list[str] = []
@@ -3898,6 +4006,7 @@ def execute_action(
                     atomic_write(rpath, desired)
                     if adapter["name"] not in updated_apps:
                         updated_apps.append(adapter["name"])
+            emit_progress("done", "全局规则对齐完成", 100)
             return {
                 "ok": True,
                 "action": "align_local",
@@ -3924,23 +4033,34 @@ def execute_action(
             blobs = list_git_tree_blobs(repo, "origin/main", f"skills/{item_id}")
             if not blobs:
                 return {"ok": False, "status": HTTPStatus.NOT_FOUND, "error": f"远端未找到技能：{item_id}"}
+            emit_progress("backup", "备份本机旧版本…", 30, done=0, total=len(blobs))
             target_dir = repo / "skills" / item_id
             if target_dir.exists():
                 backup_item(target_dir, backup_root, f"repo-skills/{item_id}")
                 shutil.rmtree(target_dir)
             target_dir.mkdir(parents=True, exist_ok=True)
-            for rel, mode, blob_sha in blobs:
-                proc = subprocess.run(["git", "cat-file", "blob", blob_sha], cwd=str(repo), capture_output=True, timeout=10.0)
-                if proc.returncode != 0:
-                    return {"ok": False, "status": HTTPStatus.BAD_GATEWAY, "error": f"读取远端文件失败：{rel}"}
-                out_p = target_dir / rel
-                out_p.parent.mkdir(parents=True, exist_ok=True)
-                out_p.write_bytes(proc.stdout)
-                if mode == "100755":
-                    os.chmod(out_p, 0o755)
+            emit_progress("downloading", f"下载技能文件（0/{len(blobs)}）…", 38, done=0, total=len(blobs))
+
+            def on_blob(done: int, total: int, _rel: str) -> None:
+                pct = 38 + int((done / max(total, 1)) * 34)
+                emit_progress("downloading", f"写入技能文件（{done}/{total}）…", pct, done=done, total=total)
+
+            ok_extract, err_extract = extract_git_tree_blobs(
+                repo,
+                "origin/main",
+                f"skills/{item_id}",
+                blobs,
+                target_dir,
+                on_progress=on_blob,
+            )
+            if not ok_extract:
+                return {"ok": False, "status": HTTPStatus.BAD_GATEWAY, "error": err_extract or "读取远端文件失败"}
+            emit_progress("aligning", "对齐本机 AI 工具…", 76, done=len(blobs), total=len(blobs))
             linked = align_skill_symlinks_local(home, adapters, target_dir, item_id, backup_root)
             remember_managed_skill(home, repo, cfg, item_id)
+            emit_progress("syncing_ledger", "更新跨电脑同步状态…", 86, done=len(blobs), total=len(blobs))
             ledger_res = publish_snapshot_to_ledger(home=home, repo_dir=repo, force=True, fetch_main=False)
+            emit_progress("done", "同步完成", 100, done=len(blobs), total=len(blobs))
             return {
                 "ok": True,
                 "action": "pull",
@@ -3951,10 +4071,12 @@ def execute_action(
                 "message": f"已从 GitHub 同步「{item_id}」到本机（{'、'.join(linked) or '已更新'}）",
             }
         if kind == "rule" and item_id == "global-rules":
+            emit_progress("downloading", "读取远端全局规则…", 42)
             rb = git_read_ref_blob(repo, "origin/main", "rules/AGENTS.global.md")
             if rb is None:
                 return {"ok": False, "status": HTTPStatus.NOT_FOUND, "error": "远端未找到 rules/AGENTS.global.md"}
             remote_text = rb.decode("utf-8", errors="replace").strip() + "\n"
+            emit_progress("aligning", "备份并对齐本机 AI 工具…", 68)
             repo_rules = repo / "rules/AGENTS.global.md"
             if repo_rules.is_file():
                 backup_item(repo_rules, backup_root, "repo-rules/AGENTS.global.md")
@@ -3970,7 +4092,9 @@ def execute_action(
                     bname = rpath.name if len(rpaths) == 1 else f"{idx + 1}-{rpath.name}"
                     backup_item(rpath, backup_root, f"rules/{adapter['id']}/{bname}")
                     atomic_write(rpath, build_synced_rule_content(existing, remote_text, fmt=fmt, mixed_content=mixed))
+            emit_progress("syncing_ledger", "更新跨电脑同步状态…", 86)
             ledger_res = publish_snapshot_to_ledger(home=home, repo_dir=repo, force=True, fetch_main=False)
+            emit_progress("done", "同步完成", 100)
             return {
                 "ok": True,
                 "action": "pull",
@@ -3982,6 +4106,7 @@ def execute_action(
         return {"ok": False, "status": HTTPStatus.BAD_REQUEST, "error": "不支持的拉取类型"}
 
     # action == "push"
+    emit_progress("packaging", "整理待上传文件…", 35)
     staged = run_cmd(["git", "diff", "--cached", "--name-only"], cwd=repo, timeout=5.0).stdout.strip()
     if staged:
         return {"ok": False, "status": HTTPStatus.CONFLICT, "error": "仓库暂存区已有其他未提交改动，已中止避免误提交"}
@@ -4064,6 +4189,7 @@ def execute_action(
             new_tree = git("write-tree")
             commit = revision
             if new_tree != git("rev-parse", revision + "^{tree}"):
+                emit_progress("pushing", "推送到 GitHub 私有库…", 62)
                 commit = git("-c", "user.name=Agent Sync", "-c", "user.email=agent-sync@users.noreply.github.com",
                              "commit-tree", new_tree, "-p", revision, "-m", commit_msg)
                 _checked(["git", "push", "origin", f"{commit}:refs/heads/main"],
@@ -4076,6 +4202,7 @@ def execute_action(
     for rel in scoped_paths:
         if rel.startswith("skills/"):
             remember_managed_skill(home, repo, cfg, rel.split("/", 1)[1])
+    emit_progress("syncing_ledger", "更新跨电脑同步状态…", 86)
     ledger_res = publish_snapshot_to_ledger(
         home=home,
         repo_dir=repo,
@@ -4083,6 +4210,7 @@ def execute_action(
         fetch_main=False,
         skip_repo_verify=bool(cfg.get("verified_github")),
     )
+    emit_progress("done", "上传完成", 100)
     return {
         "ok": True,
         "action": "push",
@@ -4824,10 +4952,41 @@ class HelperRuntime:
         self.lock = threading.Lock()
         self.remote_lock = threading.Lock()
         self.syncing = False
+        self.active_action: dict[str, Any] | None = None
+        self._last_main_fetch_at = 0.0
+        self._last_main_fetch_rev: str | None = None
         self.last_mono = 0.0
         self.last_sync_at: str | None = None
         self.last_error: str | None = None
         self.last_result: dict[str, Any] = {}
+
+    def _set_active_action(
+        self,
+        *,
+        action: str,
+        kind: str,
+        item_id: str,
+        stage: str,
+        label: str,
+        percent: int,
+        done: int | None = None,
+        total: int | None = None,
+    ) -> None:
+        payload: dict[str, Any] = {
+            "key": f"{action}:{kind}:{item_id}",
+            "action": action,
+            "kind": kind,
+            "id": item_id,
+            "stage": stage,
+            "label": label,
+            "percent": max(0, min(100, int(percent))),
+            "updated_at": now_local_iso(),
+        }
+        if done is not None:
+            payload["done"] = done
+        if total is not None:
+            payload["total"] = total
+        self.active_action = payload
 
     def reload_config(self) -> dict[str, Any]:
         self.cfg = load_config(self.home)
@@ -4855,6 +5014,7 @@ class HelperRuntime:
             "display_name": cfg["display_name"],
             "platform": cfg["platform"],
             "syncing": self.syncing,
+            "active_action": self.active_action,
             "last_sync_at": self.last_sync_at,
             "last_error": self.last_error,
         }
@@ -4922,23 +5082,68 @@ class HelperRuntime:
     def preview(self, *, action: str, kind: str, item_id: str, target_client: str | None = None) -> dict[str, Any] | None:
         cfg = self.reload_config()
         repo = get_active_repo_dir(self.home, cfg, explicit_repo=self.repo_override)
-        plan = preview_action_plan(
-            home=self.home,
-            repo=repo,
-            action=action,
-            kind=kind,
-            item_id=item_id,
-            target_client=target_client,
-        )
+        set_preview_progress = not self.syncing and action in ("pull", "push", "align_local")
+        if set_preview_progress:
+            self._set_active_action(
+                action=action,
+                kind=kind,
+                item_id=item_id,
+                stage="checking",
+                label="连接 GitHub 核对版本…" if action in ("pull", "push") else "核对本机状态…",
+                percent=15,
+            )
+        try:
+            plan = preview_action_plan(
+                home=self.home,
+                repo=repo,
+                action=action,
+                kind=kind,
+                item_id=item_id,
+                target_client=target_client,
+            )
 
-        if plan and action in ("push", "pull") and repo:
-            plan["revision"] = run_cmd(["git", "rev-parse", "origin/main"], cwd=repo).stdout.strip()
-        return plan
+            if plan and action in ("push", "pull") and repo:
+                rev = run_cmd(["git", "rev-parse", "origin/main"], cwd=repo).stdout.strip()
+                plan["revision"] = rev
+                if not plan.get("read_only_plan") and rev:
+                    self._last_main_fetch_at = time.monotonic()
+                    self._last_main_fetch_rev = rev
+            return plan
+        finally:
+            if set_preview_progress and not self.syncing and (self.active_action or {}).get("stage") == "checking":
+                self.active_action = None
 
     def apply(self, *, action: str, kind: str, item_id: str, target_client: str | None = None,
               expected_revision: str | None = None, merged_content: str | None = None) -> dict[str, Any]:
         with self.lock, self.remote_lock:
             self.syncing = True
+            skip_fetch = bool(
+                action == "pull"
+                and expected_revision
+                and self._last_main_fetch_rev == expected_revision
+                and (time.monotonic() - self._last_main_fetch_at) < 20.0
+            )
+            self._set_active_action(
+                action=action,
+                kind=kind,
+                item_id=item_id,
+                stage="checking",
+                label="准备同步…" if skip_fetch else "连接 GitHub 核对版本…",
+                percent=20 if skip_fetch else 12,
+            )
+
+            def on_progress(stage: str, label: str, percent: int, *, done: int | None = None, total: int | None = None) -> None:
+                self._set_active_action(
+                    action=action,
+                    kind=kind,
+                    item_id=item_id,
+                    stage=stage,
+                    label=label,
+                    percent=percent,
+                    done=done,
+                    total=total,
+                )
+
             try:
                 self.reload_config()
                 res = execute_action(
@@ -4950,6 +5155,8 @@ class HelperRuntime:
                     target_client=target_client,
                     expected_revision=expected_revision,
                     merged_content=merged_content,
+                    skip_fetch=skip_fetch,
+                    progress_cb=on_progress,
                 )
                 if res.get("ok"):
                     self.last_sync_at = now_local_iso()
@@ -4959,6 +5166,7 @@ class HelperRuntime:
                 return res
             finally:
                 self.syncing = False
+                self.active_action = None
 
     def sync_ledger(self, *, force: bool = False) -> dict[str, Any]:
         with self.lock, self.remote_lock:

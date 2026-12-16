@@ -590,6 +590,105 @@ button.warn.is-passive {
 button.warn.is-passive:hover {
   box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--amber) 48%, transparent);
 }
+button.warn.is-syncing,
+button.push-all.is-syncing {
+  position: relative;
+  overflow: hidden;
+  cursor: progress;
+  opacity: 1;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 4px;
+  color: var(--blue);
+  background: color-mix(in srgb, var(--accent) 11%, var(--paper));
+  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--accent) 36%, transparent);
+  white-space: nowrap;
+  font-variant-numeric: tabular-nums;
+  padding: 0 8px;
+  max-width: 100%;
+}
+button.warn.is-syncing:disabled,
+button.push-all.is-syncing:disabled {
+  opacity: 1;
+  cursor: progress;
+}
+.matrix button.warn.is-syncing {
+  min-width: 56px;
+  padding: 0 7px;
+}
+.matrix button.warn.is-syncing .sync-pill-verb {
+  display: none;
+}
+.sync-pill-verb {
+  margin-right: 3px;
+}
+button.push-all.is-syncing {
+  height: 29px;
+  border-radius: 11px;
+  font-size: 12.5px;
+  font-weight: 550;
+}
+button.warn.is-syncing::before,
+button.push-all.is-syncing::before {
+  content: "";
+  position: absolute;
+  inset: 0 auto 0 0;
+  width: var(--sync-pct, 16%);
+  background: color-mix(in srgb, var(--accent) 18%, transparent);
+  transition: width 0.36s cubic-bezier(0.22, 1, 0.36, 1);
+  pointer-events: none;
+}
+button.warn.is-syncing::after,
+button.push-all.is-syncing::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  background: linear-gradient(
+    110deg,
+    transparent 20%,
+    color-mix(in srgb, var(--paper) 55%, transparent) 50%,
+    transparent 80%
+  );
+  transform: translateX(-100%);
+  animation: sync-shimmer 1.5s ease-in-out infinite;
+  pointer-events: none;
+}
+button.warn.is-syncing > *,
+button.push-all.is-syncing > * {
+  position: relative;
+  z-index: 1;
+}
+.sync-spinner {
+  width: 11px;
+  height: 11px;
+  border-radius: 50%;
+  border: 1.75px solid color-mix(in srgb, currentColor 24%, transparent);
+  border-top-color: currentColor;
+  animation: spin 0.72s linear infinite;
+  flex-shrink: 0;
+}
+.sync-spinner.is-dock {
+  width: 16px;
+  height: 16px;
+  border-width: 2px;
+  color: color-mix(in srgb, var(--accent) 72%, var(--paper));
+}
+.sync-pill-text {
+  font-size: 12px;
+  line-height: 1;
+}
+tr.is-row-syncing td {
+  background: color-mix(in srgb, var(--accent) 4%, transparent);
+}
+@keyframes sync-shimmer {
+  0% {
+    transform: translateX(-100%);
+  }
+  100% {
+    transform: translateX(130%);
+  }
+}
 .mmeta,
 .mstate {
   display: none;
@@ -2608,14 +2707,36 @@ summary {
 .upgrade p {
   margin-top: 2px;
 }
-.upgrade .upgrade-copy {
+.upgrade-actions {
   margin-left: auto;
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  flex-shrink: 0;
+}
+.upgrade .upgrade-copy,
+.upgrade .upgrade-reload {
   height: 34px;
   font-size: 13px;
   padding: 0 14px;
+  border-radius: 999px;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+.upgrade .upgrade-copy {
   color: var(--blue);
   background: var(--paper);
   box-shadow: 0 1px 3px var(--line);
+}
+.upgrade .upgrade-reload {
+  color: var(--sub);
+  background: transparent;
+  box-shadow: inset 0 0 0 1px var(--line);
+}
+.upgrade .upgrade-reload:hover {
+  color: var(--ink);
+  background: color-mix(in srgb, var(--paper) 65%, transparent);
 }
 @media (max-width: 580px) {
   .upgrade {
@@ -2627,8 +2748,11 @@ summary {
   .upgrade > .i {
     display: none;
   }
-  .upgrade .upgrade-copy {
+  .upgrade-actions {
     margin: 0;
+  }
+  .upgrade .upgrade-copy,
+  .upgrade .upgrade-reload {
     height: 38px;
   }
 }
@@ -2985,4 +3109,110 @@ summary {
 }
 .sync-toast.is-err .i {
   color: #fecaca;
+}
+.sync-progress {
+  position: fixed;
+  left: 50%;
+  bottom: 24px;
+  transform: translateX(-50%);
+  z-index: 205;
+  min-width: min(330px, calc(100vw - 32px));
+  max-width: min(460px, calc(100vw - 32px));
+  padding: 11px 16px 12px;
+  border-radius: 16px;
+  background: var(--ink);
+  color: var(--paper);
+  box-shadow: 0 12px 32px rgba(0, 0, 0, 0.28);
+  animation: sync-dock-in 0.18s ease-out;
+}
+.sync-progress[hidden] {
+  display: none;
+}
+.sync-progress-head {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+.sync-progress-text {
+  min-width: 0;
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+.sync-progress-title {
+  font-size: 13.5px;
+  font-weight: 600;
+  line-height: 1.25;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.sync-progress-stage {
+  font-size: 12px;
+  opacity: 0.78;
+  line-height: 1.25;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.sync-progress-pct {
+  font-size: 13px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+  opacity: 0.92;
+  flex-shrink: 0;
+}
+.sync-progress-track {
+  position: relative;
+  height: 3.5px;
+  margin-top: 9px;
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--paper) 18%, transparent);
+  overflow: hidden;
+}
+.sync-progress-fill {
+  position: relative;
+  display: block;
+  height: 100%;
+  width: 0%;
+  border-radius: inherit;
+  background: linear-gradient(90deg, #60a5fa, #38bdf8);
+  transition: width 0.34s cubic-bezier(0.22, 1, 0.36, 1);
+  overflow: hidden;
+}
+.sync-progress-fill::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  background: linear-gradient(90deg, transparent, rgba(255, 255, 255, 0.45), transparent);
+  transform: translateX(-100%);
+  animation: sync-shimmer 1.4s ease-in-out infinite;
+}
+.sync-progress.is-done .sync-progress-fill {
+  background: #4ade80;
+}
+.sync-progress.is-done .sync-spinner.is-dock {
+  border-color: #4ade80;
+  animation: none;
+}
+@keyframes sync-dock-in {
+  from {
+    opacity: 0;
+    transform: translate(-50%, 8px);
+  }
+  to {
+    opacity: 1;
+    transform: translate(-50%, 0);
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  button.warn.is-syncing::after,
+  button.push-all.is-syncing::after,
+  .sync-progress-fill::after {
+    animation: none;
+  }
+  .sync-spinner {
+    animation-duration: 1.8s;
+  }
 }

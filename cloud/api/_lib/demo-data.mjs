@@ -1,4 +1,6 @@
 export const DEFAULT_BOARD_ORIGIN = "https://agentsync.vip";
+export const APP_VERSION = "2.5.10";
+export const HELPER_RELEASE = "2.5.10";
 
 export function resolveRequestOrigin(req) {
   const host = String(req?.headers?.["x-forwarded-host"] || req?.headers?.host || "").trim();
@@ -12,7 +14,7 @@ export function resolveRequestOrigin(req) {
 export function buildPublicPrompts(boardOrigin = DEFAULT_BOARD_ORIGIN, repoName = null) {
   const origin = String(boardOrigin || DEFAULT_BOARD_ORIGIN).replace(/\/$/, "");
   const helperBase = "http://127.0.0.1:4392";
-  const helperRelease = "2.5.9";
+  const helperRelease = HELPER_RELEASE;
   const install = `curl -fsSL ${origin}/install/install.py | python3 - --base-url ${origin}`;
   const directHint = `优先绕过代理直连执行 \`${install}\`（如加 \`NO_PROXY='*' no_proxy='*'\` 与 \`curl --noproxy '*'\`），直连不通再走系统代理`;
   const check = `若启动权限受限，停下并给我可在「终端」执行的命令（代理超时时附带直连前缀），等「终端」输出 ok 和 health_ok 均为 true 后再继续。安装后须核实 ok 和 health_ok 均为 true。`;
