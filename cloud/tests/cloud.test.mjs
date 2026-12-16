@@ -329,8 +329,8 @@ test("both entry routes serve the app and upgrade prompts target the published h
   const demo = fs.readFileSync("api/_lib/demo-data.mjs", "utf8");
   assert.equal(demo.match(/const helperRelease = "([^"]+)"/)?.[1], version);
   const html = fs.readFileSync("public/index.html", "utf8");
-  assert.match(html, /\/styles\.css\?v=17/);
-  assert.match(html, /\/app\.js\?v=19/);
+  assert.match(html, /\/styles\.css\?v=18/);
+  assert.match(html, /\/app\.js\?v=20/);
 });
 
 test("installation, connecting and joining use separate prompts and the board route", () => {
@@ -404,4 +404,64 @@ test("multi-device matrix highlights local device columns and adapts layout acro
   assert.match(css, /td\.status\.is-local-col/);
   assert.match(css, /@media \(max-width: 1240px\)/);
   assert.match(css, /min\(1480px/);
+});
+
+test("all connected devices expose edit icons in device menu and cloud merges device-names overrides", () => {
+  const app = fs.readFileSync("public/app.js", "utf8");
+  const css = fs.readFileSync("public/styles.css", "utf8");
+  assert.match(app, /if \(devices && editable\)/);
+  assert.match(app, /command\("rename-" \+ idx, svg\("Pencil", 17\), "edit-device", editLabel\)/);
+  assert.match(app, /canHelperAct\("rename_peer_device"\)/);
+  assert.match(app, /device_id: g\.id/);
+  assert.match(app, /contents\/device-names\.json\?ref=sync-ledger/);
+  assert.match(css, /\.device-row \.edit-device/);
+
+  const state = buildMergedCloudState({
+    repoName: "example/agent-sync-data",
+    mainCommit: { sha: "abc1234", at: "2026-12-16T09:00:00+08:00" },
+    mainSkills: new Map(),
+    mainRulesMd: "",
+    mainRulesAt: null,
+    ledgerDevices: [
+      {
+        device: { id: "dev-a", display_name: "Personal Mac", platform: "macOS" },
+        timestamps: { scanned_at: "2026-12-16T09:00:00+08:00" },
+        clients: [{ id: "claude_code", name: "Claude Code", installed: true, rules_status: "synced" }],
+        skills: [],
+      },
+      {
+        device: { id: "dev-b", display_name: "Old Work Mac", platform: "macOS" },
+        timestamps: { scanned_at: "2026-12-16T09:30:00+08:00" },
+        clients: [{ id: "claude_code", name: "Claude Code", installed: true, rules_status: "synced" }],
+        skills: [],
+      },
+      {
+        device: {
+          id: "dev-c",
+          display_name: "Self Renamed Mac",
+          display_name_updated_at: "2026-12-16T09:50:00.000+08:00",
+          platform: "macOS",
+        },
+        timestamps: { scanned_at: "2026-12-16T09:50:00+08:00" },
+        clients: [{ id: "claude_code", name: "Claude Code", installed: true, rules_status: "synced" }],
+        skills: [],
+      },
+    ],
+    deviceNames: {
+      "dev-b": {
+        display_name: "Work Mac Pro",
+        updated_at: "2026-12-16T09:10:00.000+08:00",
+        replaced_names: ["Old Work Mac"],
+      },
+      "dev-c": {
+        display_name: "Stale Override",
+        updated_at: "2026-12-16T09:40:00.000+08:00",
+        replaced_names: ["Earlier Name"],
+      },
+    },
+  });
+  const byId = Object.fromEntries(state.devices.map((d) => [d.device.id, d.device.display_name]));
+  assert.equal(byId["dev-a"], "Personal Mac");
+  assert.equal(byId["dev-b"], "Work Mac Pro");
+  assert.equal(byId["dev-c"], "Self Renamed Mac");
 });

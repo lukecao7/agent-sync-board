@@ -1,6 +1,6 @@
 (() => {
-  const APP_VERSION = "2.5.8";
-  const HELPER_RELEASE = "2.5.8";
+  const APP_VERSION = "2.5.9";
+  const HELPER_RELEASE = "2.5.9";
   const AGENT_EXAMPLES = "WorkBuddy、Antigravity、Codex 或 Claude Code";
   const params = new URLSearchParams(window.location.search);
   const initTab = params.get("tab");
@@ -188,11 +188,13 @@
     anchor.setAttribute("aria-expanded", "true");
     const devices = anchor.dataset.menu === "devices";
     popup.innerHTML = options
-      .map(([key, icon, text, on]) => {
+      .map(([key, icon, text, on, editable]) => {
         const label = `<span>${esc(text)}</span>` + (on ? '<span class="tick">' + svg("Check", 16) + "</span>" : "");
-        if (devices && on) {
-          const edit = command("rename", svg("Pencil", 17), "edit-device", "修改本机名称");
-          return `<div class="current-device">${edit}${command(key, label, "choice", text)}</div>`;
+        if (devices && editable) {
+          const idx = key.split("-")[1];
+          const editLabel = on ? "修改本机名称" : "修改设备名称";
+          const edit = command("rename-" + idx, svg("Pencil", 17), "edit-device", editLabel);
+          return `<div class="device-row${on ? " current-device" : ""}">${edit}${command(key, label, "choice", text)}</div>`;
         }
         const glyph = icon === "github" ? logo("github") : svg(icon);
         return (devices && key === "cross" ? "<hr>" : "") + command(key, glyph + label, "choice");
@@ -438,17 +440,41 @@
     return [{ topic: "全局规则要点", items: bullets }];
   }
 
+  function resolveDeviceDisplayNameClient(devObj, override) {
+    if (!override || typeof override !== "object") return null;
+    const newName = String(override.display_name || "").trim();
+    if (!newName || newName.length > 40) return null;
+    const dev = devObj?.device || {};
+    const devUpdated = isoMs(dev.display_name_updated_at);
+    const ovUpdated = isoMs(override.updated_at);
+    if (devUpdated) return ovUpdated > devUpdated ? newName : null;
+    const currentName = String(dev.display_name || "").trim();
+    const replaced = new Set((override.replaced_names || []).map((x) => String(x || "").trim()).filter(Boolean));
+    if (!currentName || currentName === newName || replaced.has(currentName)) return newName;
+    const scanned = isoMs(devObj?.timestamps?.scanned_at);
+    if (!scanned || ovUpdated >= scanned) return newName;
+    return null;
+  }
+
   async function loadByoGitHubBoard(repoName, token) {
     const base = `https://api.github.com/repos/${repoName}`;
-    const [mainCommitRaw, skillsDirRaw, rulesFileRaw, devicesDirRaw] = await Promise.all([
+    const [mainCommitRaw, skillsDirRaw, rulesFileRaw, devicesDirRaw, deviceNamesRaw] = await Promise.all([
       ghBrowserJson(`${base}/commits/main`, token),
       ghBrowserJson(`${base}/contents/skills?ref=main`, token).catch(() => []),
       ghBrowserJson(`${base}/contents/rules/AGENTS.global.md?ref=main`, token).catch(() => null),
       ghBrowserJson(`${base}/contents/devices?ref=sync-ledger`, token).catch(() => []),
+      ghBrowserJson(`${base}/contents/device-names.json?ref=sync-ledger`, token).catch(() => null),
     ]);
 
     const mainRulesMd = rulesFileRaw?.content ? decodeB64Utf8(rulesFileRaw.content) : "";
     const mainCommitAt = mainCommitRaw?.commit?.committer?.date || null;
+    let deviceNameOverrides = {};
+    if (deviceNamesRaw?.content) {
+      try {
+        const parsedNames = JSON.parse(decodeB64Utf8(deviceNamesRaw.content));
+        if (parsedNames?.names && typeof parsedNames.names === "object") deviceNameOverrides = parsedNames.names;
+      } catch {}
+    }
 
     const deviceEntries = Array.isArray(devicesDirRaw)
       ? devicesDirRaw.filter((e) => e && e.type === "file" && e.name.endsWith(".json"))
@@ -463,7 +489,14 @@
           ).catch(() => null);
           if (!fileObj?.content) return null;
           try {
-            return JSON.parse(decodeB64Utf8(fileObj.content));
+            const parsed = JSON.parse(decodeB64Utf8(fileObj.content));
+            const devId = parsed?.device?.id;
+            const resolved = devId ? resolveDeviceDisplayNameClient(parsed, deviceNameOverrides[devId]) : null;
+            if (resolved) {
+              parsed.device.display_name = resolved;
+              parsed.device.short_label = resolved;
+            }
+            return parsed;
           } catch {
             return null;
           }
@@ -805,6 +838,7 @@
       const fresh = await res.json();
       if (seq !== ui.boardSeq) return;
       ui.state = fresh;
+      if (fresh.local_device?.device?.display_name) ui.helperDisplayName = fresh.local_device.device.display_name;
       ui.viewMode = fresh.cross_device_enabled || fresh.github_enabled ? "local_multi" : "local_single";
       ui.lastLoadedAt = Date.now();
       render();
@@ -845,6 +879,7 @@
           const nextBoard = await res.json();
           if (seq !== ui.boardSeq) return;
           ui.state = nextBoard;
+          if (nextBoard.local_device?.device?.display_name) ui.helperDisplayName = nextBoard.local_device.device.display_name;
           ui.viewMode = nextBoard.cross_device_enabled || nextBoard.github_enabled ? "local_multi" : "local_single";
           ui.lastLoadedAt = Date.now();
           render();
@@ -1080,6 +1115,7 @@
   const running = (a) => a.status === "ACTIVE" && !a.one_time;
   const deviceName = (group) => group.device.device.display_name || group.label;
   const here = (g) => ui.helperConnected && g.isCurrent && !isDemo();
+  const canRenameDevice = (g) => Boolean(g && ui.helperConnected && !isDemo() && (here(g) || ui.state?.github_enabled));
   const clientTitle = (g, id) => (isSingleMachineView() ? "" : g.label + " · ") + getClientName(g.device, id);
   let board;
   function updateTopActions() {
@@ -1839,24 +1875,43 @@
         elModalBody.innerHTML = `<div class="loading">无法读取详情：${esc(err.message)}</div>`;
     }
   }
-  function editDeviceName() {
-    if (!ui.helperConnected) return;
-    if (!canHelperAct("rename_device")) {
+  function editDeviceName(index) {
+    if (!ui.helperConnected || !board?.groups?.length) return;
+    const g =
+      Number.isInteger(index) && board.groups[index]
+        ? board.groups[index]
+        : board.groups.find(here) || board.groups[0];
+    if (!canRenameDevice(g)) return;
+    const isLocal = here(g);
+    if (isLocal && !canHelperAct("rename_device")) {
       openModal(
         "升级后可修改设备名称",
         `<p class="auth-sub">把升级指令词发给这台 Mac 上的 Agent。升级会保留现有设备和仓库连接。</p><div class="plan-actions">${upgradeButton()}</div>`,
       );
       return;
     }
+    if (!isLocal && !canHelperAct("rename_peer_device")) {
+      openModal(
+        "升级后可重命名其他设备",
+        `<p class="auth-sub">把升级指令词发给这台 Mac 上的 Agent。升级后可直接重命名其他已连接设备并保存到 GitHub。</p><div class="plan-actions">${upgradeButton()}</div>`,
+      );
+      return;
+    }
+    const currentName = isLocal ? ui.helperDisplayName || deviceName(g) : deviceName(g);
+    const repoName = ui.state?.repo?.name ? `（${esc(ui.state.repo.name)}）` : "";
+    const note = isLocal
+      ? `仅改变 Agent Sync 中的显示名称。${ui.state.github_enabled ? "保存后会同步到 GitHub，其他电脑也会显示新名称。" : ""}`
+      : `将直接保存到 GitHub 同步仓库${repoName}，不会改动那台电脑的系统名称；该电脑下次同步后也会显示新名称。`;
+    const submitLabel = isLocal ? "保存" : "保存到 GitHub";
     const version = openModal(
-      "修改本机名称",
+      isLocal ? "修改本机名称" : "修改设备名称",
       `<form id="device-name-form">
       <label class="fb-label" for="device-name">设备名称</label>
-      <input class="auth-input" id="device-name" required maxlength="40" autocomplete="off" value="${esc(ui.helperDisplayName)}">
-      <p class="guide-note">仅改变 Agent Sync 中的显示名称。${ui.state.github_enabled ? "同步后，其他电脑也会显示新名称。" : ""}</p>
+      <input class="auth-input" id="device-name" required maxlength="40" autocomplete="off" value="${esc(currentName)}">
+      <p class="guide-note">${note}</p>
       <div role="status" class="plan-msg" hidden></div>
-      <div class="plan-actions"><button class="link" id="default-name" type="button">恢复电脑名</button>
-      <button class="primary" type="submit">保存</button></div></form>`,
+      <div class="plan-actions">${isLocal ? '<button class="link" id="default-name" type="button">恢复电脑名</button>' : ""}
+      <button class="primary" type="submit">${submitLabel}</button></div></form>`,
     );
     const form = document.getElementById("device-name-form"),
       field = form.querySelector("input");
@@ -1865,13 +1920,16 @@
     let reset = false;
     field.focus();
     field.select();
-    form.querySelector("#default-name").onclick = () => {
-      reset = true;
-      field.value = ui.computerName;
-      msg.textContent = "保存后将跟随这台 Mac 的电脑名。";
-      msg.classList.add("is-ok");
-      msg.hidden = false;
-    };
+    const defaultBtn = form.querySelector("#default-name");
+    if (defaultBtn) {
+      defaultBtn.onclick = () => {
+        reset = true;
+        field.value = ui.computerName;
+        msg.textContent = "保存后将跟随这台 Mac 的电脑名。";
+        msg.classList.add("is-ok");
+        msg.hidden = false;
+      };
+    }
     field.oninput = () => {
       reset = false;
       msg.hidden = true;
@@ -1880,7 +1938,11 @@
       e.preventDefault();
       submit.disabled = true;
       msg.hidden = true;
+      if (!isLocal) submit.textContent = "正在保存到 GitHub…";
       try {
+        const payload = isLocal
+          ? { device_id: g.id, display_name: field.value.trim(), use_computer_name: reset }
+          : { device_id: g.id, display_name: field.value.trim() };
         const response = await fetch(HELPER_BASE + "/config/device", {
           method: "POST",
           headers: {
@@ -1888,26 +1950,33 @@
             "X-Agent-Sync-Token": ui.helperToken,
             "X-Agent-Sync-Confirm": "1",
           },
-          body: JSON.stringify({ display_name: field.value.trim(), use_computer_name: reset }),
+          body: JSON.stringify(payload),
         });
         const result = await response.json();
         if (!response.ok || !result.ok) throw new Error(result.error || "保存失败，请重试。");
-        ui.helperDisplayName = result.display_name;
-        updateTopActions();
-        if (ui.helperMode === "github") {
-          submit.textContent = "同步中…";
-          const synced = await triggerLocalHelperLedgerSync({ force: true });
-          if (!synced.ok) throw new Error("名称已保存在本机。其他电脑将在下次成功同步后更新。");
+        if (isLocal) {
+          ui.helperDisplayName = result.display_name;
+          updateTopActions();
+          if (ui.helperMode === "github") {
+            submit.textContent = "同步中…";
+            const synced = await triggerLocalHelperLedgerSync({ force: true });
+            if (!synced.ok) throw new Error("名称已保存在本机。其他电脑将在下次成功同步后更新。");
+            ui.syncError = "";
+          }
+        } else {
           ui.syncError = "";
         }
         if (version === dialogVersion) closeModal();
-        showToast(ui.helperMode === "github" ? "设备名称已更新并同步至 GitHub" : "设备名称已更新", "ok");
+        showToast(
+          !isLocal || ui.helperMode === "github" ? "设备名称已保存并同步至 GitHub" : "设备名称已更新",
+          "ok",
+        );
       } catch (err) {
         msg.textContent = err.message;
         msg.classList.remove("is-ok");
         msg.hidden = false;
         submit.disabled = false;
-        submit.textContent = "保存";
+        submit.textContent = submitLabel;
       } finally {
         await load({ silent: true, skipHelperSync: true, fetchRemote: "none" });
       }
@@ -1925,11 +1994,14 @@
       scanned,
       repoSlug,
     ].filter(Boolean);
+    const renameBtn = canRenameDevice(g)
+      ? command("rename-" + index, here(g) ? "修改本机名称" : "修改设备名称", "secondary")
+      : "";
     openModal(
       deviceName(g),
       `<p class="sub">${esc(metaParts.join(" · "))}</p>
      <div class="device-apps">${g.apps.map((id) => `<span class="cluster">${logo(id)}${esc(getClientName(g.device, id))}</span>`).join("")}</div>
-     <div class="plan-actions">${here(g) ? command("rename", "修改本机名称", "secondary") : ""}${command("tasks-" + index, "查看定时任务", "primary")}</div>`,
+     <div class="plan-actions">${renameBtn}${command("tasks-" + index, "查看定时任务", "primary")}</div>`,
     );
   }
 
@@ -2764,6 +2836,7 @@
         here(g) ? "Laptop" : "Monitor",
         deviceName(g),
         task ? g.device === getActiveTaskDevice(ui.state) : here(g),
+        !task && canRenameDevice(g),
       ]);
       if (!task && ui.helperConnected) {
         choices.push(["cross", "Plus", "添加电脑"]);
@@ -2809,7 +2882,7 @@
       case "deleted":
         return openDeletedSkills();
       case "rename":
-        return editDeviceName();
+        return editDeviceName(id !== undefined ? +id : undefined);
       case "install":
         return openOnboardModal();
       case "compat":

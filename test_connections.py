@@ -842,3 +842,73 @@ class Connections(unittest.TestCase):
                 self.assertFalse(local_dir.is_symlink())
                 self.assertTrue((local_dir / "SKILL.md").is_file())
                 self.assertIn(expected, (local_dir / "SKILL.md").read_text(encoding="utf-8"))
+
+    def test_rename_peer_device_persists_to_github_and_reconciles_on_target(self):
+        a, b = self.first, self.second
+        self.check(self.connect(a, first=True))
+        second = self.check(self.connect(b))
+        b_id = second["ledger"]["device_id"]
+        rt_a = helper.HelperRuntime(a, 0)
+        rt_b = helper.HelperRuntime(b, 0)
+        self.assertIn("rename_peer_device", rt_a.health_payload()["capabilities"])
+
+        # Rename Device B directly from Device A -> writes to GitHub sync-ledger immediately
+        renamed = self.check(rt_a.rename_device("Office Mac", False, device_id=b_id))
+        self.assertFalse(renamed["is_local"])
+        self.assertTrue(renamed["synced"])
+        self.assertEqual(renamed["device_id"], b_id)
+        self.assertEqual(renamed["display_name"], "Office Mac")
+
+        # Device A's local-first board immediately reflects the new peer name without extra fetch
+        board_a_local = helper.build_board_state(home=a, fetch_remote=False)
+        peer_a = next(d["device"] for d in board_a_local["devices"] if d["device"]["id"] == b_id)
+        self.assertEqual(peer_a["display_name"], "Office Mac")
+
+        # Verify GitHub sync-ledger contains both updated peer shard and device-names.json
+        names_raw = helper.git_read_ref_blob(a / ".agent-sync/repo", "refs/remotes/origin/sync-ledger", helper.DEVICE_NAMES_FILE)
+        self.assertIsNotNone(names_raw)
+        names_doc = json.loads(names_raw.decode("utf-8"))
+        self.assertEqual(names_doc["names"][b_id]["display_name"], "Office Mac")
+
+        # Simulate a legacy helper on Device B overwriting only devices/<b_id>.json with its old name
+        old_snap = json.loads(
+            helper.git_read_ref_blob(b / ".agent-sync/repo", "refs/remotes/origin/sync-ledger", f"devices/{b_id}.json").decode("utf-8")
+        )
+        old_snap["device"]["display_name"] = second["device"]
+        old_snap["device"]["short_label"] = second["device"]
+        old_snap["device"].pop("display_name_updated_at", None)
+        helper.write_device_record(b / ".agent-sync/repo", f"devices/{b_id}.json", json.dumps(old_snap, ensure_ascii=False, indent=2) + "\n")
+
+        # Device A still sees "Office Mac" thanks to device-names.json override
+        board_a_after_legacy = helper.build_board_state(home=a, fetch_remote=True)
+        peer_a_after_legacy = next(d["device"] for d in board_a_after_legacy["devices"] if d["device"]["id"] == b_id)
+        self.assertEqual(peer_a_after_legacy["display_name"], "Office Mac")
+
+        # Upgraded Device B reconciles the remote rename into its own config and keeps it on sync
+        board_b = helper.build_board_state(home=b, fetch_remote=True)
+        self.assertEqual(board_b["local_device"]["device"]["display_name"], "Office Mac")
+        cfg_b = helper.load_config(b)
+        self.assertEqual(cfg_b["display_name"], "Office Mac")
+        self.assertFalse(cfg_b["use_computer_name"])
+        synced_b = self.check(rt_b.sync_ledger(force=True))
+        self.assertEqual(synced_b["display_name"], "Office Mac")
+
+        # Later, Device B renames itself locally -> overrides the earlier remote rename cleanly
+        self.check(rt_b.rename_device("Studio Mac", False))
+        self.check(rt_b.sync_ledger(force=True))
+        board_a_final = helper.build_board_state(home=a, fetch_remote=True)
+        peer_a_final = next(d["device"] for d in board_a_final["devices"] if d["device"]["id"] == b_id)
+        self.assertEqual(peer_a_final["display_name"], "Studio Mac")
+
+        # Validation & error cases
+        self.assertFalse(rt_a.rename_device(None, True, device_id=b_id)["ok"])
+        missing = rt_a.rename_device("Ghost Mac", False, device_id="nonexistent-device")
+        self.assertFalse(missing["ok"])
+        self.assertEqual(missing.get("status"), 404)
+
+        # Local-only mode cannot rename a remote device
+        local_only = self.root / "local-only"
+        (local_only / ".claude/skills").mkdir(parents=True)
+        rt_local = helper.HelperRuntime(local_only, 0)
+        self.assertNotIn("rename_peer_device", rt_local.health_payload()["capabilities"])
+        self.assertFalse(rt_local.rename_device("Other Mac", False, device_id="peer-1")["ok"])

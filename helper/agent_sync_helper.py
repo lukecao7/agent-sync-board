@@ -44,10 +44,11 @@ import time
 from typing import Any
 from urllib.parse import parse_qs, urlparse
 
-HELPER_VERSION = "2.5.8"
+HELPER_VERSION = "2.5.9"
 DEFAULT_PORT = 4392
 WATCH_INTERVAL_SECONDS = 300
 SYNC_COOLDOWN_SECONDS = 8.0
+DEVICE_NAMES_FILE = "device-names.json"
 
 DEFAULT_BOARD_ORIGIN = "https://agentsync.vip"
 EXTRA_BUILTIN_ORIGINS = (
@@ -83,9 +84,9 @@ MIME_TYPES = {
 
 LEDGER_README = """# Agent Sync Ledger
 
-This orphan branch stores strictly sanitized per-device status shards (`devices/<device-id>.json`) for Agent Sync.
+This orphan branch stores strictly sanitized per-device status shards (`devices/<device-id>.json`) and cross-device display-name overrides (`device-names.json`) for Agent Sync.
 
-- Each computer only writes its own `devices/<device-id>.json` file to avoid merge conflicts.
+- Each computer writes its own `devices/<device-id>.json` file, and cross-device renames are saved in `device-names.json` alongside the target device record.
 - Prompt bodies, API keys, tokens, raw home paths, and local-only/internal skills are excluded.
 """
 
@@ -243,6 +244,24 @@ ENTERPRISE_PATH_SEGMENTS = {"corp", "corporate", "internal", "enterprise", "comp
 
 def now_local_iso() -> str:
     return datetime.now().astimezone().isoformat(timespec="seconds")
+
+
+def next_name_timestamp(previous_ts: str | None = None) -> str:
+    now = datetime.now().astimezone()
+    if previous_ts:
+        prev = _iso_key(previous_ts)
+        if prev > 0 and now.timestamp() <= prev:
+            now = datetime.fromtimestamp(prev, tz=now.tzinfo) + timedelta(milliseconds=1)
+    return now.isoformat(timespec="milliseconds")
+
+
+def validate_device_display_name(name: Any) -> str | None:
+    if not isinstance(name, str):
+        return None
+    cleaned = name.strip()
+    if not 1 <= len(cleaned) <= 40 or not cleaned.isprintable():
+        return None
+    return cleaned
 
 
 def ts_to_iso(ts: float | int | None) -> str | None:
@@ -590,8 +609,11 @@ def load_config(home: Path) -> dict[str, Any]:
         changed = True
     if not data.get("display_name") or data.get("use_computer_name") is True:
         data["use_computer_name"] = True
-        changed = changed or data.get("display_name") != default_dev["display_name"]
-        data["display_name"] = default_dev["display_name"]
+        if data.get("display_name") != default_dev["display_name"]:
+            changed = True
+            if data.get("display_name_updated_at"):
+                data["display_name_updated_at"] = next_name_timestamp(data.get("display_name_updated_at"))
+            data["display_name"] = default_dev["display_name"]
     if not data.get("platform"):
         data["platform"] = default_dev["platform"]
         changed = True
@@ -1810,6 +1832,125 @@ def origin_skill_hash(repo: Path, skill_name: str, ref: str = "origin/main") -> 
     return _origin_skill_hashes_for_ref(repo, ref).get(skill_name)
 
 
+def parse_device_names_blob(raw: bytes | None) -> dict[str, dict[str, Any]]:
+    if not raw:
+        return {}
+    try:
+        doc = json.loads(raw.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError):
+        return {}
+    raw_names = doc.get("names") if isinstance(doc, dict) else None
+    if not isinstance(raw_names, dict):
+        return {}
+    out: dict[str, dict[str, Any]] = {}
+    for dev_id, entry in raw_names.items():
+        if not isinstance(dev_id, str) or not dev_id.strip() or not isinstance(entry, dict):
+            continue
+        cleaned = validate_device_display_name(entry.get("display_name"))
+        if not cleaned:
+            continue
+        replaced = [
+            str(x).strip()
+            for x in (entry.get("replaced_names") or [])
+            if isinstance(x, str) and x.strip() and x.strip() != cleaned
+        ]
+        out[dev_id.strip()] = {
+            "display_name": cleaned,
+            "updated_at": str(entry.get("updated_at") or "").strip(),
+            "updated_by": str(entry.get("updated_by") or "").strip(),
+            "replaced_names": replaced[-10:],
+        }
+    return out
+
+
+def read_ledger_device_names(repo: Path, ref: str = "refs/remotes/origin/sync-ledger") -> dict[str, dict[str, Any]]:
+    return parse_device_names_blob(git_read_ref_blob(repo, ref, DEVICE_NAMES_FILE))
+
+
+def resolve_device_display_name(dev_obj: dict[str, Any], override: dict[str, Any] | None) -> str | None:
+    if not isinstance(override, dict):
+        return None
+    new_name = validate_device_display_name(override.get("display_name"))
+    if not new_name:
+        return None
+    dev = dev_obj.get("device") or {}
+    dev_updated = _iso_key(dev.get("display_name_updated_at"))
+    ov_updated = _iso_key(override.get("updated_at"))
+    if dev_updated:
+        return new_name if ov_updated > dev_updated else None
+    current_name = str(dev.get("display_name") or "").strip()
+    replaced = {str(x).strip() for x in (override.get("replaced_names") or []) if str(x).strip()}
+    if not current_name or current_name == new_name or current_name in replaced:
+        return new_name
+    scanned = _iso_key((dev_obj.get("timestamps") or {}).get("scanned_at"))
+    if not scanned or ov_updated >= scanned:
+        return new_name
+    return None
+
+
+def apply_device_name_override(dev_obj: dict[str, Any], overrides: dict[str, dict[str, Any]]) -> None:
+    dev = dev_obj.get("device")
+    if not isinstance(dev, dict):
+        return
+    dev_id = str(dev.get("id") or "").strip()
+    override = overrides.get(dev_id)
+    resolved = resolve_device_display_name(dev_obj, override)
+    if resolved:
+        dev["display_name"] = resolved
+        dev["short_label"] = resolved
+        if override and override.get("updated_at"):
+            dev["display_name_updated_at"] = override["updated_at"]
+
+
+def merge_replaced_names(prev_entry: dict[str, Any] | None, current_name: str | None, next_name: str) -> list[str]:
+    seen: list[str] = []
+    candidates: list[Any] = []
+    if isinstance(prev_entry, dict):
+        candidates.extend(prev_entry.get("replaced_names") or [])
+        candidates.append(prev_entry.get("display_name"))
+    candidates.append(current_name)
+    for raw in candidates:
+        val = str(raw or "").strip()
+        if val and val != next_name and val not in seen:
+            seen.append(val)
+    return seen[-10:]
+
+
+def reconcile_local_device_name(
+    home: Path,
+    repo: Path,
+    cfg: dict[str, Any],
+    *,
+    ref: str = "refs/remotes/origin/sync-ledger",
+    persist: bool = True,
+) -> bool:
+    overrides = read_ledger_device_names(repo, ref=ref)
+    entry = overrides.get(str(cfg.get("device_id") or ""))
+    if not isinstance(entry, dict):
+        return False
+    remote_name = validate_device_display_name(entry.get("display_name"))
+    remote_ts = str(entry.get("updated_at") or "").strip()
+    if not remote_name or not remote_ts:
+        return False
+    local_ts = _iso_key(cfg.get("display_name_updated_at"))
+    ov_ts = _iso_key(remote_ts)
+    if ov_ts <= local_ts:
+        return False
+    changed = (
+        cfg.get("display_name") != remote_name
+        or cfg.get("use_computer_name") is not False
+        or cfg.get("display_name_updated_at") != remote_ts
+    )
+    if not changed:
+        return False
+    cfg["display_name"] = remote_name
+    cfg["use_computer_name"] = False
+    cfg["display_name_updated_at"] = remote_ts
+    if persist:
+        save_config(home, cfg)
+    return True
+
+
 def read_remote_ledger_devices(repo: Path, local_device_id: str, *, fetch: bool = False) -> list[dict[str, Any]]:
     if fetch:
         _run_network_cmd(
@@ -1825,6 +1966,7 @@ def read_remote_ledger_devices(repo: Path, local_device_id: str, *, fetch: bool 
     if not hit:
         ls = run_cmd(["git", "-c", "core.quotePath=false", "ls-tree", "-z", ledger_sha, "--", "devices/"], cwd=repo, timeout=6.0)
         parsed_devs: list[dict[str, Any]] = []
+        overrides = parse_device_names_blob(git_read_ref_blob(repo, ledger_sha, DEVICE_NAMES_FILE))
         if ls.returncode == 0 and ls.stdout:
             entries: list[tuple[str, str]] = []
             for line in ls.stdout.split("\0"):
@@ -1844,6 +1986,7 @@ def read_remote_ledger_devices(repo: Path, local_device_id: str, *, fetch: bool 
                 except (UnicodeDecodeError, json.JSONDecodeError):
                     continue
                 if isinstance(obj, dict) and (obj.get("device") or {}).get("id"):
+                    apply_device_name_override(obj, overrides)
                     parsed_devs.append(obj)
         cached = tuple(parsed_devs)
         _lru_set(_git_remote_ledger_cache, cache_key, cached, max_size=32)
@@ -2248,6 +2391,7 @@ def _collect_device_snapshot_inner(
             "display_name": config["display_name"],
             "short_label": config["display_name"],
             "platform": config["platform"],
+            **({"display_name_updated_at": config["display_name_updated_at"]} if config.get("display_name_updated_at") else {}),
         },
         "timestamps": {
             "scanned_at": now_iso,
@@ -2312,6 +2456,8 @@ def _build_board_state_inner(
     repo: Path | None,
     refresh_error: str | None,
 ) -> dict[str, Any]:
+    if repo:
+        reconcile_local_device_name(home_path, repo, cfg)
     local_dev = collect_device_snapshot(home=home_path, repo_dir=repo, cfg=cfg)
     is_github_mode = repo is not None
 
@@ -3994,6 +4140,16 @@ def publish_snapshot_to_ledger(
     if fetch_main and _run_network_cmd(["git", "fetch", "--no-tags", "origin", "main"], cwd=repo, timeout=15).returncode:
         return {"ok": False, "error": "无法读取 GitHub 主分支。请检查网络和仓库权限。"}
 
+    if fetch_main and not binding:
+        _run_network_cmd(
+            ["git", "fetch", "--no-tags", "origin", "refs/heads/sync-ledger:refs/remotes/origin/sync-ledger"],
+            cwd=repo,
+            timeout=15,
+            max_attempts=1,
+        )
+    if not binding:
+        reconcile_local_device_name(home_path, repo, cfg, persist=not dry_run)
+
     if fetch_main and not dry_run and not binding:
         try:
             sync_managed_removals(home_path, repo, cfg)
@@ -4007,10 +4163,14 @@ def publish_snapshot_to_ledger(
 
     device_id = snap["device"]["id"]
     rel_file = f"devices/{device_id}.json"
+
+    def _compute_fp(snapshot_obj: dict[str, Any]) -> str:
+        fp_obj = json.loads(json.dumps(snapshot_obj))
+        fp_obj.pop("timestamps", None)
+        return hashlib.sha256(json.dumps(fp_obj, sort_keys=True, ensure_ascii=False).encode("utf-8")).hexdigest()[:16]
+
     # Semantic fingerprint ignores scanned_at timestamp
-    fp_obj = json.loads(json.dumps(snap))
-    fp_obj.pop("timestamps", None)
-    fp = hashlib.sha256(json.dumps(fp_obj, sort_keys=True, ensure_ascii=False).encode("utf-8")).hexdigest()[:16]
+    fp = _compute_fp(snap)
 
     state_file = agent_sync_dir(home_path) / "ledger_state.json"
     prev_state: dict[str, Any] = {}
@@ -4044,12 +4204,54 @@ def publish_snapshot_to_ledger(
 
     if not re.fullmatch(r"[A-Za-z0-9_.-]+", device_id):
         return {"ok": False, "error": "设备编号无效"}
+
+    adopted_remote: dict[str, str] = {}
+    local_name_ts = _iso_key(cfg.get("display_name_updated_at"))
+
+    def _build_ledger_updates(read_blob: Any) -> dict[str, str]:
+        adopted_remote.clear()
+        cur_snap = copy.deepcopy(snap)
+        files: dict[str, str] = {}
+        names_map = parse_device_names_blob(read_blob(DEVICE_NAMES_FILE))
+        existing_entry = names_map.get(device_id)
+        if existing_entry:
+            ov_ts = _iso_key(existing_entry.get("updated_at"))
+            if ov_ts > local_name_ts and not binding:
+                adopted_remote["display_name"] = existing_entry["display_name"]
+                adopted_remote["updated_at"] = existing_entry["updated_at"]
+                cur_snap["device"]["display_name"] = existing_entry["display_name"]
+                cur_snap["device"]["short_label"] = existing_entry["display_name"]
+                cur_snap["device"]["display_name_updated_at"] = existing_entry["updated_at"]
+            elif local_name_ts > ov_ts:
+                local_name = cur_snap["device"]["display_name"]
+                names_map[device_id] = {
+                    "display_name": local_name,
+                    "updated_at": str(cfg.get("display_name_updated_at") or next_name_timestamp(existing_entry.get("updated_at"))),
+                    "updated_by": device_id,
+                    "replaced_names": merge_replaced_names(existing_entry, None, local_name),
+                }
+                names_doc = {"schema_version": "1.0", "names": names_map}
+                files[DEVICE_NAMES_FILE] = json.dumps(names_doc, ensure_ascii=False, indent=2) + "\n"
+        files[rel_file] = json.dumps(cur_snap, ensure_ascii=False, indent=2) + "\n"
+        return files
+
     try:
         if cfg.get("verified_github") and not skip_repo_verify:
             verify_private_repo(cfg["github_repo"], repo)
-        sha = write_device_record(repo, rel_file, payload_text)
+        sha = update_ledger_files(repo, _build_ledger_updates, f"Update {rel_file}")
     except RuntimeError as exc:
         return {"ok": False, "error": str(exc)}
+
+    if adopted_remote and not binding:
+        cfg["display_name"] = adopted_remote["display_name"]
+        cfg["use_computer_name"] = False
+        cfg["display_name_updated_at"] = adopted_remote["updated_at"]
+        save_config(home_path, cfg)
+        snap["device"]["display_name"] = adopted_remote["display_name"]
+        snap["device"]["short_label"] = adopted_remote["display_name"]
+        snap["device"]["display_name_updated_at"] = adopted_remote["updated_at"]
+        fp = _compute_fp(snap)
+
     now_s = now_local_iso()
     atomic_write(state_file, json.dumps({"fingerprint": fp, "last_commit": sha, "last_sync_at": now_s,
                                         "repo": cfg.get("github_repo")}, indent=2) + "\n")
@@ -4079,8 +4281,8 @@ def _checked(
     return result.stdout.strip()
 
 
-def write_device_record(repo: Path, rel_file: str, payload: str) -> str:
-    """Replace only our record. A concurrent writer causes a fresh merge and a normal, non-forced push."""
+def update_ledger_files(repo: Path, updater: Any, message: str) -> str:
+    """Atomically update one or more files on `sync-ledger` with retry on concurrent writes."""
     ref = "refs/heads/sync-ledger"
     tracking = "refs/remotes/origin/sync-ledger"
     with tempfile.TemporaryDirectory(prefix="agent-sync-ledger-") as temp:
@@ -4101,8 +4303,9 @@ def write_device_record(repo: Path, rel_file: str, payload: str) -> str:
             blob = git("hash-object", "-w", str(file))
             git("update-index", "--add", "--cacheinfo", f"100644,{blob},{name}")
 
-        for attempt in range(3):
-            parent = []
+        for _attempt in range(3):
+            parent: list[str] = []
+            base: str | None = None
             if git("ls-remote", "--heads", "origin", ref):
                 git("fetch", "--no-tags", "origin", f"{ref}:{tracking}")
                 base = git("rev-parse", tracking)
@@ -4111,14 +4314,28 @@ def write_device_record(repo: Path, rel_file: str, payload: str) -> str:
             else:
                 git("read-tree", "--empty")
                 put("README.md", LEDGER_README)
-            put(rel_file, payload)
-            commit = git("-c", "user.name=Agent Sync", "-c", "user.email=agent-sync@users.noreply.github.com",
-                         "commit-tree", git("write-tree"), *parent, "-m", f"Update {rel_file}")
+
+            def read_blob(relpath: str) -> bytes | None:
+                if not base:
+                    return None
+                return git_read_ref_blob(repo, base, relpath)
+
+            updates = updater(read_blob)
+            if not updates:
+                return (base or "")[:7]
+            for relpath, content in updates.items():
+                put(relpath, content)
+            commit = git(
+                "-c", "user.name=Agent Sync",
+                "-c", "user.email=agent-sync@users.noreply.github.com",
+                "commit-tree", git("write-tree"), *parent, "-m", message,
+            )
             pushed = _run_network_cmd(["git", "push", "origin", f"{commit}:{ref}"], cwd=repo, timeout=25)
             if pushed.returncode == 0:
                 # Read back the remote record, allowing intervening commits by other devices.
                 git("fetch", "--no-tags", "origin", f"{ref}:{tracking}")
-                if git_read_ref_blob(repo, tracking, rel_file) == payload.encode():
+                exact_match = all(git_read_ref_blob(repo, tracking, k) == v.encode("utf-8") for k, v in updates.items())
+                if exact_match or run_cmd(["git", "merge-base", "--is-ancestor", commit, tracking], cwd=repo, timeout=8.0).returncode == 0:
                     return commit[:7]
                 raise RuntimeError("未能在 GitHub 核实这台电脑的记录，请刷新后重试。")
             if _is_transient_network_error(pushed.returncode, pushed.stderr):
@@ -4127,6 +4344,104 @@ def write_device_record(repo: Path, rel_file: str, payload: str) -> str:
             if not latest or (parent and latest.split()[0] == parent[-1]):
                 break
     raise RuntimeError("GitHub 未接受设备记录，请检查写入权限后重试。")
+
+
+def write_device_record(repo: Path, rel_file: str, payload: str) -> str:
+    """Replace only our record. A concurrent writer causes a fresh merge and a normal, non-forced push."""
+    return update_ledger_files(repo, lambda _read: {rel_file: payload}, f"Update {rel_file}")
+
+
+def rename_peer_device(
+    home: Path,
+    repo: Path,
+    cfg: dict[str, Any],
+    target_device_id: str,
+    name: Any,
+    *,
+    skip_repo_verify: bool = False,
+) -> dict[str, Any]:
+    target_id = str(target_device_id or "").strip()
+    if not target_id or not re.fullmatch(r"[A-Za-z0-9_.-]+", target_id):
+        return {"ok": False, "error": "设备编号无效。", "status": int(HTTPStatus.BAD_REQUEST)}
+    clean_name = validate_device_display_name(name)
+    if not clean_name:
+        return {"ok": False, "error": "请填写 1 至 40 个可见字符。", "status": int(HTTPStatus.BAD_REQUEST)}
+    if run_secret_guard({"display_name": clean_name}, home):
+        return {"ok": False, "error": "设备名称包含敏感特征，请更换其他名称。", "status": int(HTTPStatus.BAD_REQUEST)}
+
+    if cfg.get("verified_github") and not skip_repo_verify:
+        try:
+            verify_private_repo(cfg["github_repo"], repo)
+        except TransientNetworkError as exc:
+            return {"ok": False, "error": str(exc), "status": int(HTTPStatus.BAD_GATEWAY)}
+        except RuntimeError as exc:
+            return {"ok": False, "error": str(exc), "status": int(HTTPStatus.FORBIDDEN)}
+
+    rel_dev = f"devices/{target_id}.json"
+    synced_ts: dict[str, str] = {}
+
+    def _apply_rename(read_blob: Any) -> dict[str, str]:
+        raw_dev = read_blob(rel_dev)
+        if not raw_dev:
+            raise LookupError("未在 GitHub 同步仓库中找到该设备记录，请刷新后重试。")
+        try:
+            dev_obj = json.loads(raw_dev.decode("utf-8"))
+        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+            raise LookupError("该设备记录无法读取，请刷新后重试。") from exc
+        dev_meta = dev_obj.get("device") if isinstance(dev_obj, dict) else None
+        if not isinstance(dev_meta, dict) or str(dev_meta.get("id") or "").strip() != target_id:
+            raise LookupError("未在 GitHub 同步仓库中找到该设备记录，请刷新后重试。")
+
+        names_map = parse_device_names_blob(read_blob(DEVICE_NAMES_FILE))
+        prev_entry = names_map.get(target_id)
+        prev_ts_candidates = [
+            str(prev_entry.get("updated_at") or "") if isinstance(prev_entry, dict) else "",
+            str(dev_meta.get("display_name_updated_at") or ""),
+        ]
+        prev_max_ts = max(prev_ts_candidates, key=_iso_key, default="")
+        updated_at = next_name_timestamp(prev_max_ts or None)
+        synced_ts["at"] = updated_at
+
+        replaced_names = merge_replaced_names(prev_entry, dev_meta.get("display_name"), clean_name)
+        dev_meta["display_name"] = clean_name
+        dev_meta["short_label"] = clean_name
+        dev_meta["display_name_updated_at"] = updated_at
+        names_map[target_id] = {
+            "display_name": clean_name,
+            "updated_at": updated_at,
+            "updated_by": cfg["device_id"],
+            "replaced_names": replaced_names,
+        }
+        names_doc = {"schema_version": "1.0", "names": names_map}
+        for candidate in (dev_obj, names_doc):
+            findings = run_secret_guard(candidate, home)
+            if findings:
+                raise ValueError(f"隐私守卫拦截写入：{findings[0]['rule']}")
+        return {
+            rel_dev: json.dumps(dev_obj, ensure_ascii=False, indent=2) + "\n",
+            DEVICE_NAMES_FILE: json.dumps(names_doc, ensure_ascii=False, indent=2) + "\n",
+        }
+
+    try:
+        sha = update_ledger_files(repo, _apply_rename, f"Rename device {target_id}")
+    except LookupError as exc:
+        return {"ok": False, "error": str(exc), "status": int(HTTPStatus.NOT_FOUND)}
+    except ValueError as exc:
+        return {"ok": False, "error": str(exc), "status": int(HTTPStatus.BAD_REQUEST)}
+    except TransientNetworkError as exc:
+        return {"ok": False, "error": str(exc), "status": int(HTTPStatus.BAD_GATEWAY)}
+    except RuntimeError as exc:
+        return {"ok": False, "error": str(exc), "status": int(HTTPStatus.BAD_GATEWAY)}
+
+    return {
+        "ok": True,
+        "device_id": target_id,
+        "display_name": clean_name,
+        "is_local": False,
+        "synced": True,
+        "commit": sha,
+        "synced_at": synced_ts.get("at") or now_local_iso(),
+    }
 
 
 def github_login() -> str:
@@ -4534,7 +4849,7 @@ class HelperRuntime:
             "mode": "github" if repo else "local",
             "github_repo": cfg.get("github_repo"),
             "board_origin": cfg.get("board_origin") or DEFAULT_BOARD_ORIGIN,
-            "capabilities": ["align_local", "merge_rules", "scope_toggle", "rename_device"] + (["sync", "pull", "push", "delete", "accept_delete", "restore"] if repo else []),
+            "capabilities": ["align_local", "merge_rules", "scope_toggle", "rename_device"] + (["sync", "pull", "push", "delete", "accept_delete", "restore", "rename_peer_device"] if repo else []),
             "computer_name": detect_default_device_identity(self.home)["display_name"],
             "device_id": cfg["device_id"],
             "display_name": cfg["display_name"],
@@ -4547,21 +4862,48 @@ class HelperRuntime:
             payload["token"] = cfg["helper_token"]
         return payload
 
-    def rename_device(self, name: Any, use_default: bool) -> dict[str, Any]:
+    def rename_device(self, name: Any, use_default: bool, device_id: Any = None) -> dict[str, Any]:
+        target_id = str(device_id).strip() if isinstance(device_id, str) and device_id.strip() else None
         with self.lock:
             cfg = self.reload_config()
-            default = detect_default_device_identity(self.home)["display_name"]
-            if use_default:
-                name = default
-            elif (not isinstance(name, str) or not 1 <= len(name.strip()) <= 40
-                  or not name.strip().isprintable()):
-                return {"ok": False, "error": "请填写 1 至 40 个可见字符。"}
-            cfg["use_computer_name"] = use_default
-            cfg["display_name"] = name.strip()
-            save_config(self.home, cfg)
-            self.last_result = None
-            self.last_mono = 0.0
-            return {"ok": True, "display_name": cfg["display_name"], "device_id": cfg["device_id"]}
+            local_id = cfg["device_id"]
+            if not target_id or target_id == local_id:
+                default = detect_default_device_identity(self.home)["display_name"]
+                if use_default:
+                    cleaned = default
+                else:
+                    cleaned = validate_device_display_name(name)
+                    if not cleaned:
+                        return {"ok": False, "error": "请填写 1 至 40 个可见字符。"}
+                cfg["use_computer_name"] = use_default
+                cfg["display_name"] = cleaned
+                cfg["display_name_updated_at"] = next_name_timestamp(cfg.get("display_name_updated_at"))
+                save_config(self.home, cfg)
+                self.last_result = None
+                self.last_mono = 0.0
+                return {
+                    "ok": True,
+                    "display_name": cfg["display_name"],
+                    "device_id": local_id,
+                    "is_local": True,
+                    "synced": False,
+                }
+        if use_default:
+            return {"ok": False, "error": "仅本机支持恢复 macOS 电脑名。"}
+        with self.lock, self.remote_lock:
+            self.syncing = True
+            try:
+                cfg = self.reload_config()
+                repo = self.active_repo()
+                if not repo:
+                    return {"ok": False, "error": "仅连接 GitHub 同步仓库后可重命名其他设备。"}
+                res = rename_peer_device(self.home, repo, cfg, target_id, name)
+                if res.get("ok"):
+                    self.last_sync_at = res.get("synced_at") or now_local_iso()
+                    self.last_error = None
+                return res
+            finally:
+                self.syncing = False
 
     def get_board(self, *, fetch_remote: bool = False) -> dict[str, Any]:
         if fetch_remote:
@@ -4815,8 +5157,13 @@ def make_handler(runtime: HelperRuntime):
                 if self.headers.get("X-Agent-Sync-Confirm") != "1":
                     self._send_json({"ok": False, "error": "请确认设备名称"}, HTTPStatus.FORBIDDEN, origin)
                     return
-                res = runtime.rename_device(body.get("display_name"), body.get("use_computer_name") is True)
-                self._send_json(res, HTTPStatus.OK if res["ok"] else HTTPStatus.BAD_REQUEST, origin)
+                res = runtime.rename_device(
+                    body.get("display_name"),
+                    body.get("use_computer_name") is True,
+                    device_id=body.get("device_id"),
+                )
+                status = int(res.pop("status", HTTPStatus.OK if res["ok"] else HTTPStatus.BAD_REQUEST))
+                self._send_json(res, status, origin)
                 return
 
             if parsed.path == "/config/skill-scope":
