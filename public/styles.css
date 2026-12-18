@@ -3423,6 +3423,76 @@ a.link {
   color: var(--muted);
   white-space: nowrap;
 }
+.folder-candidates {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  margin: 12px 0 14px;
+}
+.folder-card {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 13px 15px;
+  border-radius: 14px;
+  border: 1px solid var(--line);
+  background: var(--faint);
+}
+.folder-card.is-rec {
+  border-color: var(--accent);
+}
+.folder-card-info {
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+.folder-card-title {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 14.5px;
+  font-weight: 600;
+  color: var(--ink);
+}
+.folder-card-tag {
+  font-size: 11px;
+  font-weight: 560;
+  padding: 2px 7px;
+  border-radius: 999px;
+  background: var(--hover);
+  color: var(--accent);
+}
+.folder-card > button,
+.folder-custom-row > button {
+  flex-shrink: 0;
+  white-space: nowrap;
+}
+.folder-card-path {
+  font-size: 12px;
+  color: var(--sub);
+  overflow-wrap: anywhere;
+}
+.folder-card-hint {
+  font-size: 12px;
+  color: var(--muted);
+}
+.folder-custom-form {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin-top: 10px;
+}
+.folder-custom-row {
+  display: flex;
+  gap: 8px;
+  align-items: center;
+}
+.folder-custom-row .auth-input {
+  flex: 1 1 auto;
+  min-width: 0;
+}
 dialog > .sync-toast,
 dialog > .sync-progress {
   position: fixed;

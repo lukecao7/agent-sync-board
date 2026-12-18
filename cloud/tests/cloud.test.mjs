@@ -330,8 +330,8 @@ test("both entry routes serve the app and upgrade prompts target the published h
   const demo = fs.readFileSync("api/_lib/demo-data.mjs", "utf8");
   assert.equal(demo.match(/export const HELPER_RELEASE = "([^"]+)"/)?.[1], version);
   const html = fs.readFileSync("public/index.html", "utf8");
-  assert.match(html, /\/styles\.css\?v=20/);
-  assert.match(html, /\/app\.js\?v=22/);
+  assert.match(html, /\/styles\.css\?v=21/);
+  assert.match(html, /\/app\.js\?v=23/);
 });
 
 test("installation, connecting and joining use separate prompts and the board route", () => {
@@ -538,4 +538,22 @@ test("public launch readiness: open-source metadata, zero-prompt landing on /, W
   const det = rDetail.json().detail;
   assert.ok(Array.isArray(det.locations) && det.locations.length >= 3);
   assert.ok(det.locations.some((loc) => loc.path.startsWith("~/.workbuddy/skills/")));
+});
+
+test("sync folder mode (iCloud / Nutstore / OneDrive) exposes UI flow, CSS cards, and helper endpoints", () => {
+  const helper = fs.readFileSync("public/install/agent_sync_helper.py", "utf8");
+  assert.match(helper, /def bind_sync_folder\(/);
+  assert.match(helper, /def detect_sync_folder_candidates\(/);
+  assert.match(helper, /if path == "\/sync-folders":/);
+  assert.match(helper, /if parsed\.path == "\/config\/sync-folder":/);
+  assert.match(helper, /--connect-folder/);
+
+  const app = fs.readFileSync("public/app.js", "utf8");
+  assert.match(app, /function isFolderSync\(/);
+  assert.match(app, /async function mountSyncFolderSetup\(/);
+  assert.match(app, /\/config\/sync-folder/);
+  assert.match(app, /iCloud \/ 同步文件夹（免翻墙）/);
+
+  const css = fs.readFileSync("public/styles.css", "utf8");
+  assert.match(css, /\.folder-card\s*\{/);
 });

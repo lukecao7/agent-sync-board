@@ -46,11 +46,24 @@ import time
 from typing import Any
 from urllib.parse import parse_qs, urlparse
 
-HELPER_VERSION = "2.5.11"
+HELPER_VERSION = "2.6.0"
 DEFAULT_PORT = 4392
 WATCH_INTERVAL_SECONDS = 300
 SYNC_COOLDOWN_SECONDS = 8.0
 DEVICE_NAMES_FILE = "device-names.json"
+FOLDER_META_DIR = ".agent-sync"
+FOLDER_DEVICES_DIR = ".agent-sync/devices"
+FOLDER_DEVICE_NAMES_FILE = ".agent-sync/device-names.json"
+FOLDER_DELETED_DIR = ".agent-sync/deleted"
+FOLDER_TRASH_DIR = ".agent-sync/trash"
+FOLDER_HUB_MARKER = ".agent-sync/hub.json"
+FOLDER_README = (
+    "# Agent Sync Shared Folder\n\n"
+    "This folder is managed by Agent Sync for cross-device AI Skills and global rules sync "
+    "(e.g. iCloud Drive, OneDrive, Nutstore).\n\n"
+    "- Only explicitly shared skills and rules are stored here.\n"
+    "- Local-only and company-internal skills stay strictly on your device and are never copied here.\n"
+)
 
 DEFAULT_BOARD_ORIGIN = "https://agentsync.vip"
 EXTRA_BUILTIN_ORIGINS = (
@@ -73,6 +86,8 @@ LOCAL_ONLY_PARTS = {
     ".venv",
     "venv",
     ".DS_Store",
+    "Thumbs.db",
+    "desktop.ini",
 }
 
 MIME_TYPES = {
@@ -623,14 +638,21 @@ def load_config(home: Path) -> dict[str, Any]:
     if not data.get("platform"):
         data["platform"] = default_dev["platform"]
         changed = True
-    if data.get("mode") not in ("local", "github"):
-        data["mode"] = "github" if data.get("github_repo") and data.get("sync_repo_dir") else "local"
+    if data.get("mode") not in ("local", "github", "folder"):
+        if data.get("github_repo") and data.get("sync_repo_dir"):
+            data["mode"] = "github"
+        elif data.get("sync_folder_dir"):
+            data["mode"] = "folder"
+        else:
+            data["mode"] = "local"
         changed = True
     if not data.get("helper_token"):
         data["helper_token"] = secrets.token_hex(16)
         changed = True
     data.setdefault("github_repo", None)
     data.setdefault("sync_repo_dir", None)
+    data.setdefault("sync_folder_dir", None)
+    data.setdefault("sync_folder_label", None)
     data.setdefault("board_origin", DEFAULT_BOARD_ORIGIN)
     data.setdefault("allowed_origins", [])
     data.setdefault("local_only_skills", [])
@@ -662,6 +684,186 @@ def get_active_repo_dir(home: Path, cfg: dict[str, Any], explicit_repo: Path | N
         if (p / ".git").exists():
             return p
     return None
+
+
+def get_active_sync_folder(home: Path, cfg: dict[str, Any], explicit_repo: Path | None = None) -> Path | None:
+    if explicit_repo and (explicit_repo / ".git").exists():
+        return None
+    if cfg.get("mode") == "folder" and cfg.get("sync_folder_dir"):
+        p = expand_path(str(cfg["sync_folder_dir"]), home)
+        if p.is_dir():
+            return p
+    return None
+
+
+def infer_sync_folder_label(path: Path) -> str:
+    s = str(path).replace("\\", "/").lower()
+    if "com~apple~clouddocs" in s or "iclouddrive" in s or "/icloud" in s:
+        return "iCloud 云盘"
+    if "onedrive" in s:
+        return "OneDrive"
+    if "nutstore" in s or "坚果云" in s:
+        return "坚果云"
+    if "dropbox" in s:
+        return "Dropbox"
+    if "wps" in s:
+        return "WPS 云盘"
+    return "同步文件夹"
+
+
+def get_sync_folder_label(cfg: dict[str, Any], folder: Path | None = None) -> str:
+    label = str(cfg.get("sync_folder_label") or "").strip()
+    if label:
+        return label
+    if folder:
+        return infer_sync_folder_label(folder)
+    if cfg.get("sync_folder_dir"):
+        return infer_sync_folder_label(Path(str(cfg["sync_folder_dir"])))
+    return "同步文件夹"
+
+
+def detect_sync_folder_candidates(home: Path) -> list[dict[str, Any]]:
+    """Detect available OS/cloud synced folders without touching or writing to them."""
+    candidates: list[dict[str, Any]] = []
+    seen_targets: set[str] = set()
+
+    def _add(cid: str, label: str, root: Path, *, available: bool, recommended: bool = False, hint: str = "") -> None:
+        target = root / "AgentSync"
+        key = str(target)
+        if key in seen_targets:
+            return
+        seen_targets.add(key)
+        initialized = available and (target / FOLDER_HUB_MARKER).is_file()
+        peers = len(folder_read_remote_devices(target, "")) if initialized else 0
+        candidates.append(
+            {
+                "id": cid,
+                "label": label,
+                "path": scrub_home_path(str(target), home),
+                "available": available,
+                "recommended": recommended,
+                "already_initialized": initialized,
+                "peer_count": peers,
+                "hint": hint,
+            }
+        )
+
+    if sys.platform == "darwin":
+        icloud_root = home / "Library/Mobile Documents/com~apple~CloudDocs"
+        icloud_ok = icloud_root.is_dir()
+        _add(
+            "icloud",
+            "iCloud 云盘",
+            icloud_root,
+            available=icloud_ok,
+            recommended=True,
+            hint="Mac 系统自带，免翻墙、免注册，同 Apple ID 多台 Mac 自动同步"
+            if icloud_ok
+            else "未检测到已开启的 iCloud 云盘，请先在「系统设置 → iCloud → iCloud 云盘」开启",
+        )
+    elif sys.platform == "win32":
+        onedrive_env = os.environ.get("OneDrive") or os.environ.get("OneDriveConsumer") or ""
+        od_root = Path(onedrive_env) if onedrive_env else (home / "OneDrive")
+        od_ok = od_root.is_dir()
+        _add(
+            "onedrive",
+            "OneDrive",
+            od_root,
+            available=od_ok,
+            recommended=True,
+            hint="Windows 系统自带同步目录，支持跨 Windows / Mac 同步"
+            if od_ok
+            else "未检测到 OneDrive 目录，也可在下方填坚果云或 Windows 版 iCloud 目录",
+        )
+        win_icloud = home / "iCloudDrive"
+        if win_icloud.is_dir():
+            _add("icloud", "iCloud 云盘", win_icloud, available=True, recommended=False, hint="已检测到 Windows 版 iCloud 云盘，可与 Mac 互通")
+
+    # Cross-platform popular domestic / cloud sync folders (Nutstore, OneDrive, Dropbox)
+    nutstore_roots = [home / "Nutstore Files", home / "坚果云", home / "Library/CloudStorage/Nutstore"]
+    for nr in nutstore_roots:
+        if nr.is_dir():
+            _add("nutstore", "坚果云", nr, available=True, recommended=False, hint="免翻墙，适合不同 Apple ID 或跨 Mac / Windows 同步")
+            break
+
+    if sys.platform == "darwin":
+        cloud_storage = home / "Library/CloudStorage"
+        if cloud_storage.is_dir():
+            try:
+                for entry in sorted(cloud_storage.iterdir()):
+                    if not entry.is_dir():
+                        continue
+                    low = entry.name.lower()
+                    if low.startswith("onedrive"):
+                        _add("onedrive", "OneDrive", entry, available=True, recommended=False, hint="适合跨 Mac / Windows 或不同 Apple ID 同步")
+                    elif low.startswith("dropbox"):
+                        _add("dropbox", "Dropbox", entry, available=True, recommended=False, hint="跨平台自动同步目录")
+            except OSError:
+                pass
+        if (home / "OneDrive").is_dir():
+            _add("onedrive", "OneDrive", home / "OneDrive", available=True, recommended=False, hint="适合跨 Mac / Windows 或不同 Apple ID 同步")
+
+    return candidates
+
+
+def validate_sync_folder_path(home: Path, raw_path: str, cfg: dict[str, Any]) -> tuple[Path, str]:
+    cleaned = str(raw_path or "").strip()
+    if not cleaned:
+        raise ValueError("请填写本地同步文件夹路径。")
+    expanded = expand_path(cleaned, home)
+    try:
+        resolved = expanded.resolve()
+    except OSError:
+        resolved = expanded
+    home_resolved = home.resolve()
+
+    # Never write directly into the root of a cloud drive; use an AgentSync subfolder.
+    bare_cloud_names = {"com~apple~clouddocs", "iclouddrive", "onedrive", "nutstore files", "坚果云", "dropbox"}
+    if resolved.name.lower() in bare_cloud_names:
+        expanded = expanded / "AgentSync"
+        resolved = resolved / "AgentSync"
+
+    # Guard macOS iCloud Drive existence so we never create a dead un-synced local directory
+    icloud_root = home / "Library/Mobile Documents/com~apple~CloudDocs"
+    if "com~apple~clouddocs" in str(expanded).replace("\\", "/").lower() and not icloud_root.is_dir():
+        raise ValueError("未检测到已开启的 iCloud 云盘，请先在「系统设置 → iCloud → iCloud 云盘」中开启，或改用坚果云 / OneDrive 等本地同步目录。")
+
+    if resolved == resolved.parent or resolved == home_resolved:
+        raise ValueError("不能选择磁盘根目录或用户主目录本身，请选择单独的子文件夹（例如 .../AgentSync）。")
+
+    sync_dir_resolved = agent_sync_dir(home).resolve()
+    if resolved == sync_dir_resolved or resolved.is_relative_to(sync_dir_resolved):
+        raise ValueError("不能选择 ~/.agent-sync 内部目录作为跨电脑同步文件夹。")
+
+    forbidden_roots = [
+        Path("/System"),
+        Path("/usr"),
+        Path("/etc"),
+        Path("/Applications"),
+        home_resolved / ".ssh",
+        home_resolved / ".gnupg",
+    ]
+    for fb in forbidden_roots:
+        try:
+            fbr = fb.resolve()
+            if resolved == fbr or resolved.is_relative_to(fbr):
+                raise ValueError("不能选择系统目录或密钥目录作为同步文件夹。")
+        except OSError:
+            continue
+
+    for adapter in get_all_adapters(cfg):
+        for raw_dir in list(adapter.get("detect_dirs") or []) + list(adapter.get("skill_dirs") or []):
+            ad_dir = expand_path(raw_dir, home).resolve()
+            if resolved == ad_dir or resolved.is_relative_to(ad_dir) or ad_dir.is_relative_to(resolved):
+                raise ValueError(f"同步文件夹不能与 {adapter['name']} 的本地目录重叠，请选择独立的同步子目录。")
+
+    if expanded.exists():
+        if not expanded.is_dir():
+            raise ValueError("目标路径已存在但不是文件夹，请换一个目录。")
+    elif not expanded.parent.is_dir():
+        raise ValueError(f"上级目录不存在：{scrub_home_path(str(expanded.parent), home)}。请先确认网盘客户端已在本机建立同步目录。")
+
+    return expanded, infer_sync_folder_label(expanded)
 
 
 def get_all_adapters(cfg: dict[str, Any]) -> list[dict[str, Any]]:
@@ -696,6 +898,18 @@ def get_all_adapters(cfg: dict[str, Any]) -> list[dict[str, Any]]:
 # ---------------------------------------------------------------------------
 
 
+def folder_has_icloud_placeholders(root: Path) -> bool:
+    if not root.is_dir():
+        return False
+    try:
+        for path in root.rglob("*.icloud"):
+            if path.is_file():
+                return True
+    except OSError:
+        return False
+    return False
+
+
 def read_skill_dir_files(root: Path, max_files: int = 200) -> list[tuple[str, bytes]]:
     real_root = root.resolve()
     pairs: list[tuple[str, bytes]] = []
@@ -703,7 +917,11 @@ def read_skill_dir_files(root: Path, max_files: int = 200) -> list[tuple[str, by
         return pairs
     for path in sorted(real_root.rglob("*")):
         rel = path.relative_to(real_root)
-        if any(part in LOCAL_ONLY_PARTS for part in rel.parts) or path.suffix in (".pyc", ".pyo", ".bak"):
+        if (
+            any(part in LOCAL_ONLY_PARTS for part in rel.parts)
+            or path.suffix in (".pyc", ".pyo", ".bak", ".icloud")
+            or path.name.endswith(".tmp")
+        ):
             continue
         if path.is_file():
             try:
@@ -723,7 +941,11 @@ def skill_hash_and_mtime(root: Path) -> tuple[str, str | None]:
     if real_root.is_dir():
         for path in real_root.rglob("*"):
             rel = path.relative_to(real_root)
-            if any(part in LOCAL_ONLY_PARTS for part in rel.parts) or path.suffix in (".pyc", ".pyo", ".bak"):
+            if (
+                any(part in LOCAL_ONLY_PARTS for part in rel.parts)
+                or path.suffix in (".pyc", ".pyo", ".bak", ".icloud")
+                or path.name.endswith(".tmp")
+            ):
                 continue
             if path.is_file():
                 try:
@@ -2088,6 +2310,487 @@ def read_remote_ledger_devices(repo: Path, local_device_id: str, *, fetch: bool 
 
 
 # ---------------------------------------------------------------------------
+# Sync Folder Hub (iCloud Drive / OneDrive / Nutstore / Custom Synced Folder)
+# ---------------------------------------------------------------------------
+
+
+def _ensure_sync_folder_layout(folder: Path) -> None:
+    folder.mkdir(parents=True, exist_ok=True)
+    (folder / "skills").mkdir(parents=True, exist_ok=True)
+    (folder / "rules").mkdir(parents=True, exist_ok=True)
+    (folder / FOLDER_DEVICES_DIR).mkdir(parents=True, exist_ok=True)
+    (folder / FOLDER_DELETED_DIR).mkdir(parents=True, exist_ok=True)
+    (folder / FOLDER_TRASH_DIR).mkdir(parents=True, exist_ok=True)
+    readme = folder / "README.md"
+    if not readme.exists():
+        atomic_write(readme, FOLDER_README)
+    marker = folder / FOLDER_HUB_MARKER
+    if not marker.exists():
+        atomic_write(
+            marker,
+            json.dumps({"format": "agent-sync-folder-v1", "created_at": now_local_iso()}, ensure_ascii=False, indent=2) + "\n",
+        )
+
+
+def folder_skill_hashes(folder: Path) -> dict[str, dict[str, Any]]:
+    skills_root = folder / "skills"
+    if not skills_root.is_dir():
+        return {}
+    out: dict[str, dict[str, Any]] = {}
+    try:
+        entries = sorted(skills_root.iterdir())
+    except OSError:
+        return {}
+    for entry in entries:
+        if entry.name.startswith(".") or not entry.is_dir() or not valid_skill_name(entry.name):
+            continue
+        if not (entry / "SKILL.md").is_file():
+            continue
+        sha, mtime = skill_hash_and_mtime(entry)
+        out[entry.name] = {"sha": sha, "at": mtime}
+    return out
+
+
+def folder_rules_info(folder: Path) -> tuple[str | None, str | None, str]:
+    rpath = folder / "rules/AGENTS.global.md"
+    if not rpath.is_file():
+        return None, None, ""
+    try:
+        txt = rpath.read_text(encoding="utf-8", errors="replace")
+        mt = ts_to_iso(rpath.stat().st_mtime)
+    except OSError:
+        return None, None, ""
+    if not txt.strip():
+        return None, mt, ""
+    return sha256_text_short(txt, 12), mt, txt
+
+
+def folder_read_device_names(folder: Path) -> dict[str, dict[str, Any]]:
+    p = folder / FOLDER_DEVICE_NAMES_FILE
+    if not p.is_file():
+        return {}
+    try:
+        return parse_device_names_blob(p.read_bytes())
+    except OSError:
+        return {}
+
+
+def folder_reconcile_local_device_name(
+    home: Path,
+    folder: Path,
+    cfg: dict[str, Any],
+    *,
+    persist: bool = True,
+) -> bool:
+    overrides = folder_read_device_names(folder)
+    entry = overrides.get(str(cfg.get("device_id") or ""))
+    if not isinstance(entry, dict):
+        return False
+    remote_name = validate_device_display_name(entry.get("display_name"))
+    remote_ts = str(entry.get("updated_at") or "").strip()
+    if not remote_name or not remote_ts:
+        return False
+    local_ts = _iso_key(cfg.get("display_name_updated_at"))
+    ov_ts = _iso_key(remote_ts)
+    if ov_ts <= local_ts:
+        return False
+    changed = (
+        cfg.get("display_name") != remote_name
+        or cfg.get("use_computer_name") is not False
+        or cfg.get("display_name_updated_at") != remote_ts
+    )
+    if not changed:
+        return False
+    cfg["display_name"] = remote_name
+    cfg["use_computer_name"] = False
+    cfg["display_name_updated_at"] = remote_ts
+    if persist:
+        save_config(home, cfg)
+    return True
+
+
+def folder_read_remote_devices(folder: Path, local_device_id: str) -> list[dict[str, Any]]:
+    dev_dir = folder / FOLDER_DEVICES_DIR
+    if not dev_dir.is_dir():
+        return []
+    overrides = folder_read_device_names(folder)
+    remotes: list[dict[str, Any]] = []
+    try:
+        files = sorted(dev_dir.glob("*.json"))
+    except OSError:
+        return []
+    for p in files:
+        if p.name.startswith("."):
+            continue
+        try:
+            obj = json.loads(p.read_text(encoding="utf-8"))
+        except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+            continue
+        dev_id = (obj.get("device") or {}).get("id") if isinstance(obj, dict) else None
+        if dev_id and dev_id != local_device_id:
+            apply_device_name_override(obj, overrides)
+            remotes.append(obj)
+    return remotes
+
+
+def folder_removal_file(folder: Path, name: str) -> Path:
+    return folder / FOLDER_DELETED_DIR / f"{hashlib.sha256(name.encode()).hexdigest()}.json"
+
+
+def folder_removal_records(folder: Path) -> dict[str, dict[str, Any]]:
+    del_dir = folder / FOLDER_DELETED_DIR
+    if not del_dir.is_dir():
+        return {}
+    existing = set(folder_skill_hashes(folder).keys())
+    records: dict[str, dict[str, Any]] = {}
+    try:
+        files = sorted(del_dir.glob("*.json"))
+    except OSError:
+        return {}
+    for p in files:
+        try:
+            rec = json.loads(p.read_text(encoding="utf-8"))
+        except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+            continue
+        if not isinstance(rec, dict):
+            continue
+        name = rec.get("name")
+        if not valid_skill_name(name) or name in existing:
+            continue
+        if p.name != f"{hashlib.sha256(name.encode()).hexdigest()}.json":
+            continue
+        records[name] = rec
+    return records
+
+
+def folder_can_restore(folder: Path, record: dict[str, Any]) -> bool:
+    trash_id = str(record.get("trash_id") or "").strip()
+    if not trash_id or "/" in trash_id or "\\" in trash_id or ".." in trash_id:
+        return False
+    return (folder / FOLDER_TRASH_DIR / trash_id / "SKILL.md").is_file()
+
+
+def folder_item_revision(folder: Path, kind: str, item_id: str) -> str:
+    if kind == "skill":
+        sdir = folder / "skills" / item_id
+        if (sdir / "SKILL.md").is_file():
+            sha, _ = skill_hash_and_mtime(sdir)
+            return f"skill:{sha}"
+        rec = folder_removal_records(folder).get(item_id)
+        if rec:
+            return f"deleted:{rec.get('deleted_at') or ''}:{rec.get('trash_id') or ''}"
+        return "missing"
+    if kind == "rule":
+        rsha, _, _ = folder_rules_info(folder)
+        return f"rule:{rsha or 'missing'}"
+    if kind == "bundle":
+        skills = folder_skill_hashes(folder)
+        rsha, _, _ = folder_rules_info(folder)
+        h = hashlib.sha256(
+            json.dumps({"skills": {k: v["sha"] for k, v in sorted(skills.items())}, "rule": rsha}, sort_keys=True).encode("utf-8")
+        ).hexdigest()[:12]
+        return f"bundle:{h}"
+    return "unknown"
+
+
+def _copy_dir_clean(src: Path, dst: Path) -> None:
+    if dst.exists():
+        shutil.rmtree(dst)
+    dst.mkdir(parents=True, exist_ok=True)
+    for rel, raw in read_skill_dir_files(src):
+        out_p = dst / rel
+        out_p.parent.mkdir(parents=True, exist_ok=True)
+        out_p.write_bytes(raw)
+        orig = src.resolve() / rel
+        if orig.is_file() and os.access(orig, os.X_OK):
+            try:
+                os.chmod(out_p, 0o755)
+            except OSError:
+                pass
+
+
+def folder_publish_ledger(
+    home_path: Path,
+    folder: Path,
+    cfg: dict[str, Any],
+    *,
+    force: bool = False,
+    dry_run: bool = False,
+    binding: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    if not dry_run:
+        _ensure_sync_folder_layout(folder)
+    if not binding:
+        folder_reconcile_local_device_name(home_path, folder, cfg, persist=not dry_run)
+
+    raw_snap = collect_device_snapshot(home=home_path, cfg=cfg)
+    snap = sanitize_snapshot_for_ledger(raw_snap, home_path)
+    findings = run_secret_guard(snap, home_path)
+    if findings:
+        return {"ok": False, "error": f"隐私守卫拦截写入：{findings[0]['rule']} ({findings[0]['path']})"}
+
+    device_id = snap["device"]["id"]
+    if not re.fullmatch(r"[A-Za-z0-9_.-]+", device_id):
+        return {"ok": False, "error": "设备编号无效"}
+
+    def _compute_fp(snapshot_obj: dict[str, Any]) -> str:
+        fp_obj = json.loads(json.dumps(snapshot_obj))
+        fp_obj.pop("timestamps", None)
+        return hashlib.sha256(json.dumps(fp_obj, sort_keys=True, ensure_ascii=False).encode("utf-8")).hexdigest()[:16]
+
+    fp = _compute_fp(snap)
+    folder_key = f"folder:{folder.resolve()}"
+    state_file = agent_sync_dir(home_path) / "ledger_state.json"
+    prev_state: dict[str, Any] = {}
+    if state_file.is_file():
+        try:
+            prev_state = json.loads(state_file.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            prev_state = {}
+
+    dev_file = folder / FOLDER_DEVICES_DIR / f"{device_id}.json"
+    if (
+        not force
+        and not dry_run
+        and dev_file.is_file()
+        and prev_state.get("fingerprint") == fp
+        and prev_state.get("repo") == folder_key
+    ):
+        return {
+            "ok": True,
+            "mode": "folder",
+            "changed": False,
+            "pushed": False,
+            "device_id": device_id,
+            "display_name": snap["device"]["display_name"],
+            "synced_at": prev_state.get("last_sync_at"),
+        }
+
+    payload_text = json.dumps(snap, ensure_ascii=False, indent=2) + "\n"
+    if dry_run:
+        return {
+            "ok": True,
+            "mode": "folder",
+            "dry_run": True,
+            "device_id": device_id,
+            "bytes": len(payload_text.encode("utf-8")),
+            "secret_guard_passed": True,
+        }
+
+    local_name_ts = _iso_key(cfg.get("display_name_updated_at"))
+    names_map = folder_read_device_names(folder)
+    existing_entry = names_map.get(device_id)
+    if existing_entry:
+        ov_ts = _iso_key(existing_entry.get("updated_at"))
+        if ov_ts > local_name_ts and not binding:
+            cfg["display_name"] = existing_entry["display_name"]
+            cfg["use_computer_name"] = False
+            cfg["display_name_updated_at"] = existing_entry["updated_at"]
+            save_config(home_path, cfg)
+            snap["device"]["display_name"] = existing_entry["display_name"]
+            snap["device"]["short_label"] = existing_entry["display_name"]
+            snap["device"]["display_name_updated_at"] = existing_entry["updated_at"]
+            fp = _compute_fp(snap)
+            payload_text = json.dumps(snap, ensure_ascii=False, indent=2) + "\n"
+        elif local_name_ts > ov_ts:
+            local_name = snap["device"]["display_name"]
+            names_map[device_id] = {
+                "display_name": local_name,
+                "updated_at": str(cfg.get("display_name_updated_at") or next_name_timestamp(existing_entry.get("updated_at"))),
+                "updated_by": device_id,
+                "replaced_names": merge_replaced_names(existing_entry, None, local_name),
+            }
+            names_doc = {"schema_version": "1.0", "names": names_map}
+            atomic_write(folder / FOLDER_DEVICE_NAMES_FILE, json.dumps(names_doc, ensure_ascii=False, indent=2) + "\n")
+
+    try:
+        atomic_write(dev_file, payload_text)
+    except OSError as exc:
+        return {"ok": False, "error": f"写入同步文件夹失败：{exc}"}
+
+    now_s = now_local_iso()
+    atomic_write(
+        state_file,
+        json.dumps({"fingerprint": fp, "last_commit": "folder", "last_sync_at": now_s, "repo": folder_key}, indent=2) + "\n",
+    )
+    return {
+        "ok": True,
+        "mode": "folder",
+        "changed": True,
+        "pushed": True,
+        "device_id": device_id,
+        "display_name": snap["device"]["display_name"],
+        "synced_at": now_s,
+    }
+
+
+def folder_rename_peer_device(
+    home: Path,
+    folder: Path,
+    cfg: dict[str, Any],
+    target_device_id: str,
+    name: Any,
+) -> dict[str, Any]:
+    target_id = str(target_device_id or "").strip()
+    if not target_id or not re.fullmatch(r"[A-Za-z0-9_.-]+", target_id):
+        return {"ok": False, "error": "设备编号无效。", "status": int(HTTPStatus.BAD_REQUEST)}
+    clean_name = validate_device_display_name(name)
+    if not clean_name:
+        return {"ok": False, "error": "请填写 1 至 40 个可见字符。", "status": int(HTTPStatus.BAD_REQUEST)}
+    if run_secret_guard({"display_name": clean_name}, home):
+        return {"ok": False, "error": "设备名称包含敏感特征，请更换其他名称。", "status": int(HTTPStatus.BAD_REQUEST)}
+
+    dev_file = folder / FOLDER_DEVICES_DIR / f"{target_id}.json"
+    if not dev_file.is_file():
+        return {"ok": False, "error": "未在同步文件夹中找到该设备记录，请刷新后重试。", "status": int(HTTPStatus.NOT_FOUND)}
+    try:
+        dev_obj = json.loads(dev_file.read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+        return {"ok": False, "error": "该设备记录无法读取，请刷新后重试。", "status": int(HTTPStatus.NOT_FOUND)}
+    dev_meta = dev_obj.get("device") if isinstance(dev_obj, dict) else None
+    if not isinstance(dev_meta, dict) or str(dev_meta.get("id") or "").strip() != target_id:
+        return {"ok": False, "error": "未在同步文件夹中找到该设备记录，请刷新后重试。", "status": int(HTTPStatus.NOT_FOUND)}
+
+    names_map = folder_read_device_names(folder)
+    prev_entry = names_map.get(target_id)
+    prev_ts_candidates = [
+        str(prev_entry.get("updated_at") or "") if isinstance(prev_entry, dict) else "",
+        str(dev_meta.get("display_name_updated_at") or ""),
+    ]
+    prev_max_ts = max(prev_ts_candidates, key=_iso_key, default="")
+    updated_at = next_name_timestamp(prev_max_ts or None)
+    replaced_names = merge_replaced_names(prev_entry, dev_meta.get("display_name"), clean_name)
+
+    dev_meta["display_name"] = clean_name
+    dev_meta["short_label"] = clean_name
+    dev_meta["display_name_updated_at"] = updated_at
+    names_map[target_id] = {
+        "display_name": clean_name,
+        "updated_at": updated_at,
+        "updated_by": cfg["device_id"],
+        "replaced_names": replaced_names,
+    }
+    names_doc = {"schema_version": "1.0", "names": names_map}
+    for candidate in (dev_obj, names_doc):
+        findings = run_secret_guard(candidate, home)
+        if findings:
+            return {"ok": False, "error": f"隐私守卫拦截写入：{findings[0]['rule']}", "status": int(HTTPStatus.BAD_REQUEST)}
+    try:
+        atomic_write(dev_file, json.dumps(dev_obj, ensure_ascii=False, indent=2) + "\n")
+        atomic_write(folder / FOLDER_DEVICE_NAMES_FILE, json.dumps(names_doc, ensure_ascii=False, indent=2) + "\n")
+    except OSError as exc:
+        return {"ok": False, "error": f"写入同步文件夹失败：{exc}", "status": int(HTTPStatus.BAD_GATEWAY)}
+
+    return {
+        "ok": True,
+        "device_id": target_id,
+        "display_name": clean_name,
+        "is_local": False,
+        "synced": True,
+        "synced_at": updated_at,
+    }
+
+
+def bind_sync_folder(
+    home: Path,
+    folder_path: str | None = None,
+    *,
+    preset: str | None = None,
+    switch_sync: bool = False,
+) -> dict[str, Any]:
+    """Bind Agent Sync to a synced folder (e.g. iCloud Drive, OneDrive, Nutstore)."""
+    try:
+        cfg = load_config(home)
+        raw_target = str(folder_path or "").strip()
+        if not raw_target or raw_target.lower() in ("auto", "icloud", "onedrive", "nutstore") or preset:
+            want = (preset or raw_target or "auto").lower()
+            candidates = detect_sync_folder_candidates(home)
+            picked = None
+            if want == "auto":
+                picked = next((c for c in candidates if c["available"] and c["recommended"]), None) or next(
+                    (c for c in candidates if c["available"]), None
+                )
+            else:
+                picked = next((c for c in candidates if c["id"] == want), None)
+            if not picked:
+                return {"ok": False, "error": "未自动检测到可用的云盘同步目录，请手动填写本地同步文件夹路径。"}
+            if not picked["available"]:
+                return {"ok": False, "error": picked["hint"] or f"未检测到已开启的 {picked['label']}。"}
+            raw_target = picked["path"]
+
+        target, label = validate_sync_folder_path(home, raw_target, cfg)
+
+        old_mode = cfg.get("mode")
+        old_repo = cfg.get("github_repo")
+        old_repo_dir = expand_path(cfg["sync_repo_dir"], home).expanduser() if cfg.get("sync_repo_dir") else None
+        old_folder = expand_path(cfg["sync_folder_dir"], home).expanduser() if cfg.get("sync_folder_dir") else None
+        switching_from_github = old_mode == "github" and bool(old_repo)
+        switching_folder = old_mode == "folder" and old_folder is not None and old_folder.resolve() != target.resolve()
+        if (switching_from_github or switching_folder) and not switch_sync:
+            prev_desc = f"GitHub 仓库（{old_repo}）" if switching_from_github else f"同步文件夹（{scrub_home_path(str(old_folder), home)}）"
+            return {
+                "ok": False,
+                "needs_switch_confirm": True,
+                "error": f"本机当前已连接 {prev_desc}。如需切换到 {label}，请确认切换（切换会保留本机所有技能与规则）。",
+            }
+
+        if switching_from_github and old_repo_dir and old_repo_dir.exists():
+            bk = agent_sync_dir(home) / "backups" / f"{datetime.now().strftime('%Y%m%d-%H%M%S-%f')}-switch-to-folder-links"
+            _materialize_repo_skill_symlinks(home, cfg, old_repo_dir, bk)
+
+        _ensure_sync_folder_layout(target)
+        cfg.update(
+            mode="folder",
+            sync_folder_dir=str(target),
+            sync_folder_label=label,
+            github_repo=None,
+            sync_repo_dir=None,
+            verified_github=False,
+        )
+        ledger = folder_publish_ledger(home, target, cfg, force=True, binding=cfg)
+        if not ledger.get("ok"):
+            return {"ok": False, "error": ledger.get("error") or "无法写入同步文件夹状态。"}
+        save_config(home, cfg)
+        peers = folder_read_remote_devices(target, cfg["device_id"])
+        return {
+            "ok": True,
+            "mode": "folder",
+            "sync_folder_dir": scrub_home_path(str(target), home),
+            "sync_folder_label": label,
+            "device": cfg["display_name"],
+            "connected_peers": [d["device"]["display_name"] for d in peers],
+            "ledger": ledger,
+            "message": f"已开启 {label} 跨电脑同步" + (f"（已发现 {len(peers)} 台其他电脑）" if peers else ""),
+        }
+    except (ValueError, RuntimeError, OSError) as exc:
+        return {"ok": False, "error": str(exc)}
+
+
+def disconnect_sync(home: Path) -> dict[str, Any]:
+    """Safely return to Single-Machine Local Mode without deleting any user skills or rules."""
+    cfg = load_config(home)
+    if cfg.get("mode") == "github" and cfg.get("sync_repo_dir"):
+        old_repo_dir = expand_path(str(cfg["sync_repo_dir"]), home).expanduser()
+        if old_repo_dir.exists():
+            bk = agent_sync_dir(home) / "backups" / f"{datetime.now().strftime('%Y%m%d-%H%M%S-%f')}-disconnect-links"
+            _materialize_repo_skill_symlinks(home, cfg, old_repo_dir, bk)
+    cfg.update(
+        mode="local",
+        github_repo=None,
+        sync_repo_dir=None,
+        verified_github=False,
+        sync_folder_dir=None,
+        sync_folder_label=None,
+    )
+    save_config(home, cfg)
+    return {
+        "ok": True,
+        "mode": "local",
+        "message": "已断开跨电脑同步并切回单机模式，本机所有技能与规则均已完整保留。",
+    }
+
+
+# ---------------------------------------------------------------------------
 # Client Scanning & Unified Local/Multi-Device State Builder
 # ---------------------------------------------------------------------------
 
@@ -2204,29 +2907,37 @@ def collect_device_snapshot(
     home_path = (home or Path.home()).expanduser()
     config = cfg or load_config(home_path)
     repo = get_active_repo_dir(home_path, config, explicit_repo=repo_dir)
+    sync_folder = None if repo else get_active_sync_folder(home_path, config, explicit_repo=repo_dir)
     now_iso = now_local_iso()
     if repo:
         with _git_ref_snapshot(repo):
-            return _collect_device_snapshot_inner(home_path, config, repo, now_iso)
-    return _collect_device_snapshot_inner(home_path, config, None, now_iso)
+            return _collect_device_snapshot_inner(home_path, config, repo, None, now_iso)
+    return _collect_device_snapshot_inner(home_path, config, None, sync_folder, now_iso)
 
 
 def _collect_device_snapshot_inner(
     home_path: Path,
     config: dict[str, Any],
     repo: Path | None,
+    sync_folder: Path | None,
     now_iso: str,
 ) -> dict[str, Any]:
     is_github_mode = repo is not None
+    is_folder_mode = (not is_github_mode) and (sync_folder is not None)
     adapters = get_all_adapters(config)
     local_only_overrides = set(config.get("local_only_skills") or [])
     sync_allowed_overrides = set(config.get("sync_allowed_skills") or [])
 
-    # Repo info (GitHub mode only)
+    folder_label = get_sync_folder_label(config, sync_folder) if is_folder_mode else None
+    folder_skills_map = folder_skill_hashes(sync_folder) if sync_folder else {}
+
+    # Hub info (GitHub repo or Sync Folder)
     repo_info: dict[str, Any] = {
-        "enabled": is_github_mode,
-        "name": config.get("github_repo"),
-        "branch": "main",
+        "enabled": is_github_mode or is_folder_mode,
+        "kind": "github" if is_github_mode else ("folder" if is_folder_mode else "local"),
+        "name": config.get("github_repo") if is_github_mode else folder_label,
+        "path": scrub_home_path(str(sync_folder), home_path) if sync_folder else None,
+        "branch": "main" if is_github_mode else ("folder" if is_folder_mode else ""),
         "head_sha": "",
         "remote_sha": "",
         "head_committed_at": None,
@@ -2267,6 +2978,8 @@ def _collect_device_snapshot_inner(
         if orb:
             origin_rules_sha = sha256_text_short(orb.decode("utf-8", errors="replace"), 12)
             origin_rules_at = git_last_commit_iso(repo, "rules/AGENTS.global.md", ref="origin/main")
+    elif sync_folder:
+        origin_rules_sha, origin_rules_at, _ = folder_rules_info(sync_folder)
 
     # Detect installed clients & scan each client's skills
     installed_adapters: list[dict[str, Any]] = []
@@ -2352,10 +3065,20 @@ def _collect_device_snapshot_inner(
             cat, cat_label = classify_skill_category(name, desc)
             scope = "shared"
 
-        origin_sha = origin_skill_hash(repo, name, ref="origin/main") if (repo and scope != "local_only") else None
-        gh_at = git_last_commit_iso(repo, f"skills/{name}", ref="origin/main") if origin_sha else None
-        head_sha_skill = origin_skill_hash(repo, name, ref="HEAD") if (repo and scope != "local_only") else None
-        head_at = git_last_commit_iso(repo, f"skills/{name}", ref="HEAD") if head_sha_skill else None
+        origin_sha: str | None = None
+        gh_at: str | None = None
+        head_sha_skill: str | None = None
+        head_at: str | None = None
+        if repo and scope != "local_only":
+            origin_sha = origin_skill_hash(repo, name, ref="origin/main")
+            gh_at = git_last_commit_iso(repo, f"skills/{name}", ref="origin/main") if origin_sha else None
+            head_sha_skill = origin_skill_hash(repo, name, ref="HEAD")
+            head_at = git_last_commit_iso(repo, f"skills/{name}", ref="HEAD") if head_sha_skill else None
+        elif sync_folder and scope != "local_only":
+            f_entry = folder_skills_map.get(name)
+            if f_entry:
+                origin_sha = f_entry["sha"]
+                gh_at = f_entry["at"]
 
         github_synced = False
         eff_mtime = best_mtime or gh_at
@@ -2366,6 +3089,10 @@ def _collect_device_snapshot_inner(
             elif head_is_ancestor and head_sha_skill and best_sha == head_sha_skill:
                 github_synced = True
                 eff_mtime = head_at or best_mtime
+        elif is_folder_mode and scope != "local_only":
+            if origin_sha and best_sha == origin_sha:
+                github_synced = True
+                eff_mtime = gh_at or best_mtime
 
         # Per-client mount status against this machine's freshest version (or origin/main)
         target_sha = origin_sha if (github_synced and origin_sha) else best_sha
@@ -2412,7 +3139,7 @@ def _collect_device_snapshot_inner(
     # Global Rules evaluation across all installed clients
     canon_path, canon_text, canon_mtime = resolve_canonical_rules(home_path, config, adapters, repo)
     canon_sha = sha256_text_short(canon_text, 12) if canon_text.strip() else None
-    source_in_git = bool(is_github_mode and origin_rules_sha and canon_sha == origin_rules_sha)
+    source_in_git = bool((is_github_mode or is_folder_mode) and origin_rules_sha and canon_sha == origin_rules_sha)
 
     rule_targets_out: list[dict[str, Any]] = []
     client_rule_status: dict[str, str] = {}
@@ -2502,7 +3229,7 @@ def _collect_device_snapshot_inner(
         "automations": automations_out,
         "meta": {
             "orca_detected": orca_detected,
-            "mode": "github" if is_github_mode else "local",
+            "mode": "github" if is_github_mode else ("folder" if is_folder_mode else "local"),
         },
     }
 
@@ -2522,10 +3249,11 @@ def build_board_state(
     repo_dir: Path | None = None,
     fetch_remote: bool = False,
 ) -> dict[str, Any]:
-    """Build complete board state for both Single-Machine Local Mode and Multi-Device GitHub Mode."""
+    """Build complete board state for Local Mode, Sync Folder Mode, and Multi-Device GitHub Mode."""
     home_path = (home or Path.home()).expanduser()
     cfg = load_config(home_path)
     repo = get_active_repo_dir(home_path, cfg, explicit_repo=repo_dir)
+    sync_folder = None if repo else get_active_sync_folder(home_path, cfg, explicit_repo=repo_dir)
     refresh_error = None
     if repo and fetch_remote:
         refreshed = _run_network_cmd(["git", "fetch", "--no-tags", "origin",
@@ -2534,20 +3262,27 @@ def build_board_state(
                                      cwd=repo, timeout=12.0, max_attempts=1)
         if refreshed.returncode:
             refresh_error = "暂时无法更新 GitHub 数据，显示上次记录。"
+    elif cfg.get("mode") == "folder" and not sync_folder:
+        refresh_error = f"暂未访问到同步文件夹（{scrub_home_path(str(cfg.get('sync_folder_dir') or ''), home_path)}），请检查云盘目录是否存在。"
     with _git_ref_snapshot(repo):
-        return _build_board_state_inner(home_path, cfg, repo, refresh_error)
+        return _build_board_state_inner(home_path, cfg, repo, sync_folder, refresh_error)
 
 
 def _build_board_state_inner(
     home_path: Path,
     cfg: dict[str, Any],
     repo: Path | None,
+    sync_folder: Path | None,
     refresh_error: str | None,
 ) -> dict[str, Any]:
     if repo:
         reconcile_local_device_name(home_path, repo, cfg)
+    elif sync_folder:
+        folder_reconcile_local_device_name(home_path, sync_folder, cfg)
     local_dev = collect_device_snapshot(home=home_path, repo_dir=repo, cfg=cfg)
     is_github_mode = repo is not None
+    is_folder_mode = (not is_github_mode) and (sync_folder is not None)
+    folder_label = get_sync_folder_label(cfg, sync_folder) if is_folder_mode else None
 
     remote_devs: list[dict[str, Any]] = []
     if repo:
@@ -2561,11 +3296,13 @@ def _build_board_state_inner(
                     "in_git_repo": bool(r_rules.get("source_in_git_repo")),
                 }
             remote_devs.append(r)
+    elif sync_folder:
+        remote_devs.extend(folder_read_remote_devices(sync_folder, local_dev["device"]["id"]))
 
     all_devices = [local_dev, *remote_devs]
-    cross_device_enabled = is_github_mode or len(all_devices) > 1
+    cross_device_enabled = is_github_mode or is_folder_mode or len(all_devices) > 1
 
-    # Rules baseline across devices + origin/main
+    # Rules baseline across devices + active hub (origin/main or sync folder)
     origin_rules_sha = None
     origin_rules_at = None
     if repo:
@@ -2573,6 +3310,8 @@ def _build_board_state_inner(
         if orb:
             origin_rules_sha = sha256_text_short(orb.decode("utf-8", errors="replace"), 12)
             origin_rules_at = git_last_commit_iso(repo, "rules/AGENTS.global.md", ref="origin/main")
+    elif sync_folder:
+        origin_rules_sha, origin_rules_at, _ = folder_rules_info(sync_folder)
 
     rules_versions = [
         {
@@ -2586,7 +3325,7 @@ def _build_board_state_inner(
     ]
     r_canon_sha = origin_rules_sha
     r_canon_at = origin_rules_at
-    r_canon_source = "origin/main" if origin_rules_sha else "local_device"
+    r_canon_source = ("origin/main" if is_github_mode else "sync_folder") if origin_rules_sha else "local_device"
     if r_canon_sha:
         for rv in rules_versions:
             if rv["sha_short"] and rv["sha_short"] != r_canon_sha and not rv["in_git_repo"] and _iso_key(rv["mtime"]) > _iso_key(r_canon_at):
@@ -2598,7 +3337,7 @@ def _build_board_state_inner(
         r_canon_sha = latest_rv.get("sha_short")
         r_canon_at = latest_rv.get("mtime")
 
-    # Unified skills matrix across origin/main + all devices
+    # Unified skills matrix across active hub + all devices
     origin_skills: dict[str, dict[str, Any]] = {}
     if repo:
         for sname, osha in _origin_skill_hashes_for_ref(repo, "origin/main").items():
@@ -2606,27 +3345,30 @@ def _build_board_state_inner(
                 "sha": osha,
                 "at": git_last_commit_iso(repo, f"skills/{sname}", ref="origin/main"),
             }
+    elif sync_folder:
+        origin_skills = folder_skill_hashes(sync_folder)
 
     skill_names: set[str] = set(origin_skills.keys())
     for d in all_devices:
         for s in d.get("skills") or []:
             skill_names.add(s["name"])
 
-    removed = removal_records(repo) if repo else {}
+    removed = removal_records(repo) if repo else (folder_removal_records(sync_folder) if sync_folder else {})
     pending_removed: dict[str, dict[str, Any]] = {}
     history = []
     for name, entry in removed.items():
         local = next((item for item in local_dev.get("skills", []) if item["name"] == name), None)
         if (local and local.get("scope") == "local_only") or name in cfg.get("local_only_skills", []):
             continue
-        is_pending = bool(local and repo and is_deletion_newer_than_local(repo, name, entry, local))
+        is_pending = bool(local and (repo or sync_folder) and is_deletion_newer_than_local(repo, name, entry, local))
         if is_pending:
             pending_removed[name] = entry
         if not local:
             skill_names.discard(name)
+        recoverable = can_restore(repo, entry) if repo else (folder_can_restore(sync_folder, entry) if sync_folder else False)
         if entry.get("source") != "git_history" or is_pending:
             history.append({"name": name, "deleted_at": entry.get("deleted_at"), "pending": is_pending,
-                            "recoverable": can_restore(repo, entry), "device_id": entry.get("device_id")})
+                            "recoverable": recoverable, "device_id": entry.get("device_id")})
     history.sort(key=lambda rec: _iso_key(rec.get("deleted_at")), reverse=True)
 
     unified_skills: list[dict[str, Any]] = []
@@ -2739,14 +3481,28 @@ def _build_board_state_inner(
         )
 
     board_origin = cfg.get("board_origin") or DEFAULT_BOARD_ORIGIN
+    sync_backend = "github" if is_github_mode else ("folder" if is_folder_mode else "local")
+    sync_hub_label = "GitHub 私有库" if is_github_mode else (folder_label if is_folder_mode else None)
     return {
         "generated_at": now_local_iso(),
         "runtime_mode": "local_helper",
         "refresh_error": refresh_error,
         "deleted_skills": history,
-        "data_source": "github_live" if is_github_mode else "local_live",
+        "data_source": "github_live" if is_github_mode else ("folder_live" if is_folder_mode else "local_live"),
+        "sync_backend": sync_backend,
+        "sync_hub_label": sync_hub_label,
         "cross_device_enabled": cross_device_enabled,
         "github_enabled": is_github_mode,
+        "folder_enabled": is_folder_mode,
+        "sync_folder": (
+            {
+                "path": scrub_home_path(str(sync_folder), home_path),
+                "label": folder_label,
+                "exists": True,
+            }
+            if is_folder_mode and sync_folder
+            else None
+        ),
         "board_origin": board_origin,
         "repo": local_dev["repo"],
         "local_device": local_dev,
@@ -2763,26 +3519,33 @@ def _build_board_state_inner(
             "rules_versions": rules_versions,
             "unified_skills": unified_skills,
         },
-        "prompts": build_user_prompts(board_origin=board_origin, github_repo=local_dev["repo"].get("name")),
+        "prompts": build_user_prompts(
+            board_origin=board_origin,
+            github_repo=local_dev["repo"].get("name") if is_github_mode else None,
+        ),
     }
 
 
 def setup_review(home: Path) -> dict[str, Any]:
-    """Local inventory for the installing agent. Read the last fetched Git tree, never publish."""
+    """Local inventory for the installing agent. Read the active hub without publishing."""
     if not config_path(home).is_file():
         return {"ok": False, "error": "请先完成安装。"}
     cfg = load_config(home)
     repo = get_active_repo_dir(home, cfg)
+    sync_folder = None if repo else get_active_sync_folder(home, cfg)
     if cfg.get("mode") == "github" and not repo:
         return {"ok": False, "error": "同步仓库不可用，请先检查连接。"}
+    if cfg.get("mode") == "folder" and not sync_folder:
+        return {"ok": False, "error": "同步文件夹不可用，请检查云盘目录是否存在。"}
     if repo and run_cmd(["git", "rev-parse", "--verify", "origin/main"], cwd=repo).returncode:
         return {"ok": False, "error": "尚未读取到仓库版本，请先检查连接。"}
+    hub = repo or sync_folder
     board = build_board_state(home=home, fetch_remote=False)
     device = board["local_device"]
     diff = board["cross_device_diff"]
     clients = {c["id"]: c["name"] for c in device["clients"]}
     adapters = get_all_adapters(cfg)
-    # A cloned store can already hold files even when no client uses them.
+    # A cloned store or sync folder can already hold files even when no client uses them.
     # A peer's ledger can also list a skill with no available files at all.
     skills = []
     protected = 0
@@ -2812,13 +3575,13 @@ def setup_review(home: Path) -> dict[str, Any]:
             row["status"] = "available_to_pull"
         elif missing:
             row["status"] = "missing"
-        elif not published and repo:
+        elif not published and hub:
             row["status"] = "not_uploaded"
         else:
             continue
         if peer_only and versions:
             row["peer_status"] = "not_shared"
-        elif repo and versions and not published and not local.get("local_conflict"):
+        elif hub and versions and not published and not local.get("local_conflict"):
             row["can_offer_upload"] = True
         skills.append(row)
 
@@ -2843,11 +3606,11 @@ def setup_review(home: Path) -> dict[str, Any]:
         rule_result["status"] = "missing"
     if missing and (source.get("sha256_short") or remote_sha):
         rule_result["missing_in"] = missing
-    if repo and source.get("sha256_short") and not remote_sha and not mismatched:
+    if hub and source.get("sha256_short") and not remote_sha and not mismatched:
         rule_result["can_offer_upload"] = True
     return {"ok": True, "tools": list(clients.values()), "skills": skills, "rules": rule_result,
-            "protected_count": protected, "repository": scrub_home_path(str(repo), home) if repo else None,
-            "repository_ref": "origin/main" if repo else None}
+            "protected_count": protected, "repository": scrub_home_path(str(hub), home) if hub else None,
+            "repository_ref": "origin/main" if repo else ("sync_folder" if sync_folder else None)}
 
 
 def build_user_prompts(*, board_origin: str = DEFAULT_BOARD_ORIGIN, github_repo: str | None = None) -> dict[str, str]:
@@ -2914,10 +3677,23 @@ def get_item_detail(kind: str, item_id: str, *, home: Path | None = None, repo_d
     home_path = (home or Path.home()).expanduser()
     cfg = load_config(home_path)
     repo = get_active_repo_dir(home_path, cfg, explicit_repo=repo_dir)
+    sync_folder = None if repo else get_active_sync_folder(home_path, cfg, explicit_repo=repo_dir)
     adapters = get_all_adapters(cfg)
 
     if kind == "rule" and item_id == "global-rules":
         cpath, ctext, cmtime = resolve_canonical_rules(home_path, cfg, adapters, repo)
+        if not ctext and sync_folder:
+            _, f_mt, f_txt = folder_rules_info(sync_folder)
+            if f_txt:
+                flabel = get_sync_folder_label(cfg, sync_folder)
+                return {
+                    "title": "全局协作规则",
+                    "subtitle": f"来自 {flabel}（本机尚未配置，可一键同步到本机）",
+                    "updated_at": f_mt,
+                    "markdown": f_txt,
+                    "files": [scrub_home_path(str(sync_folder / "rules/AGENTS.global.md"), home_path)],
+                    "file_count": 1,
+                }
         if not ctext:
             return {
                 "title": "全局协作规则",
@@ -2949,7 +3725,7 @@ def get_item_detail(kind: str, item_id: str, *, home: Path | None = None, repo_d
                 local_only_overrides=set(cfg.get("local_only_skills") or []),
                 sync_allowed_overrides=set(cfg.get("sync_allowed_skills") or []),
             )
-            locations = collect_skill_locations(home_path, cfg, adapters, repo, item_id)
+            locations = collect_skill_locations(home_path, cfg, adapters, repo, item_id, sync_folder=sync_folder)
             return {
                 "title": item_id,
                 "subtitle": extract_skill_description(sdir),
@@ -2974,6 +3750,33 @@ def get_item_detail(kind: str, item_id: str, *, home: Path | None = None, repo_d
                     "markdown": md,
                     "files": [rel for rel, _, _ in blobs[:40]],
                     "file_count": len(blobs),
+                    "scope": "shared",
+                    "sensitivity": {"local_only": False, "auto_detected": False, "reasons": [], "reason_summary": ""},
+                }
+        # Check sync folder if skill exists only in shared folder
+        if sync_folder and valid_skill_name(item_id):
+            f_skill = sync_folder / "skills" / item_id
+            if (f_skill / "SKILL.md").is_file():
+                flabel = get_sync_folder_label(cfg, sync_folder)
+                md = (f_skill / "SKILL.md").read_text(encoding="utf-8", errors="replace")
+                files = [rel for rel, _ in read_skill_dir_files(f_skill)]
+                _, mtime = skill_hash_and_mtime(f_skill)
+                return {
+                    "title": item_id,
+                    "subtitle": f"来自 {flabel}（本机尚未安装）",
+                    "updated_at": mtime,
+                    "markdown": scrub_home_path(md, home_path),
+                    "files": files[:40],
+                    "file_count": len(files),
+                    "locations": [
+                        {
+                            "client_id": "folder",
+                            "client_name": flabel,
+                            "path": scrub_home_path(str(f_skill), home_path),
+                            "is_symlink": False,
+                            "target": None,
+                        }
+                    ],
                     "scope": "shared",
                     "sensitivity": {"local_only": False, "auto_detected": False, "reasons": [], "reason_summary": ""},
                 }
@@ -3009,8 +3812,10 @@ def collect_skill_locations(
     adapters: list[dict[str, Any]],
     repo: Path | None,
     name: str,
+    *,
+    sync_folder: Path | None = None,
 ) -> list[dict[str, Any]]:
-    """List sanitized on-disk locations where a skill is installed or stored on this Mac."""
+    """List sanitized on-disk locations where a skill is installed or stored on this computer."""
     locations: list[dict[str, Any]] = []
     seen: set[str] = set()
     for adapter in adapters:
@@ -3044,12 +3849,27 @@ def collect_skill_locations(
             locations.append(
                 {
                     "client_id": "github" if repo else "store",
-                    "client_name": "同步仓库目录" if repo else "共享目录",
+                    "client_name": "同步仓库目录" if repo else "本机共享目录",
                     "path": store_display,
                     "is_symlink": store_skill.is_symlink(),
                     "target": scrub_home_path(str(store_skill.resolve()), home) if store_skill.is_symlink() else None,
                 }
             )
+    if sync_folder and valid_skill_name(name):
+        f_skill = sync_folder / "skills" / name
+        if (f_skill / "SKILL.md").is_file():
+            f_display = scrub_home_path(str(f_skill), home)
+            if f_display not in seen:
+                seen.add(f_display)
+                locations.append(
+                    {
+                        "client_id": "folder",
+                        "client_name": get_sync_folder_label(cfg, sync_folder),
+                        "path": f_display,
+                        "is_symlink": False,
+                        "target": None,
+                    }
+                )
     return locations
 
 
@@ -3352,7 +4172,7 @@ def removal_records(repo: Path, ref: str = "origin/main") -> dict[str, dict]:
 
 
 def is_deletion_newer_than_local(
-    repo: Path,
+    repo: Path | None,
     name: str,
     record: dict[str, Any],
     local_s: dict[str, Any] | None,
@@ -3361,8 +4181,9 @@ def is_deletion_newer_than_local(
     if not local_s:
         return False
     local_sha = local_s.get("content_sha_short")
-    prev_commit = record.get("previous")
-    prev_sha = origin_skill_hash(repo, name, prev_commit) if prev_commit else None
+    prev_sha = record.get("previous_sha")
+    if not prev_sha and repo and record.get("previous"):
+        prev_sha = origin_skill_hash(repo, name, record["previous"])
     if local_sha and prev_sha and local_sha == prev_sha:
         return True
     if local_s.get("github_synced"):
@@ -3599,6 +4420,171 @@ def apply_removal(home: Path, repo: Path, cfg: dict, plan: dict, backup: Path) -
 
 
 
+def folder_removal_targets(home: Path, folder: Path, cfg: dict[str, Any], name: str) -> list[Path]:
+    if not valid_skill_name(name):
+        raise RuntimeError("技能名称无效。")
+    store_root = get_store_dir(home, cfg) / "skills"
+    folder_resolved = folder.resolve()
+    paths: list[Path] = []
+    for adapter in get_all_adapters(cfg):
+        for directory in discover_client_skill_dirs(home, adapter):
+            if not directory.is_dir():
+                continue
+            found = scan_skills_in_dir(directory, nested=bool(adapter.get("nested_skills"))).get(name)
+            candidate = found or directory / name
+            if not os.path.lexists(candidate):
+                continue
+            path = candidate.parent.resolve() / name
+            if path == store_root.resolve() / name:
+                continue
+            if not path.parent.is_relative_to(home.resolve()) or path.parent.is_relative_to(folder_resolved):
+                raise RuntimeError("工具目录位于本机用户目录以外或与同步文件夹重叠，请先检查。")
+            if path not in paths:
+                paths.append(path)
+    if os.path.lexists(store_root / name):
+        paths.append(store_root / name)
+    return paths
+
+
+def folder_removal_plan(home: Path, folder: Path, cfg: dict[str, Any], name: str, action: str) -> dict[str, Any]:
+    if not valid_skill_name(name) or name in cfg.get("local_only_skills", []):
+        raise RuntimeError("仅本机技能不参与跨电脑删除。")
+    flabel = get_sync_folder_label(cfg, folder)
+    rev = folder_item_revision(folder, "skill", name)
+    record = folder_removal_records(folder).get(name)
+    targets = folder_removal_targets(home, folder, cfg, name)
+    hub_skill = folder / "skills" / name
+
+    if action == "delete":
+        if record or not targets or not (hub_skill / "SKILL.md").is_file():
+            raise RuntimeError(f"请先刷新。仅支持删除已经同步到 {flabel} 的本机技能。")
+        title, label = "删除技能", f"删除并同步到 {flabel}"
+        summary = f"移除这台电脑和 {flabel} 中的技能（会在回收区保留备份）。其他电脑只收到提示，需手动确认删除。"
+    elif not record:
+        raise RuntimeError("删除记录已变化，请刷新看板。")
+    elif action == "accept_delete":
+        if not targets:
+            raise RuntimeError("这台电脑已移除此技能。")
+        title, label = "同步删除", "确认从本机删除"
+        summary = f"{flabel} 中已删除此技能。本次仅移除这台电脑上的副本。"
+    else:
+        if any(os.path.lexists(t) and t.exists() for t in targets):
+            raise RuntimeError("本机仍有同名文件，已保留原文件。")
+        if not folder_can_restore(folder, record):
+            raise RuntimeError(f"{flabel} 中的回收备份已不可用，无法恢复。")
+        title, label = "恢复技能", "确认恢复"
+        summary = f"从 {flabel} 回收备份恢复到删除前的版本，并在本机重新启用。其他电脑不会自动改动。"
+
+    if action != "restore":
+        allowed_hashes: set[str] = set()
+        if action == "delete" and (hub_skill / "SKILL.md").is_file():
+            allowed_hashes.add(skill_hash_and_mtime(hub_skill)[0])
+        elif record and record.get("previous_sha"):
+            allowed_hashes.add(str(record["previous_sha"]))
+        store_skill = get_store_dir(home, cfg) / "skills" / name
+        for path in targets:
+            if path.is_symlink() and not path.exists() and path.resolve() == store_skill.resolve():
+                continue
+            if not allowed_hashes or not path.is_dir() or skill_hash_and_mtime(path)[0] not in allowed_hashes:
+                raise RuntimeError("本机有不同版本或未同步的改动，已保留。请先核对文件。")
+            if classify_skill_sensitivity(
+                name,
+                path,
+                local_only_overrides=set(cfg.get("local_only_skills", [])),
+                sync_allowed_overrides=set(cfg.get("sync_allowed_skills", [])),
+            )["local_only"]:
+                raise RuntimeError("仅本机技能不参与跨电脑删除。")
+
+    return {
+        "action": action,
+        "kind": "skill",
+        "id": name,
+        "revision": rev,
+        "read_only_plan": False,
+        "title": f"{title}「{name}」",
+        "target": "仅这台电脑" if action == "accept_delete" else flabel,
+        "action_label": label,
+        "summary": summary,
+        "files": [scrub_home_path(scrub_home_path(str(t), home.resolve()), home) for t in targets],
+        "steps": (
+            ["本机文件会移至备份目录。", f"只要 {flabel} 仍保留回收备份，就能在「已删除」中恢复。"]
+            if action != "restore"
+            else ["恢复完整技能目录，保留其他文件的当前版本。"]
+        ),
+    }
+
+
+def folder_apply_removal(home: Path, folder: Path, cfg: dict[str, Any], plan: dict[str, Any], backup: Path) -> dict[str, Any]:
+    name, action = plan["id"], plan["action"]
+    flabel = get_sync_folder_label(cfg, folder)
+    hub_skill = folder / "skills" / name
+    rec_file = folder_removal_file(folder, name)
+    moved: list[tuple[Path, Path]] = []
+    try:
+        if action == "restore":
+            record = folder_removal_records(folder).get(name)
+            if not record or not folder_can_restore(folder, record):
+                raise RuntimeError("回收备份已不可用。")
+            trash_src = folder / FOLDER_TRASH_DIR / str(record["trash_id"])
+            _copy_dir_clean(trash_src, hub_skill)
+            rec_file.unlink(missing_ok=True)
+            store_skill = get_store_dir(home, cfg) / "skills" / name
+            copy_skill_to_store(hub_skill, store_skill, backup)
+            adapters = get_all_adapters(cfg)
+            linked = align_skill_symlinks_local(home, adapters, store_skill, name, backup)
+            ledger = folder_publish_ledger(home, folder, cfg, force=True)
+            return {
+                "ok": True,
+                "action": action,
+                "kind": "skill",
+                "id": name,
+                "linked_apps": linked,
+                "ledger": ledger,
+                "message": f"技能已恢复到 {flabel} 和本机。",
+            }
+
+        targets = folder_removal_targets(home, folder, cfg, name)
+        if [scrub_home_path(scrub_home_path(str(t), home.resolve()), home) for t in targets] != plan["files"]:
+            raise RuntimeError("本机技能位置已变化，请刷新。")
+        for i, src in enumerate(targets):
+            dest = backup / str(i) / name
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            src.rename(dest)
+            moved.append((src, dest))
+        if action == "delete":
+            if not (hub_skill / "SKILL.md").is_file():
+                raise RuntimeError(f"{flabel} 中的技能已经变化，请刷新后重试。")
+            prev_sha, _ = skill_hash_and_mtime(hub_skill)
+            trash_id = f"{datetime.now().strftime('%Y%m%d-%H%M%S')}-{secrets.token_hex(4)}-{slugify_id(name, 'skill')}"
+            trash_dst = folder / FOLDER_TRASH_DIR / trash_id
+            _copy_dir_clean(hub_skill, trash_dst)
+            shutil.rmtree(hub_skill)
+            record = {
+                "name": name,
+                "deleted_at": now_local_iso(),
+                "device_id": cfg["device_id"],
+                "previous_sha": prev_sha,
+                "trash_id": trash_id,
+                "source": "folder",
+            }
+            atomic_write(rec_file, json.dumps(record, ensure_ascii=False, indent=2) + "\n")
+    except (RuntimeError, OSError, ValueError) as exc:
+        for src, dest in reversed(moved):
+            if not os.path.lexists(src):
+                dest.rename(src)
+        return {"ok": False, "status": HTTPStatus.CONFLICT, "error": str(exc)}
+
+    ledger = folder_publish_ledger(home, folder, cfg, force=True)
+    return {
+        "ok": True,
+        "action": action,
+        "kind": "skill",
+        "id": name,
+        "ledger": ledger,
+        "message": "已从本机删除" if action == "accept_delete" else f"本机和 {flabel} 已删除，其他电脑待确认。",
+    }
+
+
 def preview_action_plan(
     *,
     home: Path,
@@ -3612,17 +4598,25 @@ def preview_action_plan(
     cfg = load_config(home)
     adapters = get_all_adapters(cfg)
     store_dir = get_store_dir(home, cfg)
+    sync_folder = None if repo else get_active_sync_folder(home, cfg)
 
     if kind == "skill" and not valid_skill_name(item_id):
         return None
     if action in REMOVAL_ACTIONS:
-        if not repo or kind != "skill":
+        if kind != "skill":
             return None
-        try:
-            _checked(["git", "fetch", "--no-tags", "origin", "main"], "无法连接 GitHub，请稍后重试。", repo, retry_network=True)
-            return removal_plan(home, repo, cfg, item_id, action)
-        except (OSError, RuntimeError, ValueError) as exc:
-            return {"read_only_plan": True, "title": "无法处理这项技能", "summary": str(exc), "target": item_id}
+        if repo:
+            try:
+                _checked(["git", "fetch", "--no-tags", "origin", "main"], "无法连接 GitHub，请稍后重试。", repo, retry_network=True)
+                return removal_plan(home, repo, cfg, item_id, action)
+            except (OSError, RuntimeError, ValueError) as exc:
+                return {"read_only_plan": True, "title": "无法处理这项技能", "summary": str(exc), "target": item_id}
+        if sync_folder:
+            try:
+                return folder_removal_plan(home, sync_folder, cfg, item_id, action)
+            except (OSError, RuntimeError, ValueError) as exc:
+                return {"read_only_plan": True, "title": "无法处理这项技能", "summary": str(exc), "target": item_id}
+        return None
 
     if action in ("align_local", "push", "pull") and kind in ("rule", "skill"):
         review = review_local_conflicts(home, cfg, adapters, repo, kind, item_id)
@@ -3712,16 +4706,215 @@ def preview_action_plan(
             }
         return None
 
-    # 2. Cross-device GitHub pull / push
+    # 2. Cross-device Sync Folder pull / push
+    if not repo and sync_folder:
+        flabel = get_sync_folder_label(cfg, sync_folder)
+        deleted = folder_removal_records(sync_folder)
+        if kind == "skill" and item_id in deleted:
+            return {
+                "read_only_plan": True,
+                "title": "技能已删除",
+                "summary": f"{flabel} 中已删除此技能。请在技能行或「已删除」中确认同步删除或恢复，避免意外重新写入。",
+                "target": item_id,
+            }
+        rev = folder_item_revision(sync_folder, kind, item_id)
+        if action == "pull":
+            if kind == "skill":
+                hub_skill = sync_folder / "skills" / item_id
+                if folder_has_icloud_placeholders(hub_skill):
+                    return {
+                        "read_only_plan": True,
+                        "title": "云盘文件仍在下载",
+                        "summary": f"{flabel} 中「{item_id}」仍有未下载到本地的占位文件，请稍候几秒待云盘同步完成后重试。",
+                        "target": flabel,
+                    }
+                if not (hub_skill / "SKILL.md").is_file():
+                    return None
+                file_pairs = read_skill_dir_files(hub_skill)
+                return {
+                    "action": "pull",
+                    "kind": "skill",
+                    "id": item_id,
+                    "revision": rev,
+                    "title": f"从 {flabel} 同步 Skill「{item_id}」到本机",
+                    "target": f"{flabel} → 本机已安装 AI 工具",
+                    "action_label": "确认同步到本机",
+                    "summary": f"读取 {flabel} 最新版本的 {len(file_pairs)} 个文件，先备份本机旧版，再对齐到本机所有已安装 AI 工具。",
+                    "files": [f"skills/{item_id}/{rel}" for rel, _ in file_pairs[:30]],
+                    "steps": [
+                        "自动备份本机现有旧版本到 ~/.agent-sync/backups/",
+                        f"复制到本机共享目录并对齐到本机已安装 AI 工具",
+                        f"更新 {flabel} 中的设备状态并刷新看板",
+                    ],
+                    "read_only_plan": False,
+                }
+            if kind == "rule" and item_id == "global-rules":
+                _, _, remote_text = folder_rules_info(sync_folder)
+                if not remote_text:
+                    return None
+                _, local_text, _ = resolve_canonical_rules(home, cfg, adapters, None)
+                return {
+                    "action": "pull",
+                    "kind": "rule",
+                    "id": "global-rules",
+                    "revision": rev,
+                    "title": f"从 {flabel} 同步最新「全局协作规则」",
+                    "target": f"{flabel} → 本机所有 AI 工具",
+                    "action_label": "确认同步到本机",
+                    "summary": f"读取 {flabel} 中的全局规则并无损对齐到本机所有已安装 AI 工具，保留各工具独有内容。",
+                    "files": ["rules/AGENTS.global.md"],
+                    "diff_preview": build_short_diff(local_text, remote_text, "rules/AGENTS.global.md", max_lines=32),
+                    "steps": [
+                        "自动备份本机原有规则文件",
+                        "写入最新全局规则并无损对齐到本机已安装 AI 工具",
+                        f"更新 {flabel} 中的设备状态并刷新看板",
+                    ],
+                    "read_only_plan": False,
+                }
+            return None
+
+        if action == "push":
+            if kind == "skill":
+                src = find_best_local_skill_dir(home, cfg, adapters, None, item_id)
+                if not src:
+                    return None
+                if len(read_skill_dir_files(src, max_files=201)) > 200:
+                    return {"read_only_plan": True, "summary": "技能文件超过 200 个，已停止写入，避免遗漏文件。", "title": "文件过多"}
+                sens = classify_skill_sensitivity(
+                    item_id,
+                    src,
+                    local_only_overrides=set(cfg.get("local_only_skills") or []),
+                    sync_allowed_overrides=set(cfg.get("sync_allowed_skills") or []),
+                )
+                if sens["local_only"]:
+                    return {
+                        "action": "push",
+                        "kind": "skill",
+                        "id": item_id,
+                        "title": f"已保护：Skill「{item_id}」仅本机保留",
+                        "target": f"默认禁止写入 {flabel}",
+                        "action_label": "已拦截",
+                        "summary": f"自动隐私保护已拦截写入（原因：{sens['reason_summary']}）。若确认无敏感内容，可在技能详情中切换为允许同步。",
+                        "files": [f"skills/{item_id}/"],
+                        "steps": ["该技能仍可在本机不同 AI 工具之间安全对齐，不会写入云盘同步目录"],
+                        "read_only_plan": True,
+                    }
+                file_pairs = read_skill_dir_files(src)
+                secret_hits = scan_content_for_secrets(file_pairs)
+                if secret_hits:
+                    return {
+                        "action": "push",
+                        "kind": "skill",
+                        "id": item_id,
+                        "title": f"隐私守卫拦截写入「{item_id}」",
+                        "target": "安全拦截",
+                        "action_label": "已拦截",
+                        "summary": f"检测到疑似敏感信息或绝对本机路径：{secret_hits[0]}",
+                        "files": [f"skills/{item_id}/{rel}" for rel, _ in file_pairs[:15]],
+                        "steps": ["请脱敏后重试"],
+                        "read_only_plan": True,
+                    }
+                hub_md_path = sync_folder / "skills" / item_id / "SKILL.md"
+                remote_md = hub_md_path.read_text(encoding="utf-8", errors="replace") if hub_md_path.is_file() else ""
+                local_md = next((b.decode("utf-8", errors="replace") for rel, b in file_pairs if rel == "SKILL.md"), "")
+                return {
+                    "action": "push",
+                    "kind": "skill",
+                    "id": item_id,
+                    "revision": rev,
+                    "title": f"同步 Skill「{item_id}」到 {flabel}",
+                    "target": flabel,
+                    "action_label": f"确认写入 {flabel}",
+                    "summary": f"仅写入 skills/{item_id}/ 下的 {len(file_pairs)} 个文件，通过隐私守卫后写入 {flabel} 供其他电脑同步。",
+                    "files": [f"skills/{item_id}/{rel}" for rel, _ in file_pairs[:30]],
+                    "diff_preview": build_short_diff(remote_md, local_md, f"skills/{item_id}/SKILL.md", max_lines=32),
+                    "steps": [
+                        f"将本机最新版本整理并写入 {flabel} 的 skills/{item_id}/",
+                        f"更新 {flabel} 设备状态，其他电脑同步到文件后即可一键拉取",
+                    ],
+                    "read_only_plan": False,
+                }
+            if kind == "rule" and item_id == "global-rules":
+                _, local_text, _ = resolve_canonical_rules(home, cfg, adapters, None)
+                if not local_text:
+                    return None
+                secret_hits = scan_content_for_secrets([("rules/AGENTS.global.md", local_text.encode("utf-8"))])
+                if secret_hits:
+                    return {
+                        "action": "push",
+                        "kind": "rule",
+                        "id": "global-rules",
+                        "title": "隐私守卫拦截写入「全局协作规则」",
+                        "target": "安全拦截",
+                        "action_label": "已拦截",
+                        "summary": f"检测到疑似敏感信息或绝对路径：{secret_hits[0]}",
+                        "files": ["rules/AGENTS.global.md"],
+                        "steps": ["请将绝对路径改为 `~` 或脱敏后重试"],
+                        "read_only_plan": True,
+                    }
+                _, _, remote_text = folder_rules_info(sync_folder)
+                return {
+                    "action": "push",
+                    "kind": "rule",
+                    "id": "global-rules",
+                    "revision": rev,
+                    "title": f"同步「全局协作规则」到 {flabel}",
+                    "target": flabel,
+                    "action_label": f"确认写入 {flabel}",
+                    "summary": f"将本机最新全局协作规则（{len(local_text.splitlines())} 行）写入 {flabel} 供其他电脑同步。",
+                    "files": ["rules/AGENTS.global.md"],
+                    "diff_preview": build_short_diff(remote_text, local_text, "rules/AGENTS.global.md", max_lines=32),
+                    "steps": [
+                        f"写入 {flabel} 的 rules/AGENTS.global.md 并通过隐私守卫校验",
+                        "更新设备状态供其他电脑拉取",
+                    ],
+                    "read_only_plan": False,
+                }
+            if kind == "bundle" and item_id == "all-local":
+                snap = collect_device_snapshot(home=home, cfg=cfg)
+                files: list[str] = []
+                steps: list[str] = []
+                for s in snap.get("skills", []):
+                    if s.get("scope") == "local_only" or s.get("local_conflict") or s["name"] in deleted:
+                        continue
+                    if not s.get("github_synced") and s.get("apps"):
+                        files.append(f"skills/{s['name']}/")
+                        steps.append(f"同步 Skill：{s['name']}")
+                source = snap["rules"]["canonical_source"]
+                if (
+                    source.get("sha256_short")
+                    and not source.get("in_git_repo")
+                    and not any(t["status"] == "drifted" for t in snap["rules"]["targets"])
+                ):
+                    files.append("rules/AGENTS.global.md")
+                    steps.append("同步全局协作规则：rules/AGENTS.global.md")
+                if not files:
+                    return None
+                return {
+                    "action": "push",
+                    "kind": "bundle",
+                    "id": "all-local",
+                    "revision": rev,
+                    "title": f"将本机共享更新全部写入 {flabel}",
+                    "target": flabel,
+                    "action_label": "确认全部同步",
+                    "summary": f"将写入 {len(files)} 项共享更新到 {flabel}，跳过仅本机保留的技能和有冲突的内容。",
+                    "files": files,
+                    "steps": steps,
+                    "read_only_plan": False,
+                }
+        return None
+
+    # 3. Cross-device GitHub pull / push
     if not repo:
         return {
             "action": action,
             "kind": kind,
             "id": item_id,
-            "title": "尚未开启跨电脑 GitHub 同步",
-            "target": "请先绑定你的私有 GitHub 仓库",
+            "title": "尚未开启跨电脑同步",
+            "target": "请先选择 iCloud / 同步文件夹或绑定 GitHub 私有库",
             "action_label": "不可用",
-            "summary": "当前为单机模式，请先点击右上角「开启跨电脑同步」绑定你自己的 GitHub 私有库。",
+            "summary": "当前为单机模式，请先点击右上角设备菜单开启跨电脑同步（支持免翻墙的 iCloud / 同步文件夹，或 GitHub 私有库）。",
             "files": [],
             "steps": [],
             "read_only_plan": True,
@@ -4013,10 +5206,17 @@ def execute_action(
 
     backup_root = agent_sync_dir(home) / "backups" / f"{datetime.now().strftime('%Y%m%d-%H%M%S-%f')}-{action}-{kind}-{slugify_id(item_id, 'item')}"
     store_dir = get_store_dir(home, cfg)
+    sync_folder = None if repo else get_active_sync_folder(home, cfg)
     if action in REMOVAL_ACTIONS:
-        if not repo or not expected_revision or expected_revision != plan.get("revision"):
-            return {"ok": False, "status": HTTPStatus.CONFLICT, "error": "仓库版本已更新，请重新预览后确认。"}
-        return apply_removal(home, repo, cfg, plan, backup_root)
+        if repo:
+            if not expected_revision or expected_revision != plan.get("revision"):
+                return {"ok": False, "status": HTTPStatus.CONFLICT, "error": "仓库版本已更新，请重新预览后确认。"}
+            return apply_removal(home, repo, cfg, plan, backup_root)
+        if sync_folder:
+            if expected_revision and expected_revision != plan.get("revision"):
+                return {"ok": False, "status": HTTPStatus.CONFLICT, "error": "同步文件夹内容已更新，请重新预览后确认。"}
+            return folder_apply_removal(home, sync_folder, cfg, plan, backup_root)
+        return {"ok": False, "status": HTTPStatus.CONFLICT, "error": "尚未开启跨电脑同步。"}
 
     if action == "align_local":
         if kind == "skill":
@@ -4073,8 +5273,148 @@ def execute_action(
             }
         return {"ok": False, "status": HTTPStatus.BAD_REQUEST, "error": "不支持的本机对齐类型"}
 
+    if not repo and sync_folder:
+        flabel = get_sync_folder_label(cfg, sync_folder)
+        cur_rev = folder_item_revision(sync_folder, kind, item_id)
+        if expected_revision and expected_revision != cur_rev:
+            return {"ok": False, "status": HTTPStatus.CONFLICT, "error": f"预览后 {flabel} 内容已更新，请刷新并重新确认。"}
+        _ensure_sync_folder_layout(sync_folder)
+        if action == "pull":
+            if kind == "skill":
+                hub_skill = sync_folder / "skills" / item_id
+                if folder_has_icloud_placeholders(hub_skill):
+                    return {"ok": False, "status": HTTPStatus.CONFLICT, "error": f"{flabel} 仍在下载此技能文件，请稍候重试。"}
+                if not (hub_skill / "SKILL.md").is_file():
+                    return {"ok": False, "status": HTTPStatus.NOT_FOUND, "error": f"{flabel} 中未找到技能：{item_id}"}
+                emit_progress("backup", "备份本机旧版本…", 35)
+                target_dir = store_dir / "skills" / item_id
+                copy_skill_to_store(hub_skill, target_dir, backup_root)
+                emit_progress("aligning", "对齐本机 AI 工具…", 74)
+                linked = align_skill_symlinks_local(home, adapters, target_dir, item_id, backup_root)
+                emit_progress("syncing_ledger", f"更新 {flabel} 同步状态…", 88)
+                ledger_res = folder_publish_ledger(home, sync_folder, cfg, force=True)
+                emit_progress("done", "同步完成", 100)
+                return {
+                    "ok": True,
+                    "action": "pull",
+                    "kind": "skill",
+                    "id": item_id,
+                    "linked_apps": linked,
+                    "ledger": ledger_res,
+                    "message": f"已从 {flabel} 同步「{item_id}」到本机（{'、'.join(linked) or '已更新'}）",
+                }
+            if kind == "rule" and item_id == "global-rules":
+                emit_progress("downloading", f"读取 {flabel} 全局规则…", 42)
+                _, _, remote_raw = folder_rules_info(sync_folder)
+                if not remote_raw:
+                    return {"ok": False, "status": HTTPStatus.NOT_FOUND, "error": f"{flabel} 中未找到 rules/AGENTS.global.md"}
+                remote_text = remote_raw.strip() + "\n"
+                emit_progress("aligning", "备份并对齐本机 AI 工具…", 68)
+                store_rules = agent_sync_dir(home) / "store/rules.md"
+                if store_rules.is_file():
+                    backup_item(store_rules, backup_root, "store/rules.md")
+                atomic_write(store_rules, remote_text)
+                for adapter in adapters:
+                    if not is_adapter_installed(home, adapter):
+                        continue
+                    mixed = is_mixed_rule_adapter(adapter)
+                    rpaths = discover_client_rule_paths(home, adapter)
+                    for idx, (rpath, fmt) in enumerate(rpaths):
+                        existing = rpath.read_text(encoding="utf-8", errors="replace") if rpath.is_file() else ""
+                        bname = rpath.name if len(rpaths) == 1 else f"{idx + 1}-{rpath.name}"
+                        backup_item(rpath, backup_root, f"rules/{adapter['id']}/{bname}")
+                        atomic_write(rpath, build_synced_rule_content(existing, remote_text, fmt=fmt, mixed_content=mixed))
+                emit_progress("syncing_ledger", f"更新 {flabel} 同步状态…", 88)
+                ledger_res = folder_publish_ledger(home, sync_folder, cfg, force=True)
+                emit_progress("done", "同步完成", 100)
+                return {
+                    "ok": True,
+                    "action": "pull",
+                    "kind": "rule",
+                    "id": "global-rules",
+                    "ledger": ledger_res,
+                    "message": f"已从 {flabel} 同步最新全局协作规则并无损对齐本机工具",
+                }
+            return {"ok": False, "status": HTTPStatus.BAD_REQUEST, "error": "不支持的拉取类型"}
+
+        # Folder push
+        emit_progress("packaging", f"整理并写入 {flabel}…", 45)
+        written: list[str] = []
+        if kind == "skill":
+            src = find_best_local_skill_dir(home, cfg, adapters, None, item_id)
+            if not src:
+                return {"ok": False, "status": HTTPStatus.NOT_FOUND, "error": f"找不到本机技能：{item_id}"}
+            store_skill = store_dir / "skills" / item_id
+            copy_skill_to_store(src, store_skill, backup_root)
+            align_skill_symlinks_local(home, adapters, store_skill, item_id, backup_root)
+            hub_skill = sync_folder / "skills" / item_id
+            if hub_skill.exists():
+                backup_item(hub_skill, backup_root, f"folder-skills/{item_id}")
+            _copy_dir_clean(store_skill, hub_skill)
+            folder_removal_file(sync_folder, item_id).unlink(missing_ok=True)
+            written.append(f"skills/{item_id}")
+        elif kind == "rule" and item_id == "global-rules":
+            _, ctext, _ = resolve_canonical_rules(home, cfg, adapters, None)
+            if not ctext:
+                return {"ok": False, "status": HTTPStatus.NOT_FOUND, "error": "未找到全局规则"}
+            final_rule = ctext.strip() + "\n"
+            atomic_write(agent_sync_dir(home) / "store/rules.md", final_rule)
+            hub_rule = sync_folder / "rules/AGENTS.global.md"
+            if hub_rule.is_file():
+                backup_item(hub_rule, backup_root, "folder-rules/AGENTS.global.md")
+            atomic_write(hub_rule, final_rule)
+            written.append("rules/AGENTS.global.md")
+        elif kind == "bundle" and item_id == "all-local":
+            for rel in plan.get("files", []):
+                clean_rel = rel.rstrip("/")
+                if clean_rel.startswith("skills/"):
+                    sname = clean_rel.split("/", 1)[1]
+                    src = find_best_local_skill_dir(home, cfg, adapters, None, sname)
+                    if not src or len(read_skill_dir_files(src, max_files=201)) > 200:
+                        continue
+                    sens = classify_skill_sensitivity(
+                        sname,
+                        src,
+                        local_only_overrides=set(cfg.get("local_only_skills") or []),
+                        sync_allowed_overrides=set(cfg.get("sync_allowed_skills") or []),
+                    )
+                    if sens["local_only"] or scan_content_for_secrets(read_skill_dir_files(src)):
+                        continue
+                    store_skill = store_dir / "skills" / sname
+                    copy_skill_to_store(src, store_skill, backup_root)
+                    align_skill_symlinks_local(home, adapters, store_skill, sname, backup_root)
+                    hub_skill = sync_folder / "skills" / sname
+                    if hub_skill.exists():
+                        backup_item(hub_skill, backup_root, f"folder-skills/{sname}")
+                    _copy_dir_clean(store_skill, hub_skill)
+                    folder_removal_file(sync_folder, sname).unlink(missing_ok=True)
+                    written.append(f"skills/{sname}")
+                elif clean_rel == "rules/AGENTS.global.md":
+                    _, ctext, _ = resolve_canonical_rules(home, cfg, adapters, None)
+                    if ctext and not scan_content_for_secrets([("rules/AGENTS.global.md", ctext.encode("utf-8"))]):
+                        final_rule = ctext.strip() + "\n"
+                        atomic_write(agent_sync_dir(home) / "store/rules.md", final_rule)
+                        atomic_write(sync_folder / "rules/AGENTS.global.md", final_rule)
+                        written.append("rules/AGENTS.global.md")
+            if not written:
+                return {"ok": False, "status": HTTPStatus.CONFLICT, "error": "没有可通过隐私校验的共享改动"}
+        else:
+            return {"ok": False, "status": HTTPStatus.BAD_REQUEST, "error": "不支持的写入类型"}
+
+        emit_progress("syncing_ledger", f"更新 {flabel} 同步状态…", 86)
+        ledger_res = folder_publish_ledger(home, sync_folder, cfg, force=True)
+        emit_progress("done", "同步完成", 100)
+        return {
+            "ok": True,
+            "action": "push",
+            "kind": kind,
+            "id": item_id,
+            "ledger": ledger_res,
+            "message": f"已写入 {flabel}（共 {len(written)} 项）",
+        }
+
     if not repo:
-        return {"ok": False, "status": HTTPStatus.BAD_REQUEST, "error": "尚未绑定 GitHub 同步仓库"}
+        return {"ok": False, "status": HTTPStatus.BAD_REQUEST, "error": "尚未开启跨电脑同步"}
 
     if action == "push" and cfg.get("verified_github"):
         try:
@@ -4319,6 +5659,11 @@ def publish_snapshot_to_ledger(
     if not repo and cfg.get("mode") == "github":
         return {"ok": False, "error": "找不到已绑定的同步目录，请检查本机仓库。"}
     if not repo:
+        sync_folder = get_active_sync_folder(home_path, cfg, explicit_repo=repo_dir)
+        if cfg.get("mode") == "folder":
+            if not sync_folder:
+                return {"ok": False, "error": "找不到已绑定的同步文件夹，请检查云盘目录是否存在。"}
+            return folder_publish_ledger(home_path, sync_folder, cfg, force=force, dry_run=dry_run, binding=binding)
         return {"ok": True, "mode": "local", "changed": False, "pushed": False, "message": "单机模式无需上报云端"}
 
     if fetch_main and _run_network_cmd(["git", "fetch", "--no-tags", "origin", "main"], cwd=repo, timeout=15).returncode:
@@ -4886,7 +6231,14 @@ def bind_github_repo(home: Path, repo_slug: str, *, local_repo_dir: Path | None 
         if join:
             if not has_remote_ledger or not read_remote_ledger_devices(target, cfg["device_id"]):
                 raise RuntimeError("未找到另一台电脑的记录，请先在第一台电脑开启同步。")
-        cfg.update(mode="github", github_repo=slug, sync_repo_dir=str(target), verified_github=True)
+        cfg.update(
+            mode="github",
+            github_repo=slug,
+            sync_repo_dir=str(target),
+            verified_github=True,
+            sync_folder_dir=None,
+            sync_folder_label=None,
+        )
         ledger = publish_snapshot_to_ledger(
             home=home,
             repo_dir=target,
@@ -5054,17 +6406,77 @@ class HelperRuntime:
     def active_repo(self) -> Path | None:
         return get_active_repo_dir(self.home, self.cfg, explicit_repo=self.repo_override)
 
+    def active_sync_folder(self) -> Path | None:
+        return get_active_sync_folder(self.home, self.cfg, explicit_repo=self.repo_override)
+
+    def sync_folders_payload(self) -> dict[str, Any]:
+        cfg = self.reload_config()
+        folder = self.active_sync_folder()
+        repo = self.active_repo()
+        mode = "github" if repo else ("folder" if folder else "local")
+        return {
+            "ok": True,
+            "mode": mode,
+            "current": (
+                {
+                    "path": scrub_home_path(str(folder), self.home),
+                    "label": get_sync_folder_label(cfg, folder),
+                }
+                if folder
+                else None
+            ),
+            "github_repo": cfg.get("github_repo") if repo else None,
+            "candidates": detect_sync_folder_candidates(self.home),
+        }
+
+    def configure_sync_folder(
+        self,
+        *,
+        action: str,
+        path: str | None = None,
+        preset: str | None = None,
+        switch_sync: bool = False,
+    ) -> dict[str, Any]:
+        with self.lock, self.remote_lock:
+            self.syncing = True
+            try:
+                if action == "disconnect":
+                    res = disconnect_sync(self.home)
+                elif action == "connect":
+                    res = bind_sync_folder(self.home, path, preset=preset, switch_sync=switch_sync)
+                else:
+                    return {"ok": False, "status": int(HTTPStatus.BAD_REQUEST), "error": "不支持的操作类型"}
+                self.reload_config()
+                self.last_result = {}
+                self.last_mono = 0.0
+                if res.get("ok"):
+                    self.last_sync_at = now_local_iso()
+                    self.last_error = None
+                return res
+            finally:
+                self.syncing = False
+
     def health_payload(self, include_token: bool = False) -> dict[str, Any]:
         cfg = self.reload_config()
         repo = self.active_repo()
+        folder = None if repo else self.active_sync_folder()
+        mode = "github" if repo else ("folder" if folder else "local")
+        cross_caps = (
+            ["sync", "pull", "push", "delete", "accept_delete", "restore", "rename_peer_device"]
+            if (repo or folder)
+            else []
+        )
         payload: dict[str, Any] = {
             "ok": True,
             "service": "agent-sync-helper",
             "helper_version": HELPER_VERSION,
-            "mode": "github" if repo else "local",
-            "github_repo": cfg.get("github_repo"),
+            "mode": mode,
+            "sync_backend": mode,
+            "github_repo": cfg.get("github_repo") if repo else None,
+            "sync_folder_dir": scrub_home_path(str(folder), self.home) if folder else None,
+            "sync_folder_label": get_sync_folder_label(cfg, folder) if folder else None,
             "board_origin": cfg.get("board_origin") or DEFAULT_BOARD_ORIGIN,
-            "capabilities": ["align_local", "merge_rules", "scope_toggle", "rename_device"] + (["sync", "pull", "push", "delete", "accept_delete", "restore", "rename_peer_device"] if repo else []),
+            "capabilities": ["align_local", "merge_rules", "scope_toggle", "rename_device", "sync_folder"] + cross_caps,
             "computer_name": detect_default_device_identity(self.home)["display_name"],
             "device_id": cfg["device_id"],
             "display_name": cfg["display_name"],
@@ -5111,9 +6523,13 @@ class HelperRuntime:
             try:
                 cfg = self.reload_config()
                 repo = self.active_repo()
-                if not repo:
-                    return {"ok": False, "error": "仅连接 GitHub 同步仓库后可重命名其他设备。"}
-                res = rename_peer_device(self.home, repo, cfg, target_id, name)
+                folder = None if repo else self.active_sync_folder()
+                if repo:
+                    res = rename_peer_device(self.home, repo, cfg, target_id, name)
+                elif folder:
+                    res = folder_rename_peer_device(self.home, folder, cfg, target_id, name)
+                else:
+                    return {"ok": False, "error": "仅开启跨电脑同步后可重命名其他设备。"}
                 if res.get("ok"):
                     self.last_sync_at = res.get("synced_at") or now_local_iso()
                     self.last_error = None
@@ -5139,13 +6555,15 @@ class HelperRuntime:
         cfg = self.reload_config()
         repo = get_active_repo_dir(self.home, cfg, explicit_repo=self.repo_override)
         set_preview_progress = not self.syncing and action in ("pull", "push", "align_local")
+        folder = None if repo else self.active_sync_folder()
+        hub_text = get_sync_folder_label(cfg, folder) if folder else "GitHub"
         if set_preview_progress:
             self._set_active_action(
                 action=action,
                 kind=kind,
                 item_id=item_id,
                 stage="checking",
-                label="连接 GitHub 核对版本…" if action in ("pull", "push") else "核对本机状态…",
+                label=f"检查 {hub_text} 版本…" if action in ("pull", "push") else "核对本机状态…",
                 percent=15,
             )
         try:
@@ -5179,12 +6597,15 @@ class HelperRuntime:
                 and self._last_main_fetch_rev == expected_revision
                 and (time.monotonic() - self._last_main_fetch_at) < 20.0
             )
+            cfg = self.reload_config()
+            folder = None if self.active_repo() else self.active_sync_folder()
+            hub_text = get_sync_folder_label(cfg, folder) if folder else "GitHub"
             self._set_active_action(
                 action=action,
                 kind=kind,
                 item_id=item_id,
                 stage="checking",
-                label="准备同步…" if skip_fetch else "连接 GitHub 核对版本…",
+                label="准备同步…" if skip_fetch else (f"检查 {hub_text} 版本…" if action in ("pull", "push") else "核对本机状态…"),
                 percent=20 if skip_fetch else 12,
             )
 
@@ -5358,6 +6779,10 @@ def make_handler(runtime: HelperRuntime):
                 self._send_json({"ok": True, "detail": detail}, HTTPStatus.OK, origin)
                 return
 
+            if path == "/sync-folders":
+                self._send_json(runtime.sync_folders_payload(), HTTPStatus.OK, origin)
+                return
+
             if path == "/action-plan":
                 action = qs.get("action", [""])[0]
                 kind = qs.get("kind", [""])[0]
@@ -5441,6 +6866,20 @@ def make_handler(runtime: HelperRuntime):
                 self._send_json(res, status, origin)
                 return
 
+            if parsed.path == "/config/sync-folder":
+                if self.headers.get("X-Agent-Sync-Confirm") != "1":
+                    self._send_json({"ok": False, "error": "缺少显式确认标识"}, HTTPStatus.FORBIDDEN, origin)
+                    return
+                res = runtime.configure_sync_folder(
+                    action=str(body.get("action") or "connect"),
+                    path=body.get("path"),
+                    preset=body.get("preset"),
+                    switch_sync=bool(body.get("switch_sync")),
+                )
+                status = int(res.pop("status", HTTPStatus.OK if res.get("ok") else HTTPStatus.BAD_REQUEST))
+                self._send_json(res, status, origin)
+                return
+
             self._send_json({"ok": False, "error": "Not found"}, HTTPStatus.NOT_FOUND, origin)
 
         def do_HEAD(self) -> None:
@@ -5464,19 +6903,20 @@ def serve_daemon(home: Path, port: int, watch_interval: int, repo_override: Path
                 time.sleep(watch_interval)
                 try:
                     runtime.reload_config()
-                    if runtime.active_repo():
+                    if runtime.active_repo() or runtime.active_sync_folder():
                         runtime.sync_ledger(force=False)
                 except Exception:
                     pass
 
         threading.Thread(target=_watch, name="agent-sync-watcher", daemon=True).start()
 
+    init_mode = "github" if runtime.active_repo() else ("folder" if runtime.active_sync_folder() else "local")
     print(
         json.dumps(
             {
                 "ok": True,
                 "listening": f"http://127.0.0.1:{port}",
-                "mode": "github" if runtime.active_repo() else "local",
+                "mode": init_mode,
                 "web_ui_ready": runtime.web_dir is not None,
             },
             ensure_ascii=False,
@@ -5505,8 +6945,10 @@ def main() -> int:
     connect.add_argument("--connect-github", action="store_true", help="Create or reuse this account's private sync repository.")
     connect.add_argument("--join-github", help="Join an existing private sync repo with a verified peer.")
     connect.add_argument("--bind-github", default=None, help="Bind a user-owned private GitHub repo (owner/repo).")
+    connect.add_argument("--connect-folder", nargs="?", const="auto", default=None, help="Enable Sync Folder mode (default: iCloud Drive / OneDrive, or pass a custom folder path).")
+    connect.add_argument("--disconnect-sync", action="store_true", help="Disconnect cross-device sync and return to local-only mode without deleting files.")
     connect.add_argument("--review-setup", action="store_true", help="List setup differences without writing skills or rules.")
-    parser.add_argument("--switch-repo", action="store_true", help="Explicitly switch from an existing GitHub repo binding to the target repo.")
+    parser.add_argument("--switch-repo", "--switch-sync", dest="switch_repo", action="store_true", help="Explicitly switch from an existing sync binding to the target backend.")
     parser.add_argument("--scan", action="store_true", help="Print current board state JSON.")
     args = parser.parse_args()
 
@@ -5517,6 +6959,16 @@ def main() -> int:
         report = setup_review(home)
         print(json.dumps(report, ensure_ascii=False, indent=2))
         return 0 if report["ok"] else 1
+
+    if args.disconnect_sync:
+        res = disconnect_sync(home)
+        print(json.dumps(res, ensure_ascii=False, indent=2))
+        return 0 if res.get("ok") else 1
+
+    if args.connect_folder is not None:
+        res = bind_sync_folder(home, args.connect_folder, switch_sync=args.switch_repo)
+        print(json.dumps(res, ensure_ascii=False, indent=2))
+        return 0 if res.get("ok") else 1
 
     if args.bind_github or args.connect_github or args.join_github:
         res = bind_github_repo(home, args.bind_github or args.join_github or "", local_repo_dir=repo,
