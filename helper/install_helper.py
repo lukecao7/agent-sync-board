@@ -1,17 +1,18 @@
 #!/usr/bin/env python3
-"""Standalone idempotent installer & upgrader for Agent Sync Helper (macOS).
+"""Standalone idempotent installer & upgrader for Agent Sync Helper (macOS & Windows Preview).
 
 Works in two ways:
 1. Piped directly from the board website (no Git, no GitHub, no VPN needed):
-   curl -fsSL https://agentsync.vip/install/install.py | python3 - --base-url https://agentsync.vip
+   macOS:   curl -fsSL https://agentsync.vip/install/install.py | python3 - --base-url https://agentsync.vip
+   Windows: irm https://agentsync.vip/install/install.py | python - --base-url https://agentsync.vip
 2. Executed directly from a cloned local repository:
    python3 helper/install_helper.py
 
 Upgrade / Reinstall guarantees:
 - Atomically stages and replaces `~/.agent-sync/bin/` and `~/.agent-sync/web/`
   (cleaning stale bytecode caches and obsolete assets).
-- Automatically stops obsolete Agent Sync LaunchAgents / stale listeners on the target port.
-- Preserves existing `~/.agent-sync/config.json` (GitHub cross-device repo binding,
+- Automatically stops obsolete Agent Sync LaunchAgents / Windows Startup listeners on the target port.
+- Preserves existing `~/.agent-sync/config.json` (Sync Folder / GitHub cross-device binding,
   device identity, local-only overrides, custom clients) and migrates legacy V1
   LaunchAgent `--repo-dir` / `device.json` bindings seamlessly so remote peers stay connected.
 """
@@ -234,14 +235,22 @@ def _install_files(*, home: Path, base_url: str, local_root: Path | None) -> tup
         compile(helper_stage.read_bytes(), str(helper_stage), "exec")
         if not all((stage_web / asset).is_file() and (stage_web / asset).stat().st_size for asset in WEB_ASSETS):
             raise RuntimeError("看板资源下载不完整，已停止安装。")
-        os.chmod(helper_stage, 0o755)
-        if uninstall_stage.is_file():
-            os.chmod(uninstall_stage, 0o755)
+        if sys.platform != "win32":
+            os.chmod(helper_stage, 0o755)
+            if uninstall_stage.is_file():
+                os.chmod(uninstall_stage, 0o755)
 
         # Cleanly replace bin/ and web/ (removing old __pycache__ and stale files)
         for target_dir, staged_dir in ((bin_dir, stage_bin), (web_dir, stage_web)):
             if target_dir.exists():
-                shutil.rmtree(target_dir)
+                for attempt in range(5):
+                    try:
+                        shutil.rmtree(target_dir)
+                        break
+                    except PermissionError:
+                        if attempt == 4:
+                            raise
+                        time.sleep(0.25)
             shutil.move(str(staged_dir), str(target_dir))
 
     return bin_dir / "agent_sync_helper.py", web_dir, had_prev
@@ -477,6 +486,134 @@ def _preflight(plist: Path, port: int, base_url: str, expected_plist: dict | Non
     raise RuntimeError(f"本机端口 {port} 已被其他程序占用。请先释放端口，再重试安装。")
 
 
+def _windows_startup_vbs_path(home: Path) -> Path:
+    try:
+        same_home = home.resolve() == Path.home().resolve()
+    except OSError:
+        same_home = False
+    if same_home and os.environ.get("APPDATA"):
+        appdata = Path(os.environ["APPDATA"])
+    else:
+        appdata = home / "AppData/Roaming"
+    return appdata / "Microsoft/Windows/Start Menu/Programs/Startup/AgentSyncHelper.vbs"
+
+
+def _windows_pythonw() -> str:
+    exe = Path(sys.executable)
+    cand = exe.with_name("pythonw.exe")
+    if cand.is_file():
+        return str(cand)
+    return str(exe)
+
+
+def _build_windows_startup_vbs(python_exe: str, helper_script: Path, port: int) -> str:
+    def _esc(val: str) -> str:
+        return val.replace('"', '""')
+
+    cmd = f'""{_esc(python_exe)}"" ""{_esc(str(helper_script))}"" --serve --port {int(port)}'
+    return (
+        "' Agent Sync Helper auto-start launcher (Windows Preview)\r\n"
+        'Set WshShell = CreateObject("WScript.Shell")\r\n'
+        f'WshShell.Run "{cmd}", 0, False\r\n'
+    )
+
+
+def _wait_port_free(port: int, timeout: float = 4.0) -> bool:
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        with socket.socket() as sock:
+            sock.settimeout(0.3)
+            if sock.connect_ex(("127.0.0.1", port)) != 0:
+                return True
+        time.sleep(0.15)
+    return False
+
+
+def _stop_windows_daemon(home: Path, port: int) -> None:
+    cfg_file = home / ".agent-sync/config.json"
+    token = ""
+    if cfg_file.is_file():
+        try:
+            token = str(json.loads(cfg_file.read_text(encoding="utf-8")).get("helper_token") or "")
+        except (OSError, json.JSONDecodeError):
+            token = ""
+    if token:
+        try:
+            req = Request(
+                f"http://127.0.0.1:{port}/shutdown",
+                data=b"{}",
+                headers={
+                    "Content-Type": "application/json",
+                    "X-Agent-Sync-Token": token,
+                    "X-Agent-Sync-Confirm": "1",
+                },
+                method="POST",
+            )
+            with build_opener(ProxyHandler({})).open(req, timeout=2.0):
+                pass
+            if _wait_port_free(port, timeout=3.5):
+                return
+        except (OSError, URLError, ValueError):
+            pass
+
+    pid_file = home / ".agent-sync/logs/helper.pid"
+    if pid_file.is_file():
+        try:
+            pid_text = pid_file.read_text(encoding="utf-8", errors="ignore").strip()
+            if pid_text.isdigit() and int(pid_text) != os.getpid():
+                subprocess.run(
+                    ["taskkill", "/PID", pid_text, "/T", "/F"],
+                    capture_output=True,
+                    text=True,
+                    timeout=5.0,
+                    creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+                )
+        except Exception:
+            pass
+    _wait_port_free(port, timeout=2.0)
+
+
+def _start_windows_daemon(home: Path, helper_script: Path, port: int) -> None:
+    logs_dir = home / ".agent-sync/logs"
+    logs_dir.mkdir(parents=True, exist_ok=True)
+    out_log = logs_dir / "helper.log"
+    err_log = logs_dir / "helper.err.log"
+    env = dict(os.environ)
+    env["USERPROFILE"] = str(home)
+    env["HOME"] = str(home)
+    env["PYTHONUNBUFFERED"] = "1"
+    env["PYTHONIOENCODING"] = "utf-8"
+    flags = (
+        getattr(subprocess, "DETACHED_PROCESS", 0)
+        | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+        | getattr(subprocess, "CREATE_NO_WINDOW", 0)
+    )
+    with out_log.open("ab") as out_fh, err_log.open("ab") as err_fh:
+        subprocess.Popen(
+            [_windows_pythonw(), str(helper_script), "--serve", "--port", str(port)],
+            stdin=subprocess.DEVNULL,
+            stdout=out_fh,
+            stderr=err_fh,
+            env=env,
+            creationflags=flags,
+            close_fds=True,
+        )
+
+
+def _preflight_port_only(port: int) -> None:
+    with socket.socket() as sock:
+        sock.settimeout(0.5)
+        if sock.connect_ex(("127.0.0.1", port)) != 0:
+            return
+    try:
+        with build_opener(ProxyHandler({})).open(f"http://127.0.0.1:{port}/health", timeout=2) as resp:
+            if json.load(resp).get("service") == "agent-sync-helper":
+                return
+    except (OSError, URLError, ValueError, AttributeError):
+        pass
+    raise RuntimeError(f"本机端口 {port} 已被其他程序占用。请先释放端口，再重试安装。")
+
+
 def _verify_running(port: int, helper, cfg: dict, web_dir: Path, attempts: int = 28) -> dict:
     opener = build_opener(ProxyHandler({}))
     origin = f"http://127.0.0.1:{port}"
@@ -501,7 +638,8 @@ def _verify_running(port: int, helper, cfg: dict, web_dir: Path, attempts: int =
         except (OSError, ValueError, URLError, AttributeError) as exc:
             reason = str(exc)
             time.sleep(0.25)
-    raise RuntimeError(f"本机助手未通过启动检查（{reason}）。请在 Mac 的「终端」中重新运行安装命令。")
+    shell_hint = "Windows PowerShell" if sys.platform == "win32" else "Mac 的「终端」"
+    raise RuntimeError(f"本机助手未通过启动检查（{reason}）。请在 {shell_hint} 中重新运行安装命令。")
 
 
 def install_helper(
@@ -513,23 +651,35 @@ def install_helper(
     home: Path | None = None,
     skip_launchctl: bool = False,
 ) -> dict:
-    if sys.platform != "darwin" and not skip_launchctl:
+    is_macos = sys.platform == "darwin"
+    is_windows = sys.platform == "win32"
+    if not (is_macos or is_windows) and not skip_launchctl:
         raise RuntimeError(
-            "Agent Sync 开机自启安装程序当前仅支持 macOS。"
-            "如需在 Linux / Windows 体验，请先加 `--skip-launchctl` 参数下载文件，再运行 `python3 ~/.agent-sync/bin/agent_sync_helper.py --serve` 前台启动，或在看板反馈中留言催更原生支持。"
+            "Agent Sync 开机自启安装程序当前支持 macOS 与 Windows（预览版）。"
+            "如需在 Linux 体验，请先加 `--skip-launchctl` 参数下载文件，再运行 `python3 ~/.agent-sync/bin/agent_sync_helper.py --serve` 前台启动。"
         )
 
     home_path = (home or Path.home()).expanduser()
     local_root = _resolve_local_source_root()
 
     plist_path = home_path / "Library/LaunchAgents" / f"{LABEL}.plist"
-    expected_plist = _build_plist_data(home_path, port)
     plist_unchanged = False
-    if not skip_launchctl:
+    if is_macos and not skip_launchctl:
+        expected_plist = _build_plist_data(home_path, port)
         plist_unchanged = _preflight(plist_path, port, base_url, expected_plist=expected_plist)
+    elif is_windows and not skip_launchctl:
+        _preflight_port_only(port)
+        _stop_windows_daemon(home_path, port)
 
     # 1. Inspect existing LaunchAgents BEFORE overwriting so legacy `--repo-dir` & device ID are preserved
-    legacy_info = _inspect_existing_launchagents(home_path)
+    legacy_info = _inspect_existing_launchagents(home_path) if is_macos else {
+        "found_existing": False,
+        "legacy_repo_dir": None,
+        "legacy_github_repo": None,
+        "legacy_device_id": None,
+        "legacy_display_name": None,
+        "obsolete_plists": [],
+    }
 
     # 2. Atomically install/overwrite helper & static web assets (cleaning stale cache/files)
     helper_script, web_dir, had_prev_v2 = _install_files(home=home_path, base_url=base_url, local_root=local_root)
@@ -544,8 +694,9 @@ def install_helper(
 
     health = None
     cleaned_plists: list[str] = []
+    startup_entry: str | None = None
 
-    if not skip_launchctl:
+    if not skip_launchctl and is_macos:
         plist_data = _build_plist_data(home_path, port, helper_script=helper_script)
         uid = os.getuid()
         domain = f"gui/{uid}"
@@ -579,6 +730,13 @@ def install_helper(
                     raise RuntimeError("macOS 未能启动助手。请在 Mac 的「终端」中重新运行安装命令。")
 
         health = _verify_running(port, helper, cfg, web_dir)
+    elif not skip_launchctl and is_windows:
+        vbs_path = _windows_startup_vbs_path(home_path)
+        vbs_path.parent.mkdir(parents=True, exist_ok=True)
+        vbs_path.write_text(_build_windows_startup_vbs(_windows_pythonw(), helper_script, port), encoding="utf-8")
+        startup_entry = str(vbs_path)
+        _start_windows_daemon(home_path, helper_script, port)
+        health = _verify_running(port, helper, cfg, web_dir, attempts=40)
     else:
         for _, old_plist in legacy_info.get("obsolete_plists") or []:
             try:
@@ -587,11 +745,11 @@ def install_helper(
             except OSError:
                 pass
 
-    # If cross-device GitHub mode is bound, refresh remote peer list cleanly on reinstall/upgrade
+    # If cross-device GitHub or Sync Folder mode is bound, refresh ledger cleanly on reinstall/upgrade
     ledger_sync_ok = None
-    if not skip_launchctl and cfg.get("mode") == "github":
+    if not skip_launchctl and cfg.get("mode") in ("github", "folder"):
         try:
-            lres = helper.publish_snapshot_to_ledger(home=home_path, force=False, fetch_main=True)
+            lres = helper.publish_snapshot_to_ledger(home=home_path, force=False, fetch_main=(cfg.get("mode") == "github"))
             ledger_sync_ok = bool(lres.get("ok"))
         except Exception:
             ledger_sync_ok = False
@@ -604,13 +762,16 @@ def install_helper(
         "ok": True,
         "upgraded": upgraded,
         "helper_version": helper.HELPER_VERSION,
+        "platform_preview": is_windows,
         "local_url": f"http://127.0.0.1:{port}",
         "mode": snap["meta"]["mode"],
         "github_repo": cfg.get("github_repo"),
+        "sync_folder_dir": cfg.get("sync_folder_dir"),
         "migrated_legacy_repo": migrated_repo,
         "connected_peers": peers,
         "ledger_sync_ok": ledger_sync_ok,
         "cleaned_obsolete_plists": cleaned_plists,
+        "startup_entry": startup_entry,
         "device": {
             "id": cfg["device_id"],
             "display_name": cfg["display_name"],
@@ -620,12 +781,18 @@ def install_helper(
         "skills_count": len(snap["skills"]),
         "local_only_skills_count": sum(1 for s in snap["skills"] if s.get("scope") == "local_only"),
         "web_ui_dir": str(web_dir),
-        "uninstall_command": "python3 ~/.agent-sync/bin/uninstall_helper.py",
+        "uninstall_command": "python ~/.agent-sync/bin/uninstall_helper.py" if is_windows else "python3 ~/.agent-sync/bin/uninstall_helper.py",
         "health_ok": bool(health and health.get("ok")) if not skip_launchctl else None,
     }
 
 
 def main() -> int:
+    for stream in (sys.stdout, sys.stderr):
+        if hasattr(stream, "reconfigure"):
+            try:
+                stream.reconfigure(encoding="utf-8", errors="replace")
+            except Exception:
+                pass
     parser = argparse.ArgumentParser(description="Install or seamlessly upgrade Agent Sync local helper.")
     parser.add_argument("--port", type=int, default=DEFAULT_PORT)
     parser.add_argument("--base-url", default=DEFAULT_BASE_URL)

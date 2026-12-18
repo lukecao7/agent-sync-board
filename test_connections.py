@@ -1034,8 +1034,8 @@ class Connections(unittest.TestCase):
             server.shutdown()
             server.server_close()
 
-        # Verify non-macOS installer error message accurately mentions --skip-launchctl
-        with patch.object(installer.sys, "platform", "win32"):
+        # Verify Linux installer error message accurately mentions --skip-launchctl
+        with patch.object(installer.sys, "platform", "linux"):
             with self.assertRaises(RuntimeError) as err:
                 installer.install_helper(home=home, skip_launchctl=False)
             self.assertIn("--skip-launchctl", str(err.exception))
