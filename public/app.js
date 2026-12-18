@@ -1,6 +1,6 @@
 (() => {
-  const APP_VERSION = "2.5.11";
-  const HELPER_RELEASE = "2.5.11";
+  const APP_VERSION = "2.6.0";
+  const HELPER_RELEASE = "2.6.0";
   const REPO_URL = "https://github.com/lukecao7/agent-sync-board";
   const AGENT_EXAMPLES = "WorkBuddy、Antigravity、Codex 或 Claude Code";
   const params = new URLSearchParams(window.location.search);
@@ -119,6 +119,8 @@
     helperToken: null,
     helperVersion: null,
     helperMode: "local",
+    helperSyncFolderDir: null,
+    helperSyncFolderLabel: null,
     helperDeviceId: null,
     helperDisplayName: null,
     helperBoardOrigin: DEFAULT_BOARD_ORIGIN,
@@ -143,6 +145,7 @@
   const svg = (name, size = 18) =>
     `<svg aria-hidden="true" class="i" width="${size}" height="${size}" viewBox="0 0 24 24"><use href="#i-${name}"/></svg>`;
   function logo(id) {
+    if (id === "folder") return svg("Cloud", 19);
     if (!Object.hasOwn(APP_DISPLAY, id) && id !== "github")
       return svg(id === "macos" ? "Laptop" : "SquareTerminal", 19);
     const size = id === "codex" ? 24 : 19;
@@ -325,6 +328,36 @@
     return u?.scope === "local_only" || u?.sensitivity?.local_only === true;
   }
 
+  function isFolderSync(data) {
+    const state = data || ui.state;
+    if (!state) return ui.helperMode === "folder";
+    return Boolean(state.folder_enabled || state.sync_backend === "folder");
+  }
+
+  function isCrossDeviceBackend(data) {
+    const state = data || ui.state;
+    if (!state) return false;
+    return Boolean(state.github_enabled || isFolderSync(state));
+  }
+
+  function hubLabel(data) {
+    const state = data || ui.state;
+    if (isFolderSync(state)) {
+      return state?.sync_hub_label || state?.sync_folder?.label || ui.helperSyncFolderLabel || "同步文件夹";
+    }
+    return "GitHub 私有库";
+  }
+
+  function hubShortLabel(data) {
+    const state = data || ui.state;
+    if (isFolderSync(state)) return hubLabel(state);
+    return "GitHub";
+  }
+
+  function hubLogoId(data) {
+    return isFolderSync(data) ? "folder" : "github";
+  }
+
   function isSingleMachineView(data) {
     const state = data || ui.state;
     if (!state) return true;
@@ -333,7 +366,7 @@
     }
     if (ui.viewMode === "local_single") return true;
     const devs = state.devices || [];
-    return !state.cross_device_enabled && !state.github_enabled && devs.length <= 1;
+    return !state.cross_device_enabled && !state.github_enabled && !state.folder_enabled && devs.length <= 1;
   }
 
   function canHelperAct(action) {
@@ -768,10 +801,17 @@
     ui.helperToken = info.token || ui.helperToken;
     ui.helperVersion = info.helper_version || null;
     ui.helperMode = info.mode || "local";
+    ui.helperSyncFolderDir = info.sync_folder_dir || null;
+    ui.helperSyncFolderLabel = info.sync_folder_label || null;
     ui.helperDeviceId = info.device_id;
     ui.helperDisplayName = info.display_name || info.device_id;
     ui.computerName = info.computer_name || ui.helperDisplayName;
-    ui.syncError = info.last_error && info.mode === "github" ? "上次同步未完成，请检查网络和 GitHub 权限。" : "";
+    ui.syncError =
+      info.last_error && info.mode === "github"
+        ? "上次同步未完成，请检查网络和 GitHub 权限。"
+        : info.last_error && info.mode === "folder"
+          ? "上次同步文件夹状态更新未完成，请检查云盘目录权限。"
+          : "";
     ui.helperBoardOrigin = info.board_origin || DEFAULT_BOARD_ORIGIN;
     ui.helperCapabilities = Array.isArray(info.capabilities) ? info.capabilities : ["align_local", "scope_toggle"];
     ui.pinnedDeviceId = info.device_id;
@@ -783,7 +823,7 @@
   }
 
   async function triggerLocalHelperLedgerSync({ force = false } = {}) {
-    if (!ui.helperConnected || ui.helperMode !== "github" || !ui.helperToken) return { ok: false };
+    if (!ui.helperConnected || !["github", "folder"].includes(ui.helperMode) || !ui.helperToken) return { ok: false };
     const now = Date.now();
     if (!force && ui.lastHelperSyncAt && now - ui.lastHelperSyncAt < HELPER_COOLDOWN_MS) return { skipped: true };
     if (ui.helperSyncPromise) {
@@ -934,17 +974,19 @@
           if (seq !== ui.boardSeq) return;
           ui.state = nextBoard;
           if (nextBoard.local_device?.device?.display_name) ui.helperDisplayName = nextBoard.local_device.device.display_name;
-          ui.viewMode = nextBoard.cross_device_enabled || nextBoard.github_enabled ? "local_multi" : "local_single";
+          ui.viewMode = nextBoard.cross_device_enabled || nextBoard.github_enabled || nextBoard.folder_enabled ? "local_multi" : "local_single";
           ui.lastLoadedAt = Date.now();
           render();
           checkLatestRelease({ force: fetchRemote === "foreground" });
 
           const shouldBgRemote = nextBoard.github_enabled && (fetchRemote === "background" || (fetchRemote === "foreground" && !useForegroundRemote));
           const runLedgerSync = () => {
-            if (skipHelperSync || !nextBoard.github_enabled) return;
+            if (skipHelperSync || !isCrossDeviceBackend(nextBoard)) return;
             triggerLocalHelperLedgerSync().then((sr) => {
               if (sr?.ok === false) {
-                ui.syncError = "设备状态未上传，请检查网络和 GitHub 权限。";
+                ui.syncError = nextBoard.folder_enabled
+                  ? "设备状态未写入同步文件夹，请检查云盘目录权限。"
+                  : "设备状态未上传，请检查网络和 GitHub 权限。";
                 if (ui.boardSeq === seq) render();
               } else if (sr?.pushed || sr?.changed || (sr?.ok && ui.syncError)) {
                 load({ silent: true, skipHelperSync: true, fetchRemote: "none" });
@@ -1170,7 +1212,7 @@
   const running = (a) => a.status === "ACTIVE" && !a.one_time;
   const deviceName = (group) => group.device.device.display_name || group.label;
   const here = (g) => ui.helperConnected && g.isCurrent && !isDemo();
-  const canRenameDevice = (g) => Boolean(g && ui.helperConnected && !isDemo() && (here(g) || ui.state?.github_enabled));
+  const canRenameDevice = (g) => Boolean(g && ui.helperConnected && !isDemo() && (here(g) || isCrossDeviceBackend()));
   const clientTitle = (g, id) => (isSingleMachineView() ? "" : g.label + " · ") + getClientName(g.device, id);
   let board;
   function updateTopActions() {
@@ -1232,7 +1274,9 @@
     const source = {
       demo: `免费开源 · 纯本地运行 · 支持 ${Object.keys(APP_DISPLAY).length} 款 AI 工具`,
       local_single: "单机模式 · 数据仅保存在本机",
-      local_multi: (board.groups.length <= 1 ? "GitHub 同步 · " : "跨电脑同步 · ") + (ui.state.repo?.name || "GitHub 私有库"),
+      local_multi: isFolderSync()
+        ? (board.groups.length <= 1 ? `${hubLabel()} 同步 · ` : "跨电脑同步 · ") + (ui.state.sync_folder?.path || hubLabel())
+        : (board.groups.length <= 1 ? "GitHub 同步 · " : "跨电脑同步 · ") + (ui.state.repo?.name || "GitHub 私有库"),
       byo_github: "远程只读 · " + ui.byoRepo,
       cloud: "私有云端 · 只读",
     }[ui.viewMode];
@@ -1308,7 +1352,7 @@
       ? `<div class="os-notice" role="note">${svg("Info", 16)}<span>检测到你正在使用 ${esc(ENV_INFO.os)}，当前自动安装器仅支持 macOS。</span>${command("feedback-feature", "留言催更适配" + svg("ChevronRight", 14), "link")}</div>`
       : "";
     return `<section class="hero setup"><div class="intro"><h1>统一管理并同步你的 AI Skills</h1>
-      <p>把分散在各工具隐藏目录里的 Skills、全局规则与定时任务收到一张看板。<br>在 Antigravity、Codex、WorkBuddy、Claude Code 等工具间一键对齐，换电脑也能用你自己的 GitHub 私有库同步。</p>
+      <p>把分散在各工具隐藏目录里的 Skills、全局规则与定时任务收到一张看板。<br>在 Antigravity、Codex、WorkBuddy、Claude Code 等工具间一键对齐，换电脑支持 iCloud 云盘 / 同步文件夹（免翻墙）或自己的 GitHub 私有库。</p>
       <div class="ctas"><button class="primary" id="btn-hero-copy-prompt">${svg("Copy", 17)}<span aria-live="polite">${installLabel}</span></button>${command("install", "安装指南" + svg("ChevronRight", 15), "link")}</div>
       <div class="trust-strip" aria-label="核心特性">
         <a class="trust-item is-link" href="${REPO_URL}" target="_blank" rel="noopener noreferrer">${logo("github")}<span>免费开源（MIT）</span></a>
@@ -1327,7 +1371,7 @@
     const count = board.single
       ? board.groups[0].apps.length + " 款工具"
       : board.groups.length <= 1
-        ? board.groups[0].apps.length + " 款工具 · GitHub"
+        ? board.groups[0].apps.length + " 款工具 · " + hubShortLabel()
         : board.groups.length + " 台电脑";
     const local = ui.viewMode.startsWith("local");
     const warning = ui.state.refresh_error || ui.syncError;
@@ -1370,7 +1414,9 @@
             at: u.canonical_at || pickLatestIso([u.origin_at, ...Object.values(byDevice).map((d) => d?.mtime)]),
           };
       const cells = [];
-      let issue = u.pending_delete ? "GitHub 已删除 · 本机待删除" : "";
+      const hShort = hubShortLabel(data);
+      const hTitle = hubLabel(data);
+      let issue = u.pending_delete ? `${hShort} 已删除 · 本机待删除` : "";
       const aheadGroup = !single && !localOnly && !u.github_synced && baseline.sha
         ? groups.find((g) => {
             const devCopy = g.isLocal ? local : byDevice[g.id];
@@ -1409,12 +1455,12 @@
         const peerName = deviceName(g);
         const peerSyncHint = !g.isCurrent
           ? !u.github_synced && canPush
-            ? `请先点击右侧「未上传」上传到 GitHub，再到「${peerName}」同步`
+            ? `请先点击右侧「未上传」同步到 ${hShort}，再到「${peerName}」拉取`
             : !u.github_synced && aheadName && aheadName !== peerName
-              ? `请先在「${aheadName}」上传新版到 GitHub，再到「${peerName}」同步`
+              ? `请先在「${aheadName}」同步新版到 ${hShort}，再到「${peerName}」拉取`
               : `「${peerName}」的本机文件需在该电脑上点击同步`
           : !u.github_synced && aheadName && aheadName !== peerName
-            ? `新版在「${aheadName}」尚未上传，请先在该电脑上传到 GitHub，再到本机同步`
+            ? `新版在「${aheadName}」尚未同步，请先在该电脑同步到 ${hShort}，再到本机拉取`
             : "";
         for (const [i, id] of g.apps.entries()) {
           const title = clientTitle(g, id);
@@ -1424,7 +1470,7 @@
             if (m === "not_installed") cell = dashMark("工具未安装");
             else if (!ds || ds.installed === false || !m || m === "missing") cell = dashMark("已同步删除");
             else if (g.isCurrent) {
-              const delNote = u.deleted_at ? `GitHub 已于 ${fmtDate(u.deleted_at)} 删除` : "GitHub 已删除";
+              const delNote = u.deleted_at ? `${hShort} 已于 ${fmtDate(u.deleted_at)} 删除` : `${hShort} 已删除`;
               cell = gap(title, "待删除", canHelperAct("accept_delete") ? "accept_delete" : null, id, delNote);
             } else {
               cell = gap(
@@ -1461,18 +1507,18 @@
       }
       if (!single) {
         const ghPushHint = conflict
-          ? "本机多工具版本不一致，请先在 Agent 对话中核对后再上传"
+          ? "本机多工具版本不一致，请先在 Agent 对话中核对后再同步"
           : aheadName && aheadName !== deviceName(current)
-            ? `新版在「${aheadName}」上，请在该电脑点击「未上传」推送到 GitHub`
-            : "请先在拥有最新版本的电脑上传到 GitHub";
+            ? `新版在「${aheadName}」上，请在该电脑点击「未上传」同步到 ${hShort}`
+            : `请先在拥有最新版本的电脑同步到 ${hShort}`;
         const cell = u.pending_delete
-          ? `<span class="skip deleted-mark" title="${esc(u.deleted_at ? "GitHub 已于 " + fmtDate(u.deleted_at) + " 删除" : "GitHub 已删除")}">已删除</span>`
+          ? `<span class="skip deleted-mark" title="${esc(u.deleted_at ? `${hShort} 已于 ` + fmtDate(u.deleted_at) + " 删除" : `${hShort} 已删除`)}">已删除</span>`
           : localOnly
-            ? dashMark(u.sensitivity?.reason_summary || "仅本机保留，不上传 GitHub")
+            ? dashMark(u.sensitivity?.reason_summary || `仅本机保留，不写入 ${hShort}`)
             : u.github_synced
               ? checkMark()
-              : gap("GitHub", "未上传", canPush ? "push" : null, "", "", ghPushHint);
-        cells.push({ id: "github", title: "GitHub 私有库", cell, split: true });
+              : gap(hShort, "未上传", canPush ? "push" : null, "", "", ghPushHint);
+        cells.push({ id: hubLogoId(data), title: hTitle, cell, split: true, isHub: true });
       }
       items.push({
         u,
@@ -1498,7 +1544,8 @@
   function deletedNotice(records) {
     if (!records?.length || !canHelperAct("restore")) return "";
     const pending = records.filter((r) => r.pending).length;
-    const message = pending ? `GitHub 已删除 ${pending} 项技能，本机仍保留` : `已删除 ${records.length} 项技能`;
+    const hShort = hubShortLabel();
+    const message = pending ? `${hShort} 已删除 ${pending} 项技能，本机仍保留` : `已删除 ${records.length} 项技能`;
     return `<div class="removed-notice">
        <span>${svg("History", 16)}${esc(message)}</span>
        ${command("deleted", (pending ? "查看待处理" : "查看和恢复") + svg("ChevronRight", 14), "link")}
@@ -1507,6 +1554,7 @@
 
   function openDeletedSkills() {
     const records = [...(ui.state?.deleted_skills || [])].sort((a, b) => Number(b.pending) - Number(a.pending));
+    const hShort = hubShortLabel();
     const rows = records
       .map((record) => {
         const device = board.groups.find((g) => g.id === record.device_id);
@@ -1523,7 +1571,7 @@
       .join("");
     openModal(
       "已删除的技能",
-      `<p class="compat-intro">其他电脑上的文件会保留到你确认删除。只要 GitHub 仍有删除前的版本，就能恢复到本机和仓库。</p><ul class="removed-list">${rows}</ul>`,
+      `<p class="compat-intro">其他电脑上的文件会保留到你确认删除。只要 ${esc(hShort)} 仍有删除前的版本，就能恢复到本机和共享目录。</p><ul class="removed-list">${rows}</ul>`,
     );
   }
 
@@ -1571,6 +1619,7 @@
     const count = items[0].cells.length;
     const cat = single && !isDemo() && count <= 4;
     const dense = !single || count > 4;
+    const hubGroupTitle = isFolderSync() ? "同步目录" : "私有库";
     const tier = single
       ? ""
       : `<tr class="group"><th class="first group-span" scope="col" rowspan="2">技能名称</th><th class="ver group-span" scope="col" rowspan="2">最新版本</th>${groups
@@ -1581,7 +1630,7 @@
               : esc(g.label);
             return `<th class="split${localHere ? " is-local-group" : ""}" colspan="${g.apps.length}">${labelHtml}</th>`;
           })
-          .join("")}<th class="split">私有库</th><th class="end group-span" rowspan="2"></th></tr>`;
+          .join("")}<th class="split">${esc(hubGroupTitle)}</th><th class="end group-span" rowspan="2"></th></tr>`;
     const cellClasses = (c) =>
       [c.split ? "split" : "", c.isLocal ? "is-local-col" : "", c.localStart ? "is-local-start" : "", c.localEnd ? "is-local-end" : ""]
         .filter(Boolean)
@@ -1589,12 +1638,12 @@
     const headers = items[0].cells
       .map(
         (c) =>
-          `<th scope="col" class="client ${cellClasses(c)}"><span title="${esc(c.title)}">${logo(c.id)}<b>${esc(c.id === "github" ? "GitHub" : c.title.split(" · ").pop())}</b></span></th>`,
+          `<th scope="col" class="client ${cellClasses(c)}"><span title="${esc(c.title)}">${logo(c.id)}<b>${esc(c.id === "github" ? "GitHub" : c.id === "folder" ? hubShortLabel() : c.title.split(" · ").pop())}</b></span></th>`,
       )
       .join("");
     const rows = items
       .map(({ u, latestAt, catLabel, localOnly, cells, issue }) => {
-        const reason = u.sensitivity?.reason_summary || "仅本机保留，不上传 GitHub";
+        const reason = u.sensitivity?.reason_summary || `仅本机保留，不写入 ${hubShortLabel()}`;
         const tag = localOnly
           ? `<span class="private" title="${esc(reason)}">${svg("LockKeyhole", 13)}${u.sensitivity?.auto_detected ? "自动保护" : ""}</span>`
           : "";
@@ -1614,13 +1663,13 @@
       })
       .join("");
     const toolWidth = count <= 4 ? 92 : count <= 6 ? 84 : count <= 8 ? 78 : 72;
-    const ghIndex = items[0].cells.findIndex((c) => c.id === "github");
+    const ghIndex = items[0].cells.findIndex((c) => c.isHub || c.id === "github" || c.id === "folder");
     const ghSplit = ghIndex >= 0 && items[0].cells[ghIndex].split ? "split" : "";
     const beforeCols = 2 + (cat ? 1 : 0) + ghIndex;
     const afterCols = count - ghIndex;
     const bulkFoot =
       canPushAll && ghIndex >= 0
-        ? `<tfoot><tr class="bulk-row"><td class="bulk-spacer" colspan="${beforeCols}"></td><td class="status ${ghSplit} bulk-cell"><button type="button" class="link push-all" data-sync-action="push" data-sync-kind="bundle" data-sync-id="all-local" title="全部上传至 GitHub">全部上传</button></td><td class="end bulk-end"${afterCols > 1 ? ` colspan="${afterCols}"` : ""}></td></tr></tfoot>`
+        ? `<tfoot><tr class="bulk-row"><td class="bulk-spacer" colspan="${beforeCols}"></td><td class="status ${ghSplit} bulk-cell"><button type="button" class="link push-all" data-sync-action="push" data-sync-kind="bundle" data-sync-id="all-local" title="${esc("全部同步至 " + hubShortLabel())}">全部上传</button></td><td class="end bulk-end"${afterCols > 1 ? ` colspan="${afterCols}"` : ""}></td></tr></tfoot>`
         : "";
     return `<table class="matrix ${dense ? "multi" : ""}" style="--tool-width:${toolWidth}px;--min:${dense ? 476 + count * toolWidth : 330 + count * 100}px" aria-label="技能同步状态">
       ${dense ? `<colgroup><col><col class="version-col"><col span="${count}" class="app-col"><col class="end-col"></colgroup>` : ""}
@@ -1675,7 +1724,7 @@
             : review
               ? "本机工具规则存在差异，请点击「查看差异并合并」处理"
               : !ghSynced
-                ? "新版规则尚未上传到 GitHub，请先在拥有最新版本的电脑上传"
+                ? `新版规则尚未同步到 ${hubShortLabel(data)}，请先在拥有最新版本的电脑同步`
                 : "";
           cell = gapMark(
             outdated ? "旧版" : state === "missing" ? "未配置" : "有差异",
@@ -1692,13 +1741,14 @@
     }
     if (!single) {
       if (!ghSynced) gaps++;
+      const hShort = hubShortLabel(data);
       const ruleGhHint = review
-        ? "本机规则存在差异，请先点击「查看差异并合并」后再上传"
-        : "请先在拥有最新规则的电脑上传到 GitHub";
+        ? "本机规则存在差异，请先点击「查看差异并合并」后再同步"
+        : `请先在拥有最新规则的电脑同步到 ${hShort}`;
       const canPushRules = !review && canHelperAct("push") && (!baseline.canonical_sha_short || src.sha256_short === baseline.canonical_sha_short);
       cells.push({
-        id: "github",
-        title: "GitHub 私有库",
+        id: hubLogoId(data),
+        title: hubLabel(data),
         cell: ghSynced ? checkMark() : gapMark("未上传", "rule", "global-rules", canPushRules ? "push" : null, "", "", ruleGhHint),
       });
     }
@@ -1760,6 +1810,7 @@
       board.groups.length > 1
         ? `<div class="task-device-bar"><span class="sub">全部设备共 ${totalActive} 个启用</span>${picker("task-device", "Laptop", dev.device.short_label || dev.device.display_name)}</div>`
         : '<span class="sub">定时任务仅供查看</span>';
+    const showGhHubCol = !board.single && !isFolderSync(data);
     const rows = list
       .map((a) => {
         const enabled = a.status === "ACTIVE";
@@ -1772,14 +1823,14 @@
         <span class="mmeta">${esc(title)} · ${when} · ${state}</span></span><span class="mstate">${svg("ChevronRight", 17)}</span></button></td>
         <td class="runner">${esc(title)}</td><td class="schedule">${when}</td><td class="ver">${fmtDateHtml(a.last_run_at)}</td>
         <td class="enabled"><span class="flag ${enabled ? "" : "off"}">${state}</span></td>
-        ${board.single ? "" : '<td class="hub">' + (a.syncs_github ? checkMark() : dashMark()) + "</td>"}<td class="end">${svg("ChevronRight", 16)}</td></tr>`;
+        ${showGhHubCol ? '<td class="hub">' + (a.syncs_github ? checkMark() : dashMark()) + "</td>" : ""}<td class="end">${svg("ChevronRight", 16)}</td></tr>`;
       })
       .join("");
     return (
       summary("定时任务", active.length + " 个已启用") +
       `<section class="panel tasks">
       <div class="tools"><div class="filters">${command("active", "已启用 <span>" + active.length + "</span>", !ui.showAllTasks ? "selected" : "")}${command("all", "全部 <span>" + all.length + "</span>", ui.showAllTasks ? "selected" : "")}</div>${select}</div>
-      ${rows ? `<table aria-label="定时任务"><thead><tr><th class="first">任务名称</th><th class="runner">执行工具</th><th class="schedule">运行时间</th><th class="ver">上次运行</th><th class="enabled">状态</th>${board.single ? "" : '<th class="hub">推送 GitHub</th>'}<th class="end"></th></tr></thead><tbody>${rows}</tbody></table>` : '<div class="empty">没有符合条件的定时任务</div>'}</section>`
+      ${rows ? `<table aria-label="定时任务"><thead><tr><th class="first">任务名称</th><th class="runner">执行工具</th><th class="schedule">运行时间</th><th class="ver">上次运行</th><th class="enabled">状态</th>${showGhHubCol ? '<th class="hub">推送 GitHub</th>' : ""}<th class="end"></th></tr></thead><tbody>${rows}</tbody></table>` : '<div class="empty">没有符合条件的定时任务</div>'}</section>`
     );
   }
 
@@ -1912,9 +1963,9 @@
         : `<div class="setting">
         <div class="targets">${targets(item.cells)}</div>
         <div class="scope"><span class="cluster">${svg(localOnly ? "LockKeyhole" : "Cloud")}同步范围</span>${toggle}</div>
-        ${localOnly ? `<p class="scope-reason">${esc(reason || "只在本机的工具间同步，不上传到 GitHub。")}</p>` : ""}
+        ${localOnly ? `<p class="scope-reason">${esc(reason || `只在本机的工具间同步，不写入 ${hubShortLabel()}。`)}</p>` : ""}
         ${locationsHtml}
-        ${canDelete ? `<div class="scope"><span class="sub">删除将同步至 GitHub，其他电脑需手动确认。</span><button class="link destructive" data-sync-kind="skill" data-sync-action="delete" data-sync-id="${esc(id)}">删除技能</button></div>` : ""}
+        ${canDelete ? `<div class="scope"><span class="sub">删除将同步至 ${esc(hubShortLabel())}，其他电脑需手动确认。</span><button class="link destructive" data-sync-kind="skill" data-sync-action="delete" data-sync-id="${esc(id)}">删除技能</button></div>` : ""}
         ${canAgentCleanup ? `<div class="scope"><span class="sub">想清理这项技能？复制指令词交给你的 Agent 备份后移除。</span><button id="btn-copy-skill-cleanup" class="link destructive" type="button">复制清理指令词</button></div>` : ""}
       </div>`;
       const raw = String(detail.markdown || "");
@@ -2012,11 +2063,12 @@
       return;
     }
     const currentName = isLocal ? ui.helperDisplayName || deviceName(g) : deviceName(g);
+    const hShort = hubShortLabel();
     const repoName = ui.state?.repo?.name ? `（${esc(ui.state.repo.name)}）` : "";
     const note = isLocal
-      ? `仅改变 Agent Sync 中的显示名称。${ui.state.github_enabled ? "保存后会同步到 GitHub，其他电脑也会显示新名称。" : ""}`
-      : `将直接保存到 GitHub 同步仓库${repoName}，不会改动那台电脑的系统名称；该电脑下次同步后也会显示新名称。`;
-    const submitLabel = isLocal ? "保存" : "保存到 GitHub";
+      ? `仅改变 Agent Sync 中的显示名称。${isCrossDeviceBackend() ? `保存后会同步到 ${esc(hShort)}，其他电脑也会显示新名称。` : ""}`
+      : `将直接保存到 ${esc(hShort)}${repoName}，不会改动那台电脑的系统名称；该电脑下次同步后也会显示新名称。`;
+    const submitLabel = isLocal ? "保存" : `保存到 ${hShort}`;
     const version = openModal(
       isLocal ? "修改本机名称" : "修改设备名称",
       `<form id="device-name-form">
@@ -2071,7 +2123,7 @@
         if (isLocal) {
           ui.helperDisplayName = result.display_name;
           updateTopActions();
-          if (ui.helperMode === "github") {
+          if (["github", "folder"].includes(ui.helperMode)) {
             submit.textContent = "同步中…";
             const synced = await triggerLocalHelperLedgerSync({ force: true });
             if (!synced.ok) throw new Error("名称已保存在本机。其他电脑将在下次成功同步后更新。");
@@ -2373,22 +2425,23 @@
 
   function buildSkillCleanupPrompt(selectedItems, locationsByName = {}) {
     const origin = getPublicBoardOrigin();
-    const hasGithub = Boolean(ui.state?.github_enabled);
+    const hasCross = isCrossDeviceBackend();
+    const hLabel = hubLabel();
     const listLines = selectedItems.map((it) => {
       const name = it.u.name;
       const desc = it.u.description ? `（${it.u.description}）` : "";
       const locs = locationsByName[name];
       const locNote = locs?.length ? `；已知目录：${locs.map((l) => l.path).join("、")}` : "";
-      const ghNote = hasGithub && it.u.github_synced ? " [已同步至 GitHub 私有库]" : "";
+      const ghNote = hasCross && it.u.github_synced ? ` [已同步至 ${hLabel}]` : "";
       return `- ${name}${desc}${locNote}${ghNote}`;
     });
     return [
-      `请帮我安全清理这台 Mac 上的以下 ${selectedItems.length} 项 AI Skills：`,
+      `请帮我安全清理当前电脑上的以下 ${selectedItems.length} 项 AI Skills：`,
       ...listLines,
       ``,
       `操作要求：`,
       `1. 先只读检查这些技能在各 AI 工具隐藏目录与 \`~/.agent-sync/store/skills/\` 中的实际路径（实体目录或软链），不要执行技能内的任何脚本。`,
-      `2. 列出完整待移除路径向我做最后确认${hasGithub ? "；如果其中包含已同步到 GitHub 私有库的技能，请先问我是仅从本机移除还是同步删除仓库记录" : ""}。`,
+      `2. 列出完整待移除路径向我做最后确认${hasCross ? `；如果其中包含已同步到 ${hLabel} 的技能，请先问我是仅从本机移除还是同步删除远端记录` : ""}。`,
       `3. 确认后，先将每个待移除技能的实体文件完整备份到 \`~/.agent-sync/backups/manual-cleanup-\` 时间戳目录下，再删除各工具目录中的副本与软链。`,
       `4. 完成后告诉我备份目录位置，并提醒我刷新看板（${origin}/board 或 ${DEFAULT_HELPER_BASE}）确认已清理干净。`,
     ].join("\n");
@@ -2398,12 +2451,13 @@
     if (!ui.helperConnected || isDemo() || !board?.items?.length) return;
     const items = [...board.items].sort((a, b) => a.u.name.localeCompare(b.u.name));
     const selected = new Set();
+    const hShort = hubShortLabel();
     const listHtml = items
       .map((it, idx) => {
         const name = it.u.name;
         const appCount = (it.u.local?.apps || []).length;
         const meta = [
-          it.localOnly ? "仅本机" : it.u.github_synced ? "已同步 GitHub" : "未上传",
+          it.localOnly ? "仅本机" : it.u.github_synced ? `已同步 ${hShort}` : "未上传",
           appCount ? `已装 ${appCount} 款工具` : "仅在共享目录",
         ].join(" · ");
         return `<label class="cleanup-item">
@@ -2637,6 +2691,7 @@
     const key = syncScopeKey(action, kind, id, clientId);
     const shortVerb = action === "push" ? "上传" : action === "pull" ? "拉取" : "对齐";
     const itemLabel = kind === "rule" ? "全局协作规则" : kind === "bundle" ? "全部共享更新" : id;
+    const hShort = hubShortLabel();
     const op = {
       key,
       helperKey: `${action}:${kind}:${id}`,
@@ -2649,7 +2704,7 @@
       itemLabel,
       phase: "plan",
       percent: 10,
-      label: action === "align_local" ? "核对本机同步状态…" : "连接 GitHub 核对版本…",
+      label: action === "align_local" ? "核对本机同步状态…" : `检查 ${hShort} 版本…`,
       hasRemoteProgress: false,
       startedAt: Date.now(),
       applyStartedAt: 0,
@@ -2695,9 +2750,9 @@
       if (!op.hasRemoteProgress && op.phase === "apply") {
         const elapsed = Date.now() - op.applyStartedAt;
         if (action === "pull") {
-          op.label = elapsed > 6500 ? "更新跨电脑同步状态…" : elapsed > 2200 ? "下载并写入本机文件…" : "正在从 GitHub 拉取文件…";
+          op.label = elapsed > 6500 ? "更新跨电脑同步状态…" : elapsed > 2200 ? "写入本机文件…" : `正在从 ${hShort} 拉取文件…`;
         } else if (action === "push") {
-          op.label = elapsed > 6500 ? "更新跨电脑同步状态…" : elapsed > 2000 ? "推送到 GitHub 私有库…" : "整理并校验待上传文件…";
+          op.label = elapsed > 6500 ? "更新跨电脑同步状态…" : elapsed > 2000 ? `写入 ${hShort}…` : "整理并校验待同步文件…";
         } else {
           op.label = "备份并对齐本机 AI 工具…";
         }
@@ -3032,9 +3087,175 @@
     mount(initialTab);
   }
 
+  async function submitSyncFolderConfig(payload, msgEl, busyBtn) {
+    if (busyBtn) busyBtn.disabled = true;
+    if (msgEl) {
+      msgEl.hidden = true;
+      msgEl.classList.remove("is-ok");
+    }
+    try {
+      const res = await fetch(`${HELPER_BASE}/config/sync-folder`, {
+        method: "POST",
+        cache: "no-store",
+        headers: {
+          "Content-Type": "application/json",
+          "X-Agent-Sync-Confirm": "1",
+          "X-Agent-Sync-Token": ui.helperToken || "",
+        },
+        body: JSON.stringify(payload),
+      });
+      const out = await res.json().catch(() => ({}));
+      if (!res.ok || !out.ok) {
+        throw new Error(out.error || `操作失败（HTTP ${res.status}）`);
+      }
+      if (msgEl) {
+        msgEl.textContent = out.message || "已更新同步设置";
+        msgEl.classList.add("is-ok");
+        msgEl.hidden = false;
+      }
+      showToast(out.message || "已更新同步设置", "ok");
+      await load({ silent: true, skipHelperSync: true, fetchRemote: "none" });
+      setTimeout(closeModal, 600);
+      return true;
+    } catch (err) {
+      if (msgEl) {
+        msgEl.textContent = err.message || "操作失败，请重试";
+        msgEl.hidden = false;
+      }
+      if (busyBtn) busyBtn.disabled = false;
+      return false;
+    }
+  }
+
+  async function mountSyncFolderSetup(container, { switchFromExisting = false } = {}) {
+    if (!canHelperAct("sync_folder")) {
+      container.innerHTML = `
+        <div class="github-note">
+          <span>${svg("Cloud", 20)}</span>
+          <div><h3>升级助手后即可使用 iCloud / 同步文件夹</h3>
+          <p>当前本机助手版本不支持免翻墙同步文件夹模式。把升级指令词发给本机 Agent 升级到最新版即可开启。</p></div>
+        </div>
+        <div class="plan-actions">${upgradeButton()}</div>
+      `;
+      return;
+    }
+    container.innerHTML = '<div class="loading">正在检测本机可用的云盘同步目录…</div>';
+    let data = { candidates: [] };
+    try {
+      const res = await fetch(`${HELPER_BASE}/sync-folders`, { cache: "no-store" });
+      if (res.ok) data = await res.json();
+    } catch {
+      // Fall back to custom folder path input
+    }
+    const candidates = Array.isArray(data.candidates) ? data.candidates : [];
+    const cardsHtml = candidates.length
+      ? `<div class="folder-candidates">${candidates
+          .map((c, idx) => {
+            const badges = [];
+            if (c.recommended) badges.push("推荐 · 免翻墙");
+            if (c.already_initialized) {
+              badges.push(c.peer_count ? `已有 ${c.peer_count} 台设备` : "已有同步记录");
+            }
+            const btnLabel = c.already_initialized ? "接入此目录" : "一键开启";
+            return `<div class="folder-card${c.recommended && c.available ? " is-rec" : ""}">
+              <div class="folder-card-info">
+                <div class="folder-card-title">${svg("Cloud", 16)}<span>${esc(c.label)}</span>${badges
+                  .map((b) => `<span class="folder-card-tag">${esc(b)}</span>`)
+                  .join("")}</div>
+                <code class="folder-card-path">${esc(c.path)}</code>
+                ${c.hint ? `<span class="folder-card-hint">${esc(c.hint)}</span>` : ""}
+              </div>
+              <button type="button" class="${c.recommended && c.available ? "btn-navy" : "btn-outline"}" data-folder-pick="${idx}" ${c.available ? "" : "disabled"}>${c.available ? btnLabel : "未开启"}</button>
+            </div>`;
+          })
+          .join("")}</div>`
+      : "";
+    const placeholder =
+      ENV_INFO.os === "Windows"
+        ? "例如：~/OneDrive/AgentSync 或 ~/Nutstore Files/AgentSync"
+        : "例如：~/Nutstore Files/AgentSync 或 ~/OneDrive/AgentSync";
+    container.innerHTML = `
+      <div class="github-note">
+        <span>${svg("Cloud", 20)}</span>
+        <div><h3>免翻墙、免注册 GitHub：用你自己的云盘同步目录</h3>
+        <p>每台电脑选择同一个云盘同步文件夹（如 Mac 自带 iCloud 云盘、坚果云或 OneDrive）即可互通。数据不经过任何第三方 Agent Sync 服务器。</p></div>
+      </div>
+      ${cardsHtml}
+      <form id="folder-custom-form" class="folder-custom-form">
+        <label class="fb-label" for="folder-custom-path">或者填写任意本地同步文件夹路径（坚果云 / OneDrive / WPS 云盘等）</label>
+        <div class="folder-custom-row">
+          <input id="folder-custom-path" class="auth-input" type="text" placeholder="${esc(placeholder)}" autocomplete="off">
+          <button id="btn-folder-custom" class="btn-outline" type="submit">启用此目录</button>
+        </div>
+      </form>
+      <div id="folder-msg" class="plan-msg" hidden></div>
+      <p class="guide-note">仅你确认同步的共享技能与全局规则会写入同步文件夹。「仅本机」与公司内网敏感技能只留在本机硬盘，绝不会写入云盘目录。</p>
+    `;
+    const msgEl = container.querySelector("#folder-msg");
+    container.querySelectorAll("[data-folder-pick]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const picked = candidates[Number(btn.getAttribute("data-folder-pick"))];
+        if (!picked) return;
+        if (switchFromExisting && !window.confirm(`确认切换到「${picked.label}」跨电脑同步？本机所有技能与规则会完整保留。`)) return;
+        submitSyncFolderConfig({ action: "connect", path: picked.path, switch_sync: switchFromExisting }, msgEl, btn);
+      });
+    });
+    container.querySelector("#folder-custom-form")?.addEventListener("submit", (e) => {
+      e.preventDefault();
+      const raw = (container.querySelector("#folder-custom-path")?.value || "").trim();
+      const btn = container.querySelector("#btn-folder-custom");
+      if (!raw) {
+        msgEl.textContent = "请先填写一个本地同步文件夹路径";
+        msgEl.hidden = false;
+        return;
+      }
+      if (switchFromExisting && !window.confirm("确认切换到此同步文件夹？本机所有技能与规则会完整保留。")) return;
+      submitSyncFolderConfig({ action: "connect", path: raw, switch_sync: switchFromExisting }, msgEl, btn);
+    });
+  }
+
   function openCrossDeviceModal(defaultTab = "computer") {
     trackEvent("open_cross_device_guide", { from_mode: ui.viewMode, tab: defaultTab });
     const repoName = ui.state?.github_enabled ? ui.state.repo?.name : null;
+    const folderEnabled = isFolderSync();
+    const folderInfo = ui.state?.sync_folder || (ui.helperSyncFolderDir ? { path: ui.helperSyncFolderDir, label: hubLabel() } : null);
+
+    if (defaultTab === "folder" || (defaultTab === "computer" && folderEnabled)) {
+      if (!ui.helperConnected) return;
+      if (folderEnabled && folderInfo) {
+        const prompts = buildDefaultPrompts(null);
+        openModal(
+          `${folderInfo.label || "同步文件夹"} · 跨电脑同步`,
+          `
+          <div class="github-note">
+            <span>${svg("Cloud", 20)}</span>
+            <div><h3>已开启 ${esc(folderInfo.label || "同步文件夹")} 跨电脑同步</h3>
+            <p>共享目录：<code>${esc(folderInfo.path)}</code><br>
+            在另一台电脑安装 Agent Sync 后，打开看板并选择同一个 <strong>${esc(folderInfo.label || "同步文件夹")}</strong> 目录，即可免翻墙自动互通（若两台电脑登录不同 Apple ID，建议两边都选坚果云或 OneDrive）。</p></div>
+          </div>
+          <div class="modal-meta">
+            <div><strong>在另一台电脑上安装 Agent Sync</strong><p>复制安装指令词发给另一台电脑上的 Agent，装完后点右上角选择同一个同步文件夹即可。</p></div>
+            <button id="btn-copy-second-install" class="btn-navy" type="button">${svg("Copy", 16)}复制安装指令词</button>
+          </div>
+          <div id="folder-status-msg" class="plan-msg" hidden></div>
+          <div class="plan-actions">
+            <button id="btn-disconnect-folder" class="btn-outline" type="button">断开同步（切回单机）</button>
+            ${command("github", "改用 GitHub 私有库", "btn-outline")}
+          </div>
+        `,
+        );
+        wireCopyBtn("btn-copy-second-install", prompts.install_single, "copy_install_prompt");
+        document.getElementById("btn-disconnect-folder")?.addEventListener("click", (e) => {
+          if (!window.confirm("确认断开跨电脑同步并切回单机模式？本机所有技能与规则都会完整保留。")) return;
+          submitSyncFolderConfig({ action: "disconnect" }, document.getElementById("folder-status-msg"), e.currentTarget);
+        });
+        return;
+      }
+      openModal("开启同步文件夹（免翻墙）", '<div id="folder-setup-host"></div>');
+      mountSyncFolderSetup(document.getElementById("folder-setup-host"), { switchFromExisting: Boolean(repoName) });
+      return;
+    }
+
     if (defaultTab === "github") {
       if (!ui.helperConnected) return;
       if (repoName) {
@@ -3044,9 +3265,10 @@
           <div class="github-note">
             <span>${logo("github")}</span>
             <div><h3>已连接私有仓库 ${esc(repoName)}</h3>
-            <p>你可以在 Skills 和全局规则页直接上传或拉取版本。随时可接入另一台 Mac，或在其他设备上开启远程只读查看。</p></div>
+            <p>你可以在 Skills 和全局规则页直接上传或拉取版本。随时可接入另一台电脑，或在其他设备上开启远程只读查看。</p></div>
           </div>
           <div class="plan-actions">
+            ${command("folder", "切换为 iCloud / 同步文件夹", "btn-outline")}
             ${command("remote", "远程只读查看", "btn-outline")}
             ${command("cross", "添加另一台电脑", "btn-navy")}
           </div>
@@ -3066,36 +3288,73 @@
         <div class="modal-meta"><div><strong>发给本机 Agent 一键连接</strong><p>只需一个免费 GitHub 账号，建私有库和登录授权由 Agent 全程引导，并在对话中确认要上传的内容。</p></div>
         <button id="btn-copy-cross" class="btn-navy" type="button">${svg("Copy", 16)}复制提示词</button></div>
         <details><summary>查看完整指令词</summary><pre class="prompt-pre">${esc(prompts.enable_cross_device)}</pre></details>
-        <p class="guide-note">设备名、工具、可共享技能的名称和说明、任务概况与版本状态会写入你的 GitHub 私有仓库。技能文件和全局规则由你确认同步。「仅本机」技能留在本机。</p>
+        <p class="guide-note">设备名、工具、可共享技能的名称和说明、任务概况与版本状态会写入你的 GitHub 私有仓库。技能文件和全局规则由你确认同步。「仅本机」技能留在本机。不想用 GitHub？也可以${command("folder", "改用 iCloud / 同步文件夹（免翻墙）", "link")}。</p>
       `,
       );
       wireCopyBtn("btn-copy-cross", prompts.enable_cross_device, "copy_github_sync_prompt");
       return;
     }
+
     if (defaultTab === "computer") {
       if (!ui.helperConnected) return;
-      if (ui.state.github_enabled && !/^[a-zA-Z0-9-]+\/[a-zA-Z0-9_.-]+$/.test(repoName || "")) {
-        openModal("添加电脑", '<p class="auth-sub">未识别到已连接的 GitHub 仓库。请先在本机核对仓库地址。</p>');
+      if (ui.state.github_enabled && repoName) {
+        if (!/^[a-zA-Z0-9-]+\/[a-zA-Z0-9_.-]+$/.test(repoName || "")) {
+          openModal("添加电脑", '<p class="auth-sub">未识别到已连接的 GitHub 仓库。请先在本机核对仓库地址。</p>');
+          return;
+        }
+        const prompts = buildDefaultPrompts(repoName);
+        const prompt = prompts.join_second_device;
+        openModal(
+          "添加电脑",
+          `
+          <div class="github-note">
+            <span>${logo("github")}</span>
+            <div><h3>请登录同一个 GitHub 账号</h3>
+            <p>新电脑将接入你的私有仓库 <strong>${esc(repoName)}</strong>。请使用 ${esc(repoName.split("/")[0])} 登录。</p></div>
+          </div>
+          <div class="modal-meta"><div><strong>在另一台电脑上使用</strong><p>发给新电脑上的 Agent，在对话中确认要从仓库补齐的内容。</p></div>
+          <button id="btn-copy-cross" class="btn-navy" type="button">${svg("Copy", 16)}复制提示词</button></div>
+          <details><summary>查看完整指令词</summary><pre class="prompt-pre">${esc(prompt)}</pre></details>
+          <p class="guide-note">设备名、工具、可共享技能的名称和说明、任务概况与版本状态会写入你的 GitHub 私有仓库。技能文件和全局规则由你确认同步。移除已同步的技能会更新 GitHub，其他电脑需手动确认删除。「仅本机」技能留在本机。</p>
+        `,
+        );
+        wireCopyBtn("btn-copy-cross", prompt, "copy_cross_device_prompt");
         return;
       }
-      const prompts = buildDefaultPrompts(repoName);
-      const prompt = repoName ? prompts.join_second_device : prompts.enable_cross_device;
-      const stage = repoName ? "在另一台 Mac 上使用" : "第一步：先在这台 Mac 连接 GitHub";
-      openModal(
-        repoName ? "添加电脑" : "添加电脑（需先连接 GitHub）",
-        `
-        <div class="github-note">
-          <span>${logo("github")}</span>
-          <div><h3>${repoName ? "请登录同一个 GitHub 账号" : "跨电脑同步通过你的 GitHub 私有仓库中转"}</h3>
-          <p>${repoName ? "新电脑将接入你的私有仓库 <strong>" + esc(repoName) + "</strong>。请使用 " + esc(repoName.split("/")[0]) + " 登录。" : "每台 Mac 登录同一个 GitHub 账号即可统一到同一个私有仓库。先在这台 Mac 连接（若另一台电脑已开启同步会自动识别已有仓库），完成后再点「添加电脑」接入其他 Mac。"}</p></div>
-        </div>
-        <div class="modal-meta"><div><strong>${stage}</strong><p>${repoName ? "发给新电脑上的 Agent，在对话中确认要从仓库补齐的内容。" : "只需一个免费 GitHub 账号，发给本机 Agent 自动建私有库并完成授权，再点「添加电脑」接入第二台 Mac。"}</p></div>
-        <button id="btn-copy-cross" class="btn-navy" type="button">${svg("Copy", 16)}复制提示词</button></div>
-        <details><summary>查看完整指令词</summary><pre class="prompt-pre">${esc(prompt)}</pre></details>
-        <p class="guide-note">设备名、工具、可共享技能的名称和说明、任务概况与版本状态会写入你的 GitHub 私有仓库。技能文件和全局规则由你确认同步。移除已同步的技能会更新 GitHub，其他电脑需手动确认删除。「仅本机」技能留在本机。</p>
-      `,
-      );
-      wireCopyBtn("btn-copy-cross", prompt, "copy_cross_device_prompt");
+
+      // Single-machine local mode: offer both Sync Folder (no VPN) and GitHub Private Repo in clean tabs!
+      const prompts = buildDefaultPrompts(null);
+      openModal("开启跨电脑同步", "");
+      function mountChoice(tab) {
+        elModalBody.innerHTML = `
+          <div class="modal-tabs">
+            <button class="modal-tab ${tab === "folder" ? "active" : ""}" type="button" data-xtab="folder">iCloud / 同步文件夹（免翻墙）</button>
+            <button class="modal-tab ${tab === "github" ? "active" : ""}" type="button" data-xtab="github">GitHub 私有库</button>
+          </div>
+          <div id="cross-tab-host"></div>
+        `;
+        elModalBody.querySelectorAll("[data-xtab]").forEach((b) =>
+          b.addEventListener("click", () => mountChoice(b.getAttribute("data-xtab"))),
+        );
+        const host = document.getElementById("cross-tab-host");
+        if (tab === "folder") {
+          mountSyncFolderSetup(host, { switchFromExisting: false });
+        } else {
+          host.innerHTML = `
+            <div class="github-note">
+              <span>${logo("github")}</span>
+              <div><h3>通过你自己的 GitHub 私有仓库中转</h3>
+              <p>每台电脑登录同一个 GitHub 账号即可统一到同一个私有仓库（支持版本历史与手机远程只读查看）。</p></div>
+            </div>
+            <div class="modal-meta"><div><strong>第一步：先在这台电脑连接 GitHub</strong><p>只需一个免费 GitHub 账号，发给本机 Agent 自动建私有库并完成授权，再点「添加电脑」接入第二台电脑。</p></div>
+            <button id="btn-copy-cross" class="btn-navy" type="button">${svg("Copy", 16)}复制提示词</button></div>
+            <details><summary>查看完整指令词</summary><pre class="prompt-pre">${esc(prompts.enable_cross_device)}</pre></details>
+            <p class="guide-note">设备名、工具、可共享技能的名称和说明、任务概况与版本状态会写入你的 GitHub 私有仓库。技能文件和全局规则由你确认同步。「仅本机」技能留在本机。</p>
+          `;
+          wireCopyBtn("btn-copy-cross", prompts.enable_cross_device, "copy_cross_device_prompt");
+        }
+      }
+      mountChoice("folder");
       return;
     }
     const savedByo = readByoConfig();
@@ -3342,12 +3601,15 @@
         !task && canRenameDevice(g),
       ]);
       if (!task && ui.helperConnected) {
-        choices.push(["cross", "Plus", "添加电脑"]);
-        choices.push([
-          "github",
-          "github",
-          ui.state.github_enabled ? "GitHub · " + (ui.state.repo?.name || "已连接") : "同步到 GitHub",
-        ]);
+        choices.push(["cross", "Plus", isCrossDeviceBackend() ? "添加电脑" : "开启跨电脑同步"]);
+        if (isFolderSync()) {
+          choices.push(["folder", "Cloud", hubLabel() + " · 同步中"]);
+        } else if (ui.state.github_enabled) {
+          choices.push(["github", "github", "GitHub · " + (ui.state.repo?.name || "已连接")]);
+        } else {
+          choices.push(["folder", "Cloud", "iCloud / 同步目录"]);
+          choices.push(["github", "github", "同步到 GitHub"]);
+        }
       }
       if (!task && ui.helperConnected && ui.state.github_enabled) choices.push(["remote", "Globe", "远程只读查看"]);
       return choices;
@@ -3394,6 +3656,8 @@
         return openCrossDeviceModal("remote");
       case "github":
         return openCrossDeviceModal("github");
+      case "folder":
+        return openCrossDeviceModal("folder");
       case "cross":
         return openCrossDeviceModal("computer");
       case "cleanup":
