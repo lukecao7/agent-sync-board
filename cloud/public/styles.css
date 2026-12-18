@@ -3508,6 +3508,22 @@ a.link {
   gap: 10px;
   margin-bottom: 14px;
 }
+.os-picker-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px 12px;
+  margin-bottom: 12px;
+  font-size: 13px;
+  color: var(--sub);
+}
+.guide-note.is-tight {
+  margin-bottom: 0;
+}
+.auth-sub.is-tight {
+  margin-top: 0;
+}
 .onboard-bar .modal-tabs {
   margin-bottom: 0;
   flex: 0 0 auto;
