@@ -180,6 +180,38 @@ class WindowsCompatibilityTests(unittest.TestCase):
             # User skills are strictly preserved after uninstall
             self.assertTrue((home / ".workbuddy/skills/cn-writer/SKILL.md").is_file())
 
+    def test_build_user_prompts_supports_windows_and_sync_folder(self):
+        mac = helper.build_user_prompts(
+            board_origin="https://agentsync.vip",
+            github_repo="alice/agent-sync-data",
+            sync_folder_label="iCloud 云盘",
+            sync_folder_path="~/Library/Mobile Documents/com~apple~CloudDocs/AgentSync",
+            target_os="macOS",
+        )
+        self.assertIn("iCloud / 同步文件夹", mac["install_single"])
+        self.assertIn("Windows 预览版", mac["install_single"])
+        self.assertIn("--connect-folder", mac["enable_sync_folder"])
+        self.assertIn("--connect-folder", mac["join_sync_folder"])
+        self.assertIn("iCloud 云盘", mac["join_sync_folder"])
+        self.assertIn("python3 ~/.agent-sync/bin/agent_sync_helper.py --review-setup", mac["join_sync_folder"])
+        self.assertNotIn("那台 Mac", mac["enable_cross_device"])
+
+        win = helper.build_user_prompts(
+            board_origin="https://agentsync.vip",
+            github_repo="alice/agent-sync-data",
+            sync_folder_label="OneDrive",
+            sync_folder_path="~/OneDrive/AgentSync",
+            target_os="Windows",
+        )
+        self.assertIn("irm https://agentsync.vip/install/install.py | python -", win["install_single"])
+        self.assertIn("curl.exe -fsSL", win["install_single"])
+        self.assertIn("PowerShell", win["upgrade"])
+        self.assertNotIn("这台 Mac", win["upgrade"])
+        self.assertIn("python ~/.agent-sync/bin/agent_sync_helper.py --connect-folder", win["join_sync_folder"])
+        self.assertIn("OneDrive", win["join_sync_folder"])
+        self.assertIn("python ~/.agent-sync/bin/agent_sync_helper.py --join-github alice/agent-sync-data", win["join_second_device"])
+        self.assertEqual(win["uninstall_command"], "python ~/.agent-sync/bin/uninstall_helper.py")
+
 
 if __name__ == "__main__":
     unittest.main()

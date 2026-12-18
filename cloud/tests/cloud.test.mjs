@@ -330,8 +330,8 @@ test("both entry routes serve the app and upgrade prompts target the published h
   const demo = fs.readFileSync("api/_lib/demo-data.mjs", "utf8");
   assert.equal(demo.match(/export const HELPER_RELEASE = "([^"]+)"/)?.[1], version);
   const html = fs.readFileSync("public/index.html", "utf8");
-  assert.match(html, /\/styles\.css\?v=22/);
-  assert.match(html, /\/app\.js\?v=24/);
+  assert.match(html, /\/styles\.css\?v=23/);
+  assert.match(html, /\/app\.js\?v=25/);
 });
 
 test("installation, connecting and joining use separate prompts and the board route", () => {
@@ -356,7 +356,8 @@ test("installation, connecting and joining use separate prompts and the board ro
     assert.match(instruction, /跳过/);
   }
   assert.match(prompts.install_single, /upgraded 为 false/);
-  assert.match(prompts.install_single, /自动识别已有同步仓库/);
+  assert.match(prompts.install_single, /iCloud \/ 同步文件夹/);
+  assert.match(prompts.enable_cross_device, /自动识别.*已有.*同步仓库/);
   assert.ok(join.indexOf("--review-setup") > join.indexOf("connected_peers"));
   assert.ok(prompts.enable_cross_device.indexOf("--review-setup") > prompts.enable_cross_device.indexOf("ledger.ok"));
   assert.match(join, /--join-github alice\/sync-data/);
@@ -578,4 +579,24 @@ test("Windows Preview support exposes NTFS Junction fallback, Startup installer,
   assert.match(app, /Windows 预览版/);
   assert.match(app, /irm \$\{origin\}\/install\/install\.py \| \$\{py\}/);
   assert.match(app, /data-os-pick="Windows"/);
+  assert.match(app, /data-join-os="Windows"/);
+  assert.match(app, /data-gh-join-os="Windows"/);
+  assert.match(app, /function helperPyCmd\(/);
+  assert.match(app, /enable_sync_folder/);
+  assert.match(app, /join_sync_folder/);
+  assert.doesNotMatch(app, /盘点这台 Mac/);
+  assert.doesNotMatch(app, /把新指令词发给那台 Mac/);
+
+  const macPrompts = buildPublicPrompts("https://agentsync.vip", "alice/sync-data", "macOS", { label: "iCloud 云盘", path: "~/Library/Mobile Documents/com~apple~CloudDocs/AgentSync" });
+  assert.match(macPrompts.install_single, /iCloud \/ 同步文件夹/);
+  assert.match(macPrompts.install_single, /Windows 预览版/);
+  assert.match(macPrompts.enable_sync_folder, /--connect-folder/);
+  assert.match(macPrompts.join_sync_folder, /iCloud 云盘/);
+
+  const winPrompts = buildPublicPrompts("https://agentsync.vip", "alice/sync-data", "Windows", { label: "OneDrive", path: "~/OneDrive/AgentSync" });
+  assert.match(winPrompts.install_single, /irm https:\/\/agentsync\.vip\/install\/install\.py \| python -/);
+  assert.match(winPrompts.upgrade, /PowerShell/);
+  assert.match(winPrompts.join_sync_folder, /python ~\/\.agent-sync\/bin\/agent_sync_helper\.py --connect-folder/);
+  assert.match(winPrompts.join_second_device, /python ~\/\.agent-sync\/bin\/agent_sync_helper\.py --join-github alice\/sync-data/);
+  assert.equal(winPrompts.uninstall_command, "python ~/.agent-sync/bin/uninstall_helper.py");
 });
