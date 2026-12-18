@@ -46,7 +46,7 @@ import time
 from typing import Any
 from urllib.parse import parse_qs, urlparse
 
-HELPER_VERSION = "2.6.0"
+HELPER_VERSION = "2.7.0"
 DEFAULT_PORT = 4392
 WATCH_INTERVAL_SECONDS = 300
 SYNC_COOLDOWN_SECONDS = 8.0
@@ -128,6 +128,7 @@ CLIENT_ADAPTERS: list[dict[str, Any]] = [
         "name": "Cursor",
         "detect_dirs": ["~/.cursor"],
         "detect_apps": ["/Applications/Cursor.app"],
+        "detect_apps_win": ["%LOCALAPPDATA%\\Programs\\cursor\\Cursor.exe"],
         "skill_dirs": ["~/.cursor/skills"],
         "primary_skill_dir": "~/.cursor/skills",
         "rule_targets": [
@@ -298,35 +299,135 @@ def sha256_text_short(text: str, length: int = 12) -> str:
 
 
 def expand_path(raw: str, home: Path) -> Path:
-    if raw.startswith("~/"):
-        return home / raw[2:]
-    if raw == "~":
+    text = str(raw or "")
+    if sys.platform == "win32":
+        text = os.path.expandvars(text)
+    if text.startswith(("~/", "~\\")):
+        return home / text[2:]
+    if text == "~":
         return home
-    return Path(raw).expanduser()
+    return Path(text).expanduser()
 
 
 def scrub_home_path(text: str, home: Path) -> str:
     out = str(text)
     candidates: list[str] = []
     for cand in (home, home.resolve()):
-        s = str(cand)
-        if s and s != "/" and s not in candidates:
-            candidates.append(s)
+        for variant in (str(cand), cand.as_posix()):
+            if variant and variant not in ("/", "\\") and variant not in candidates:
+                candidates.append(variant)
     for h in sorted(candidates, key=len, reverse=True):
-        out = out.replace(h, "~")
+        if sys.platform == "win32":
+            out = re.sub(re.escape(h), "~", out, flags=re.IGNORECASE)
+        else:
+            out = out.replace(h, "~")
     if home.name:
         out = out.replace(f"/Users/{home.name}", "~").replace(f"/home/{home.name}", "~")
+        out = re.sub(rf"[A-Za-z]:\\Users\\{re.escape(home.name)}(?=[\\/]|$)", "~", out, flags=re.IGNORECASE)
+    if "~\\" in out:
+        out = re.sub(r"~\\([^\s\"']*)", lambda m: "~/" + m.group(1).replace("\\", "/"), out)
     return out
+
+
+def _safe_chmod(path: Path | str, mode: int) -> None:
+    if sys.platform == "win32":
+        return
+    try:
+        os.chmod(path, mode)
+    except OSError:
+        pass
+
+
+def _is_win_junction(path: Path) -> bool:
+    if sys.platform != "win32":
+        return False
+    isj = getattr(os.path, "isjunction", None)
+    if callable(isj):
+        try:
+            return bool(isj(path))
+        except OSError:
+            return False
+    try:
+        st = os.lstat(path)
+        return bool(getattr(st, "st_reparse_tag", 0) == 0xA0000003)
+    except OSError:
+        return False
+
+
+def is_dir_link(path: Path) -> bool:
+    try:
+        if path.is_symlink():
+            return True
+    except OSError:
+        pass
+    return _is_win_junction(path)
+
+
+def read_dir_link_target(path: Path) -> str:
+    try:
+        return str(os.readlink(path))
+    except OSError:
+        try:
+            return str(path.resolve())
+        except OSError:
+            return str(path)
+
+
+def remove_dir_or_link(path: Path) -> None:
+    """Remove a symlink, Windows NTFS Junction, file, or regular dir without ever following links."""
+    if not os.path.lexists(path):
+        return
+    try:
+        if path.is_symlink() or path.is_file():
+            path.unlink()
+            return
+    except OSError:
+        pass
+    if _is_win_junction(path):
+        os.rmdir(path)
+        return
+    shutil.rmtree(path)
+
+
+def link_or_copy_skill_dir(source: Path, target: Path) -> str:
+    """Link `target` to `source` across macOS, Linux, and Windows (no admin required on Windows)."""
+    if sys.platform != "win32":
+        os.symlink(str(source), str(target))
+        return "symlink"
+    try:
+        os.symlink(str(source), str(target), target_is_directory=True)
+        return "symlink"
+    except OSError:
+        pass
+    creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+    try:
+        proc = subprocess.run(
+            ["cmd", "/c", "mklink", "/J", str(target), str(source)],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=10.0,
+            creationflags=creationflags,
+        )
+        if proc.returncode == 0 and is_dir_link(target):
+            return "junction"
+    except (OSError, subprocess.SubprocessError):
+        pass
+    if os.path.lexists(target):
+        remove_dir_or_link(target)
+    _copy_dir_clean(source, target)
+    return "copy"
 
 
 def atomic_write(path: Path, content: str, mode: int | None = None) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.", dir=str(path.parent))
     try:
-        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+        with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as handle:
             handle.write(content)
         if mode is not None:
-            os.chmod(tmp_name, mode)
+            _safe_chmod(tmp_name, mode)
         os.replace(tmp_name, path)
     except Exception:
         if os.path.exists(tmp_name):
@@ -516,16 +617,27 @@ def _build_cmd_env(args: list[str], *, git_index: Path | None = None) -> dict[st
                 env[f"GIT_CONFIG_VALUE_{cfg_n}"] = cfg_val
                 cfg_n += 1
         env["GIT_CONFIG_COUNT"] = str(cfg_n)
-    extra_paths = [
-        str(Path.home() / ".local/bin"),
-        "/opt/homebrew/bin",
-        "/usr/local/bin",
-        "/usr/bin",
-        "/bin",
-    ]
-    cur_path = env.get("PATH", "")
-    parts = [p for p in extra_paths if p not in cur_path.split(":")]
-    env["PATH"] = ":".join(parts + ([cur_path] if cur_path else []))
+    if sys.platform != "win32":
+        extra_paths = [
+            str(Path.home() / ".local/bin"),
+            "/opt/homebrew/bin",
+            "/usr/local/bin",
+            "/usr/bin",
+            "/bin",
+        ]
+        cur_path = env.get("PATH", "")
+        parts = [p for p in extra_paths if p not in cur_path.split(os.pathsep)]
+        env["PATH"] = os.pathsep.join(parts + ([cur_path] if cur_path else []))
+    else:
+        win_extra = [
+            r"C:\Program Files\Git\cmd",
+            r"C:\Program Files\GitHub CLI",
+        ]
+        cur_path = env.get("PATH", "")
+        cur_lower = {p.lower() for p in cur_path.split(os.pathsep) if p}
+        add_win = [p for p in win_extra if os.path.isdir(p) and p.lower() not in cur_lower]
+        if add_win:
+            env["PATH"] = os.pathsep.join(([cur_path] if cur_path else []) + add_win)
     if not env.get("https_proxy") and not env.get("HTTPS_PROXY"):
         sys_proxies = detect_macos_system_proxies()
         if sys_proxies:
@@ -536,14 +648,20 @@ def _build_cmd_env(args: list[str], *, git_index: Path | None = None) -> dict[st
 
 def run_cmd(args: list[str], cwd: Path | None = None, timeout: float = 25.0, *, git_index: Path | None = None) -> subprocess.CompletedProcess[str]:
     env = _build_cmd_env(args, git_index=git_index)
+    kwargs: dict[str, Any] = {}
+    if sys.platform == "win32":
+        kwargs["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0)
     try:
         return subprocess.run(
             args,
             cwd=str(cwd) if cwd else None,
             capture_output=True,
             text=True,
+            encoding="utf-8",
+            errors="replace",
             timeout=timeout,
             env=env,
+            **kwargs,
         )
     except subprocess.TimeoutExpired as exc:
         return subprocess.CompletedProcess(
@@ -607,7 +725,8 @@ def detect_default_device_identity(home: Path) -> dict[str, str]:
     host_fallback = socket.gethostname().split(".")[0]
     display_name = comp_name or local_host or host_fallback or "本机电脑"
     # A computer's name isn't a unique or immutable identifier.
-    device_id = "mac-" + secrets.token_hex(10)
+    prefix = "mac-" if sys.platform == "darwin" else ("win-" if sys.platform == "win32" else "pc-")
+    device_id = prefix + secrets.token_hex(10)
     plat = f"macOS · {platform.machine()}" if sys.platform == "darwin" else f"{platform.system()} · {platform.machine()}"
     return {"id": device_id, "display_name": display_name, "platform": plat}
 
@@ -843,6 +962,11 @@ def validate_sync_folder_path(home: Path, raw_path: str, cfg: dict[str, Any]) ->
         home_resolved / ".ssh",
         home_resolved / ".gnupg",
     ]
+    if sys.platform == "win32":
+        for env_key in ("SystemRoot", "ProgramFiles", "ProgramFiles(x86)"):
+            val = os.environ.get(env_key)
+            if val:
+                forbidden_roots.append(Path(val))
     for fb in forbidden_roots:
         try:
             fbr = fb.resolve()
@@ -2503,10 +2627,7 @@ def _copy_dir_clean(src: Path, dst: Path) -> None:
         out_p.write_bytes(raw)
         orig = src.resolve() / rel
         if orig.is_file() and os.access(orig, os.X_OK):
-            try:
-                os.chmod(out_p, 0o755)
-            except OSError:
-                pass
+            _safe_chmod(out_p, 0o755)
 
 
 def folder_publish_ledger(
@@ -2843,6 +2964,10 @@ def is_adapter_installed(home: Path, adapter: dict[str, Any]) -> bool:
     for app in adapter.get("detect_apps") or []:
         if Path(app).exists():
             return True
+    if sys.platform == "win32":
+        for app in adapter.get("detect_apps_win") or []:
+            if expand_path(app, home).exists():
+                return True
     return False
 
 
@@ -3031,7 +3156,7 @@ def _collect_device_snapshot_inner(
                 "path": p,
                 "sha": c_sha,
                 "mtime": c_mtime or "",
-                "is_symlink": p.is_symlink(),
+                "is_symlink": is_dir_link(p),
             }
             if best_path is None or (c_mtime or "") > best_mtime:
                 best_path = p
@@ -3830,7 +3955,7 @@ def collect_skill_locations(
             if display_path in seen:
                 continue
             seen.add(display_path)
-            is_link = path.is_symlink()
+            is_link = is_dir_link(path)
             target_path = scrub_home_path(str(path.resolve()), home) if is_link else None
             locations.append(
                 {
@@ -4007,8 +4132,8 @@ def backup_item(src: Path, backup_root: Path, rel_name: str) -> None:
         return
     dst = backup_root / rel_name
     dst.parent.mkdir(parents=True, exist_ok=True)
-    if src.is_symlink():
-        dst.with_suffix(dst.suffix + ".symlink.txt").write_text(str(os.readlink(src)) + "\n", encoding="utf-8")
+    if is_dir_link(src):
+        dst.with_suffix(dst.suffix + ".symlink.txt").write_text(read_dir_link_target(src) + "\n", encoding="utf-8")
     elif src.is_dir():
         shutil.copytree(src, dst, symlinks=True, dirs_exist_ok=True)
     else:
@@ -4018,9 +4143,9 @@ def backup_item(src: Path, backup_root: Path, rel_name: str) -> None:
 def copy_skill_to_store(src: Path, store_skill_dir: Path, backup_root: Path) -> None:
     if src.resolve() == store_skill_dir.resolve():
         return
-    if store_skill_dir.exists():
+    if os.path.lexists(store_skill_dir):
         backup_item(store_skill_dir, backup_root, f"store-skills/{store_skill_dir.name}")
-        shutil.rmtree(store_skill_dir)
+        remove_dir_or_link(store_skill_dir)
     store_skill_dir.mkdir(parents=True, exist_ok=True)
     for rel, raw in read_skill_dir_files(src):
         out_p = store_skill_dir / rel
@@ -4028,7 +4153,7 @@ def copy_skill_to_store(src: Path, store_skill_dir: Path, backup_root: Path) -> 
         out_p.write_bytes(raw)
         orig = src.resolve() / rel
         if orig.is_file() and os.access(orig, os.X_OK):
-            os.chmod(out_p, 0o755)
+            _safe_chmod(out_p, 0o755)
 
 
 def align_skill_symlinks_local(
@@ -4054,18 +4179,15 @@ def align_skill_symlinks_local(
         skills_root.mkdir(parents=True, exist_ok=True)
         target = skills_root / skill_name
         try:
-            if target.is_symlink() and target.resolve() == source_resolved:
+            if is_dir_link(target) and target.resolve() == source_resolved:
                 linked.append(adapter["name"])
                 continue
         except OSError:
             pass
         if os.path.lexists(target):
             backup_item(target, backup_root, f"clients/{cid}/{skill_name}")
-            if target.is_symlink() or target.is_file():
-                target.unlink()
-            else:
-                shutil.rmtree(target)
-        os.symlink(str(source_resolved), str(target))
+            remove_dir_or_link(target)
+        link_or_copy_skill_dir(source_resolved, target)
         linked.append(adapter["name"])
     return linked
 
@@ -4395,6 +4517,10 @@ def apply_removal(home: Path, repo: Path, cfg: dict, plan: dict, backup: Path) -
         if [scrub_home_path(scrub_home_path(str(t), home.resolve()), home) for t in targets] != plan["files"]:
             raise RuntimeError("本机技能位置已变化，请刷新。")
         for i, src in enumerate(targets):
+            if _is_win_junction(src):
+                backup_item(src, backup, f"{i}/{name}")
+                remove_dir_or_link(src)
+                continue
             dest = backup / str(i) / name
             dest.parent.mkdir(parents=True, exist_ok=True)
             src.rename(dest)
@@ -4547,6 +4673,10 @@ def folder_apply_removal(home: Path, folder: Path, cfg: dict[str, Any], plan: di
         if [scrub_home_path(scrub_home_path(str(t), home.resolve()), home) for t in targets] != plan["files"]:
             raise RuntimeError("本机技能位置已变化，请刷新。")
         for i, src in enumerate(targets):
+            if _is_win_junction(src):
+                backup_item(src, backup, f"{i}/{name}")
+                remove_dir_or_link(src)
+                continue
             dest = backup / str(i) / name
             dest.parent.mkdir(parents=True, exist_ok=True)
             src.rename(dest)
@@ -6088,7 +6218,7 @@ def _materialize_repo_skill_symlinks(
             if not skills_root.is_dir():
                 continue
             for entry in sorted(skills_root.iterdir()):
-                if entry in seen_paths or not entry.is_symlink():
+                if entry in seen_paths or not is_dir_link(entry):
                     continue
                 seen_paths.add(entry)
                 try:
@@ -6101,12 +6231,12 @@ def _materialize_repo_skill_symlinks(
                     resolved.relative_to(old_root)
                 except ValueError:
                     continue
-                orig_link = os.readlink(entry)
+                orig_link = read_dir_link_target(entry)
                 backup_item(entry, backup_root, f"switch-links/{adapter['id']}/{entry.name}")
                 stage_dir = Path(tempfile.mkdtemp(prefix=f".materialize-{entry.name}-", dir=str(skills_root)))
                 try:
                     shutil.copytree(resolved, stage_dir, dirs_exist_ok=True, symlinks=True)
-                    entry.unlink()
+                    remove_dir_or_link(entry)
                     stage_dir.rename(entry)
                     restored_links.append((entry, orig_link))
                 except OSError:
@@ -6275,10 +6405,10 @@ def bind_github_repo(home: Path, repo_slug: str, *, local_repo_dir: Path | None 
                 pass
         for entry, orig_link in reversed(materialized_links):
             try:
-                if entry.is_dir() and not entry.is_symlink():
+                if entry.is_dir() and not is_dir_link(entry):
                     shutil.rmtree(entry, ignore_errors=True)
                 if not os.path.lexists(entry):
-                    entry.symlink_to(orig_link)
+                    link_or_copy_skill_dir(Path(orig_link), entry)
             except OSError:
                 pass
         return {"ok": False, "error": str(exc)}
@@ -6367,6 +6497,7 @@ class HelperRuntime:
         self.last_sync_at: str | None = None
         self.last_error: str | None = None
         self.last_result: dict[str, Any] = {}
+        self.server: ThreadingHTTPServer | None = None
 
     def _set_active_action(
         self,
@@ -6481,6 +6612,7 @@ class HelperRuntime:
             "device_id": cfg["device_id"],
             "display_name": cfg["display_name"],
             "platform": cfg["platform"],
+            "os_family": "macos" if sys.platform == "darwin" else ("windows" if sys.platform == "win32" else "linux"),
             "syncing": self.syncing,
             "active_action": self.active_action,
             "last_sync_at": self.last_sync_at,
@@ -6706,7 +6838,7 @@ def make_handler(runtime: HelperRuntime):
             try:
                 target = (runtime.web_dir / rel_path).resolve()
                 root = runtime.web_dir.resolve()
-                if not str(target).startswith(str(root) + os.sep) or not target.is_file():
+                if not target.is_relative_to(root) or not target.is_file():
                     self._send_json({"ok": False, "error": "Not found"}, HTTPStatus.NOT_FOUND)
                     return
                 data = target.read_bytes()
@@ -6880,6 +7012,16 @@ def make_handler(runtime: HelperRuntime):
                 self._send_json(res, status, origin)
                 return
 
+            if parsed.path == "/shutdown":
+                if self.headers.get("X-Agent-Sync-Confirm") != "1":
+                    self._send_json({"ok": False, "error": "缺少显式确认标识"}, HTTPStatus.FORBIDDEN, origin)
+                    return
+                self._send_json({"ok": True, "stopping": True}, HTTPStatus.OK, origin)
+                srv = runtime.server
+                if srv is not None:
+                    threading.Thread(target=srv.shutdown, name="agent-sync-shutdown", daemon=True).start()
+                return
+
             self._send_json({"ok": False, "error": "Not found"}, HTTPStatus.NOT_FOUND, origin)
 
         def do_HEAD(self) -> None:
@@ -6891,11 +7033,17 @@ def make_handler(runtime: HelperRuntime):
 def create_helper_server(home: Path, port: int = DEFAULT_PORT, repo_override: Path | None = None) -> tuple[ThreadingHTTPServer, HelperRuntime]:
     runtime = HelperRuntime(home=home, port=port, repo_override=repo_override)
     server = ThreadingHTTPServer(("127.0.0.1", port), make_handler(runtime))
+    runtime.server = server
     return server, runtime
 
 
 def serve_daemon(home: Path, port: int, watch_interval: int, repo_override: Path | None = None) -> int:
     server, runtime = create_helper_server(home=home, port=port, repo_override=repo_override)
+    pid_file = agent_sync_dir(home) / "logs" / "helper.pid"
+    try:
+        atomic_write(pid_file, f"{os.getpid()}\n")
+    except OSError:
+        pass
 
     if watch_interval > 0:
         def _watch() -> None:
@@ -6929,10 +7077,21 @@ def serve_daemon(home: Path, port: int, watch_interval: int, repo_override: Path
         pass
     finally:
         server.server_close()
+        try:
+            if pid_file.is_file() and pid_file.read_text(encoding="utf-8", errors="ignore").strip() == str(os.getpid()):
+                pid_file.unlink(missing_ok=True)
+        except OSError:
+            pass
     return 0
 
 
 def main() -> int:
+    for stream in (sys.stdout, sys.stderr):
+        if hasattr(stream, "reconfigure"):
+            try:
+                stream.reconfigure(encoding="utf-8", errors="replace")
+            except Exception:
+                pass
     parser = argparse.ArgumentParser(description="Agent Sync standalone local helper & board server.")
     parser.add_argument("--serve", action="store_true", help="Run localhost API + web UI daemon on 127.0.0.1.")
     parser.add_argument("--port", type=int, default=int(os.environ.get("AGENT_SYNC_HELPER_PORT", str(DEFAULT_PORT))))

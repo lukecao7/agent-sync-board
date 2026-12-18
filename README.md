@@ -10,13 +10,23 @@
   - **iCloud 云盘 / 同步文件夹模式（免翻墙）**：直接复用 Mac 自带 iCloud 云盘，或坚果云、OneDrive 等本地双向同步文件夹，无需注册 GitHub、零第三方服务器。
   - **GitHub 私有库模式**：绑定自己的 GitHub 私有仓库，带完整 Git 历史，也支持手机或未装助手的浏览器直连只读查看（凭据仅存浏览器本地，可选本机口令加密）。
 
-## 快速安装（macOS 和 Python 3）
+## 快速安装（macOS 与 Windows 预览版，需 Python 3）
 
-直接把下面命令（或网页上的安装 Prompt）交给任意 AI 工具，或在终端执行：
+直接把下面命令（或网页上的安装 Prompt）交给任意 AI 工具，或在终端 / PowerShell 执行：
+
+**macOS：**
 
 ```sh
 curl -fsSL https://agentsync.vip/install/install.py | python3 - --base-url https://agentsync.vip
 ```
+
+**Windows（预览版 · 免管理员权限）：**
+
+```powershell
+irm https://agentsync.vip/install/install.py | python - --base-url https://agentsync.vip
+```
+
+> Windows 预览版会自动使用免管理员权限的 NTFS 目录联接（Junction），并写入当前用户的 Startup 启动脚本实现无黑窗后台自启；如遇路径或同步问题欢迎在网页右上角「反馈」或 GitHub Issues 留言。
 
 首次访问[首页](https://agentsync.vip/)会直接展示说明和示例看板，不主动弹出本地网络权限提示；已连接过本机助手的浏览器访问首页或点击右上角「我的看板」时自动进入[我的看板](https://agentsync.vip/board)，也可随时直接打开 <http://127.0.0.1:4392/>。
 

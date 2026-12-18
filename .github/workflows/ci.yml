@@ -1,0 +1,45 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  python-tests:
+    name: Python Helper (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-latest, windows-latest]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Run Sync Folder & Windows tests
+        run: python -m unittest test_sync_folder.py test_windows.py -v
+      - name: Run full scanner & GitHub connection suite on macOS
+        if: runner.os == 'macOS'
+        run: python -m unittest test_scanner.py test_connections.py -q
+
+  cloud-and-audit:
+    name: Cloud UI & Privacy Audit
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+      - name: Verify release bundle sync and privacy audit
+        run: |
+          python3 build_cloud_bundle.py
+          git diff --exit-code cloud/public
+      - name: Run Cloud & UI tests
+        working-directory: cloud
+        run: node --test tests/*.test.mjs

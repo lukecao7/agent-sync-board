@@ -330,8 +330,8 @@ test("both entry routes serve the app and upgrade prompts target the published h
   const demo = fs.readFileSync("api/_lib/demo-data.mjs", "utf8");
   assert.equal(demo.match(/export const HELPER_RELEASE = "([^"]+)"/)?.[1], version);
   const html = fs.readFileSync("public/index.html", "utf8");
-  assert.match(html, /\/styles\.css\?v=21/);
-  assert.match(html, /\/app\.js\?v=23/);
+  assert.match(html, /\/styles\.css\?v=22/);
+  assert.match(html, /\/app\.js\?v=24/);
 });
 
 test("installation, connecting and joining use separate prompts and the board route", () => {
@@ -556,4 +556,26 @@ test("sync folder mode (iCloud / Nutstore / OneDrive) exposes UI flow, CSS cards
 
   const css = fs.readFileSync("public/styles.css", "utf8");
   assert.match(css, /\.folder-card\s*\{/);
+});
+
+test("Windows Preview support exposes NTFS Junction fallback, Startup installer, shutdown endpoint, and OS switcher", () => {
+  const helper = fs.readFileSync("public/install/agent_sync_helper.py", "utf8");
+  assert.match(helper, /def link_or_copy_skill_dir\(/);
+  assert.match(helper, /def remove_dir_or_link\(/);
+  assert.match(helper, /mklink", "\/J"/);
+  assert.match(helper, /if parsed\.path == "\/shutdown":/);
+
+  const installPy = fs.readFileSync("public/install/install.py", "utf8");
+  assert.match(installPy, /def _windows_startup_vbs_path\(/);
+  assert.match(installPy, /def _start_windows_daemon\(/);
+  assert.match(installPy, /platform_preview/);
+
+  const uninstallPy = fs.readFileSync("public/install/uninstall.py", "utf8");
+  assert.match(uninstallPy, /def _stop_windows_helper\(/);
+  assert.match(uninstallPy, /AgentSyncHelper\.vbs/);
+
+  const app = fs.readFileSync("public/app.js", "utf8");
+  assert.match(app, /Windows 预览版/);
+  assert.match(app, /irm \$\{origin\}\/install\/install\.py \| \$\{py\}/);
+  assert.match(app, /data-os-pick="Windows"/);
 });
