@@ -3263,7 +3263,7 @@ a.link {
 .os-notice {
   display: flex;
   flex-wrap: wrap;
-  align-items: center;
+  align-items: flex-start;
   gap: 8px 10px;
   padding: 10px 15px;
   margin: 0 0 14px;
@@ -3272,9 +3272,16 @@ a.link {
   border: 1px solid var(--line);
   color: var(--text);
   font-size: 13px;
+  line-height: 1.55;
 }
 .os-notice .i {
   color: var(--blue);
+  flex: 0 0 auto;
+  margin-top: 2px;
+}
+.os-notice > span {
+  flex: 1 1 240px;
+  min-width: 0;
 }
 .os-notice .link {
   margin-left: auto;
@@ -3500,6 +3507,15 @@ a.link {
   justify-content: space-between;
   gap: 10px;
   margin-bottom: 14px;
+}
+.onboard-bar .modal-tabs {
+  margin-bottom: 0;
+  flex: 0 0 auto;
+}
+.onboard-bar .modal-tab {
+  flex: 0 0 auto;
+  white-space: nowrap;
+  padding: 7px 12px;
 }
 .os-switch {
   display: inline-flex;

@@ -3098,7 +3098,7 @@
         : `curl -fsSL ${origin}/install/install.py | python3 - --base-url ${origin}`;
       const uninstallCmd = prompts.uninstall_command || (isWin ? "python ~/.agent-sync/bin/uninstall_helper.py" : "python3 ~/.agent-sync/bin/uninstall_helper.py");
       const winNote = isWin
-        ? `<div class="os-notice" style="margin:0 0 12px">${svg("Info", 16)}<span><strong>Windows 预览版：</strong>无需管理员权限（自动使用 NTFS 目录联接），遇到目录路径或同步问题欢迎点右上角反馈图标告知我们。</span></div>`
+        ? `<div class="os-notice">${svg("Info", 16)}<span><strong>Windows 预览版：</strong>无需管理员权限（自动使用 NTFS 目录联接），遇到目录路径或同步问题欢迎点右上角反馈图标告知我们。</span></div>`
         : "";
       if (tab === "prompt") {
         return `
@@ -3125,7 +3125,7 @@
       return `
         ${winNote}
         <div class="modal-meta">
-          <span>也可以直接在 ${isWin ? "Windows PowerShell" : "macOS 终端"} 运行这一行安装命令</span>
+          <span>也可以直接在 ${isWin ? "Windows PowerShell" : "macOS 终端"} 运行安装命令</span>
           <button id="btn-copy-cmd" class="btn-navy" type="button">复制${isWin ? " PowerShell " : "终端"}命令</button>
         </div>
         <pre class="prompt-pre">${esc(cmdLine)}</pre>
@@ -3153,7 +3153,7 @@
           : `curl -fsSL ${origin}/install/install.py | python3 - --base-url ${origin}`;
       elModalBody.innerHTML = `
         <div class="onboard-bar">
-          <div class="modal-tabs" style="margin-bottom:0">
+          <div class="modal-tabs">
             <button class="modal-tab ${tab === "prompt" ? "active" : ""}" type="button" data-otab="prompt">安装指令词</button>
             <button class="modal-tab ${tab === "manual" ? "active" : ""}" type="button" data-otab="manual">终端命令与卸载</button>
           </div>
