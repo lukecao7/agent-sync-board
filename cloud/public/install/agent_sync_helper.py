@@ -5760,6 +5760,9 @@ def sanitize_snapshot_for_ledger(snap: dict[str, Any], home: Path) -> dict[str, 
     clean["skills"] = filtered_skills
     # Rule text is shared only by an explicit upload, never by device discovery.
     clean.get("rules", {}).pop("digest", None)
+    # Never leak local absolute sync folder paths into cross-device ledger snapshots.
+    if isinstance(clean.get("repo"), dict):
+        clean["repo"].pop("path", None)
 
     def scrub_val(v: Any) -> Any:
         if isinstance(v, str):
