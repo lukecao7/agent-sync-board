@@ -6937,10 +6937,34 @@ def make_handler(runtime: HelperRuntime):
             if self.command != "HEAD":
                 self.wfile.write(data)
 
+        def _drain_oversized_body(self, length: int) -> None:
+            # Drain a bounded prefix so BSD/macOS loopback sockets send a clean FIN
+            # instead of RST when rejecting oversized POST bodies with 400.
+            remaining = min(max(length, 0), 1024 * 1024)
+            prev_timeout = self.connection.gettimeout()
+            try:
+                self.connection.settimeout(2.0)
+                while remaining > 0:
+                    chunk = self.rfile.read1(min(remaining, 65536))
+                    if not chunk:
+                        break
+                    remaining -= len(chunk)
+            except OSError:
+                pass
+            finally:
+                try:
+                    self.connection.settimeout(prev_timeout)
+                except OSError:
+                    pass
+
         def _read_json_body(self) -> dict[str, Any] | None:
             try:
                 length = int(self.headers.get("Content-Length", "0"))
-                if length < 0 or length > 262144:
+                if length < 0:
+                    return None
+                if length > 262144:
+                    self.close_connection = True
+                    self._drain_oversized_body(length)
                     return None
                 raw = self.rfile.read(length) if length else b""
                 return json.loads(raw.decode("utf-8")) if raw else {}
