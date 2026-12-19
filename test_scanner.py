@@ -10,6 +10,7 @@ import sys
 import tempfile
 import threading
 import unittest
+from unittest import mock
 from urllib.error import HTTPError
 from urllib.request import Request, urlopen
 
@@ -653,8 +654,9 @@ class TestAgentSyncV1(unittest.TestCase):
             self._write(home / ".agent-sync/bin/__pycache__/stale.pyc", "bad")
             self._write(home / ".agent-sync/web/legacy_bundle.js", "old")
 
-            # Run idempotent reinstall/upgrade
-            res = install_helper.install_helper(home=home, base_url="https://agentsync.vip", skip_launchctl=True)
+            # Run idempotent reinstall/upgrade against the simulated macOS LaunchAgent layout
+            with mock.patch.object(install_helper.sys, "platform", "darwin"):
+                res = install_helper.install_helper(home=home, base_url="https://agentsync.vip", skip_launchctl=True)
             self.assertTrue(res["ok"])
             self.assertTrue(res["upgraded"])
             self.assertEqual(res["mode"], "github")
