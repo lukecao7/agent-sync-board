@@ -1402,7 +1402,7 @@
           ? `<div class="os-notice" role="note">${svg("Info", 16)}<span>检测到 Linux，当前一键自启安装器支持 macOS 与 Windows（预览版），Linux 可在终端加 --skip-launchctl 手动运行。</span>${command("feedback-feature", "留言反馈" + svg("ChevronRight", 14), "link")}</div>`
           : "";
     return `<section class="hero setup"><div class="intro"><h1>统一管理并同步你的 AI Skills</h1>
-      <p>把分散在各工具隐藏目录里的 Skills、全局规则与定时任务收到一张看板。<br>在 Antigravity、Codex、WorkBuddy、Claude Code 等工具间一键对齐，换电脑支持 iCloud 云盘 / 同步文件夹（免翻墙）或自己的 GitHub 私有库。</p>
+      <p>一屏盘点各工具 Skills，跨工具一键对齐，换电脑支持 iCloud 或 GitHub 同步。</p>
       <div class="ctas"><button class="primary" id="btn-hero-copy-prompt">${svg("Copy", 17)}<span aria-live="polite">${installLabel}</span></button>${command("install", "安装指南" + svg("ChevronRight", 15), "link")}</div>
       <div class="trust-strip" aria-label="核心特性">
         <a class="trust-item is-link" href="${REPO_URL}" target="_blank" rel="noopener noreferrer">${logo("github")}<span>免费开源（MIT）</span></a>
