@@ -1,6 +1,6 @@
 export const DEFAULT_BOARD_ORIGIN = "https://agentsync.vip";
-export const APP_VERSION = "2.7.1";
-export const HELPER_RELEASE = "2.7.1";
+export const APP_VERSION = "2.8.0";
+export const HELPER_RELEASE = "2.8.0";
 
 export function resolveRequestOrigin(req) {
   const host = String(req?.headers?.["x-forwarded-host"] || req?.headers?.host || "").trim();
@@ -181,6 +181,24 @@ export function buildDemoBoard(boardOrigin = DEFAULT_BOARD_ORIGIN) {
         mtime: "2026-12-10T09:20:00+08:00",
         github_synced: true,
         mounts: { antigravity: "symlink_ok", codex: "symlink_ok", workbuddy: "symlink_ok", claude_code: "symlink_ok" },
+        locations: [
+          { client_id: "antigravity", client_name: "Antigravity", path: "~/.agents/skills/ui-design-system", is_symlink: true },
+          { client_id: "codex", client_name: "Codex", path: "~/.codex/skills/ui-design-system", is_symlink: true },
+          { client_id: "workbuddy", client_name: "WorkBuddy", path: "~/.workbuddy/skills/ui-design-system", is_symlink: true },
+          { client_id: "claude_code", client_name: "Claude Code", path: "~/.claude/skills/ui-design-system", is_symlink: true },
+        ],
+        usage: {
+          hits_30d: 18,
+          hits_60d: 29,
+          last_used_at: "2026-12-10T09:20:00+08:00",
+          days_since_used: 0,
+          clients_used: ["antigravity", "codex", "workbuddy"],
+          tier: "frequent",
+          recommend_cleanup: false,
+          reason: "近 30 天使用 18 次",
+          scanned_sessions: 128,
+          window_days: 30,
+        },
       },
       {
         name: "plain-writing",
@@ -193,6 +211,24 @@ export function buildDemoBoard(boardOrigin = DEFAULT_BOARD_ORIGIN) {
         github_synced: true,
         mounts: { antigravity: "symlink_ok", codex: "symlink_ok", workbuddy: "outdated", claude_code: "symlink_ok" },
         mount_versions: { workbuddy: { sha: "old1111111", mtime: "2026-12-04T14:00:00+08:00" } },
+        locations: [
+          { client_id: "antigravity", client_name: "Antigravity", path: "~/.agents/skills/plain-writing", is_symlink: true },
+          { client_id: "codex", client_name: "Codex", path: "~/.codex/skills/plain-writing", is_symlink: true },
+          { client_id: "workbuddy", client_name: "WorkBuddy", path: "~/.workbuddy/skills/plain-writing", is_symlink: false },
+          { client_id: "claude_code", client_name: "Claude Code", path: "~/.claude/skills/plain-writing", is_symlink: true },
+        ],
+        usage: {
+          hits_30d: 34,
+          hits_60d: 58,
+          last_used_at: "2026-12-10T10:15:00+08:00",
+          days_since_used: 0,
+          clients_used: ["antigravity", "codex", "workbuddy", "claude_code"],
+          tier: "frequent",
+          recommend_cleanup: false,
+          reason: "近 30 天使用 34 次",
+          scanned_sessions: 128,
+          window_days: 30,
+        },
       },
       {
         name: "code-review-checklist",
@@ -204,6 +240,23 @@ export function buildDemoBoard(boardOrigin = DEFAULT_BOARD_ORIGIN) {
         mtime: "2026-12-09T18:10:00+08:00",
         github_synced: true,
         mounts: { antigravity: "missing", codex: "symlink_ok", workbuddy: "symlink_ok", claude_code: "symlink_ok" },
+        locations: [
+          { client_id: "codex", client_name: "Codex", path: "~/.codex/skills/code-review-checklist", is_symlink: true },
+          { client_id: "workbuddy", client_name: "WorkBuddy", path: "~/.workbuddy/skills/code-review-checklist", is_symlink: true },
+          { client_id: "claude_code", client_name: "Claude Code", path: "~/.claude/skills/code-review-checklist", is_symlink: true },
+        ],
+        usage: {
+          hits_30d: 6,
+          hits_60d: 11,
+          last_used_at: "2026-12-08T19:00:00+08:00",
+          days_since_used: 2,
+          clients_used: ["codex", "claude_code"],
+          tier: "frequent",
+          recommend_cleanup: false,
+          reason: "近 30 天使用 6 次",
+          scanned_sessions: 128,
+          window_days: 30,
+        },
       },
       {
         name: "git-release-flow",
@@ -215,6 +268,24 @@ export function buildDemoBoard(boardOrigin = DEFAULT_BOARD_ORIGIN) {
         mtime: "2026-12-10T10:05:00+08:00",
         github_synced: false,
         mounts: { antigravity: "symlink_ok", codex: "symlink_ok", workbuddy: "symlink_ok", claude_code: "symlink_ok" },
+        locations: [
+          { client_id: "antigravity", client_name: "Antigravity", path: "~/.agents/skills/git-release-flow", is_symlink: true },
+          { client_id: "codex", client_name: "Codex", path: "~/.codex/skills/git-release-flow", is_symlink: true },
+          { client_id: "workbuddy", client_name: "WorkBuddy", path: "~/.workbuddy/skills/git-release-flow", is_symlink: true },
+          { client_id: "claude_code", client_name: "Claude Code", path: "~/.claude/skills/git-release-flow", is_symlink: true },
+        ],
+        usage: {
+          hits_30d: 2,
+          hits_60d: 4,
+          last_used_at: "2026-12-05T14:20:00+08:00",
+          days_since_used: 5,
+          clients_used: ["codex"],
+          tier: "occasional",
+          recommend_cleanup: false,
+          reason: "近 30 天使用 2 次",
+          scanned_sessions: 128,
+          window_days: 30,
+        },
       },
       {
         name: "internal-deploy-helper",
@@ -232,8 +303,60 @@ export function buildDemoBoard(boardOrigin = DEFAULT_BOARD_ORIGIN) {
         mtime: "2026-12-08T16:30:00+08:00",
         github_synced: false,
         mounts: { antigravity: "symlink_ok", codex: "missing", workbuddy: "symlink_ok", claude_code: "symlink_ok" },
+        locations: [
+          { client_id: "antigravity", client_name: "Antigravity", path: "~/.agents/skills/internal-deploy-helper", is_symlink: true },
+          { client_id: "workbuddy", client_name: "WorkBuddy", path: "~/.workbuddy/skills/internal-deploy-helper", is_symlink: true },
+          { client_id: "claude_code", client_name: "Claude Code", path: "~/.claude/skills/internal-deploy-helper", is_symlink: true },
+        ],
+        usage: {
+          hits_30d: 9,
+          hits_60d: 14,
+          last_used_at: "2026-12-09T16:30:00+08:00",
+          days_since_used: 1,
+          clients_used: ["antigravity", "claude_code"],
+          tier: "frequent",
+          recommend_cleanup: false,
+          reason: "近 30 天使用 9 次",
+          scanned_sessions: 128,
+          window_days: 30,
+        },
+      },
+      {
+        name: "legacy-ppt-helper",
+        description: "早期装过的旧版 PPT 排版模板（长期未调用，可优先清理）",
+        category: "visual",
+        category_label: "视觉与设计",
+        scope: "shared",
+        content_sha_short: "d0e1f2a3b4",
+        mtime: "2026-10-18T11:20:00+08:00",
+        github_synced: false,
+        mounts: { antigravity: "synced_copy", codex: "synced_copy", workbuddy: "missing", claude_code: "missing" },
+        locations: [
+          { client_id: "antigravity", client_name: "Antigravity", path: "~/.agents/skills/legacy-ppt-helper", is_symlink: false },
+          { client_id: "codex", client_name: "Codex", path: "~/.codex/skills/legacy-ppt-helper", is_symlink: false },
+        ],
+        usage: {
+          hits_30d: 0,
+          hits_60d: 0,
+          last_used_at: null,
+          days_since_used: null,
+          clients_used: [],
+          tier: "unused",
+          recommend_cleanup: true,
+          reason: "近 30 天未使用 · 已闲置 53 天 · 建议清理",
+          scanned_sessions: 128,
+          window_days: 30,
+        },
       },
     ],
+    meta: {
+      usage_summary: {
+        scanned_sessions: 128,
+        window_days: 30,
+        recommended_cleanup_count: 1,
+        frequent_count: 4,
+      },
+    },
     automations: [
       {
         id: "demo-daily-dep-audit",
@@ -434,6 +557,21 @@ export function buildDemoBoard(boardOrigin = DEFAULT_BOARD_ORIGIN) {
         { client_id: "workbuddy", client_name: "WorkBuddy", path: "~/.workbuddy/skills/internal-deploy-helper", is_symlink: true, target: "~/.agent-sync/store/skills/internal-deploy-helper" },
         { client_id: "claude_code", client_name: "Claude Code", path: "~/.claude/skills/internal-deploy-helper", is_symlink: true, target: "~/.agent-sync/store/skills/internal-deploy-helper" },
       ],
+      usage: homeDevice.skills[4].usage,
+    },
+    "skill:legacy-ppt-helper": {
+      title: "legacy-ppt-helper",
+      subtitle: "早期装过的旧版 PPT 排版模板（长期未调用，可优先清理）",
+      updated_at: "2026-10-18T11:20:00+08:00",
+      markdown: "### 示例说明：基于本机使用率的闲置清理建议\n\nAgent Sync 会在本地只读扫描你近期在各 AI 工具里的调用记录（不上传聊天内容），把长期未调用且分散在多个隐藏目录的 Skills 标出来：\n\n- 一眼看清该技能装在哪些隐藏目录里\n- 在看板点击「整理与清理」可一键勾选所有建议清理项\n- 生成安全清理指令词交给 Agent，先完整备份再彻底清掉残留副本",
+      files: ["SKILL.md"],
+      file_count: 1,
+      scope: "shared",
+      locations: [
+        { client_id: "antigravity", client_name: "Antigravity", path: "~/.agents/skills/legacy-ppt-helper", is_symlink: false, target: null },
+        { client_id: "codex", client_name: "Codex", path: "~/.codex/skills/legacy-ppt-helper", is_symlink: false, target: null },
+      ],
+      usage: homeDevice.skills[5].usage,
     },
     "rule:global-rules": {
       title: "全局协作规则（示例）",
