@@ -156,6 +156,192 @@ class LocalSkillUsageTests(unittest.TestCase):
             self.assertEqual(u["tier"], "unknown")
             self.assertFalse(u["recommend_cleanup"])
 
+    def test_streaming_over_2mb_unicode_codex_opencode_claude_and_secure_cache(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp)
+            _write_skill(home / ".codex/skills", "zzz-tail-skill", "invoked past 2MB", age_days=40)
+            _write_skill(home / ".codex/skills", "文案润色", "chinese skill name", age_days=40)
+            _write_skill(home / ".codex/skills", "slash-skill", "triggered via event_msg", age_days=40)
+            _write_skill(home / ".codex/skills", "opencode-skill", "read by opencode json", age_days=40)
+            _write_skill(home / ".codex/skills", "false-pos-skill", "only in tool_result", age_days=40)
+
+            # 1) >2.2 MB Codex session with 100 bogus /noise tokens + tail invocation + stringified arguments + event_msg
+            sess_dir = home / ".codex/sessions/2026/12/19"
+            sess_dir.mkdir(parents=True)
+            filler = "x" * 4096
+            big_lines = [
+                json.dumps({
+                    "type": "event_msg",
+                    "payload": {
+                        "type": "user_message",
+                        "message": " ".join(f"/noise-tok-{i}" for i in range(100)) + " 请用 /slash-skill 处理一下",
+                    },
+                })
+            ]
+            for i in range(560):
+                big_lines.append(json.dumps({"type": "response_item", "payload": {"type": "assistant", "content": f"pad-{i}-{filler}"}}))
+            # Tail invocations past 2.2 MB
+            big_lines.append(json.dumps({
+                "type": "response_item",
+                "payload": {
+                    "type": "function_call",
+                    "name": "exec_command",
+                    "arguments": json.dumps({"cmd": "cat ~/.codex/skills/zzz-tail-skill/SKILL.md"}),
+                },
+            }))
+            big_lines.append(json.dumps({
+                "type": "response_item",
+                "payload": {
+                    "type": "function_call",
+                    "name": "exec_command",
+                    "arguments": json.dumps({"cmd": "cat ~/.codex/skills/文案润色/SKILL.md"}, ensure_ascii=False),
+                },
+            }))
+            big_file = sess_dir / "big-rollout.jsonl"
+            big_file.write_text("\n".join(big_lines) + "\n", encoding="utf-8")
+            self.assertGreater(big_file.stat().st_size, 2_200_000)
+
+            # 2) Claude Code session with tool_result inside role=user (must NOT trigger false-pos-skill)
+            cl_dir = home / ".claude/projects/demo"
+            cl_dir.mkdir(parents=True)
+            for i in range(4):
+                (cl_dir / f"s-{i}.jsonl").write_text(
+                    json.dumps({
+                        "type": "user",
+                        "message": {
+                            "role": "user",
+                            "content": [
+                                {
+                                    "type": "tool_result",
+                                    "content": "Found ~/.codex/skills/false-pos-skill/SKILL.md and /false-pos-skill",
+                                }
+                            ],
+                        },
+                    }) + "\n",
+                    encoding="utf-8",
+                )
+
+            # 3) OpenCode whole-file .json with state.input (hit) and state.output (must NOT hit)
+            oc_dir = home / ".config/opencode/storage/part"
+            oc_dir.mkdir(parents=True)
+            (oc_dir / "part1.json").write_text(
+                json.dumps({
+                    "type": "tool",
+                    "tool": "read",
+                    "state": {
+                        "input": {"filePath": "~/.config/opencode/skills/opencode-skill/SKILL.md"},
+                        "output": "Unrelated ~/.codex/skills/false-pos-skill/SKILL.md",
+                    },
+                }),
+                encoding="utf-8",
+            )
+
+            snap = helper.collect_device_snapshot(home=home)
+            by_name = {s["name"]: s for s in snap["skills"]}
+
+            self.assertEqual(by_name["zzz-tail-skill"]["usage"]["hits_30d"], 1)
+            self.assertEqual(by_name["文案润色"]["usage"]["hits_30d"], 1)
+            self.assertEqual(by_name["slash-skill"]["usage"]["hits_30d"], 1)
+            self.assertEqual(by_name["opencode-skill"]["usage"]["hits_30d"], 1)
+            self.assertEqual(by_name["false-pos-skill"]["usage"]["hits_30d"], 0)
+            self.assertTrue(by_name["false-pos-skill"]["usage"]["recommend_cleanup"])
+
+            # Verify usage-cache.json contains zero unmatched noise tokens and has 0o600 permissions on POSIX
+            cache_file = home / ".agent-sync/usage-cache.json"
+            self.assertTrue(cache_file.is_file())
+            cache_raw = cache_file.read_text(encoding="utf-8")
+            self.assertNotIn("noise-tok-", cache_raw)
+            if os.name != "nt":
+                self.assertEqual(cache_file.stat().st_mode & 0o777, 0o600)
+
+            # Verify get_item_detail does not corrupt or overwrite usage-cache.json known_skills
+            detail = helper.get_item_detail("skill", "zzz-tail-skill", home=home)
+            self.assertIsNotNone(detail)
+            self.assertEqual(detail["usage"]["hits_30d"], 1)
+            cache_after = json.loads(cache_file.read_text(encoding="utf-8"))
+            self.assertGreaterEqual(len(cache_after.get("known_skills", [])), 5)
+
+    def test_workbuddy_dedup_and_local_mtime_grace_and_multivariant_align_and_purge(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp)
+            # Multi-variant Trae + Trae CN with conflicting copies -> align clears local_conflict
+            _write_skill(home / ".trae/skills", "dual-skill", "newer v2", age_days=1)
+            _write_skill(home / ".trae-cn/skills", "dual-skill", "older v1", age_days=20)
+            (home / ".trae/skills/dual-skill/SKILL.md").write_text("---\nname: dual-skill\ndescription: v2\n---\nnew body\n", encoding="utf-8")
+
+            # WorkBuddy usage-log.json with stale >60d activeDays (ignored) + today hit + same-day trace (deduped)
+            wb_dir = home / ".workbuddy"
+            (wb_dir / "traces").mkdir(parents=True)
+            today_str = time.strftime("%Y-%m-%d")
+            (wb_dir / "usage-log.json").write_text(
+                json.dumps({
+                    "version": 1,
+                    "activeDays": ["2024-01-01", "2024-01-02", "2024-01-03", "2024-01-04", "2024-01-05", today_str],
+                    "skills": {
+                        "dual-skill": {"lastUsedDate": today_str, "recentDates": [today_str]},
+                    },
+                }),
+                encoding="utf-8",
+            )
+            (wb_dir / "traces/today.jsonl").write_text(
+                json.dumps({
+                    "type": "tool_use",
+                    "input": {"file_path": "~/.trae/skills/dual-skill/SKILL.md"},
+                }) + "\n",
+                encoding="utf-8",
+            )
+
+            # Folder sync with an old 45d folder skill that was just copied locally today -> must keep 14d grace period
+            sync_folder = home / "CloudSync"
+            _write_skill(sync_folder / "skills", "just-pulled", "old in cloud, fresh locally", age_days=45)
+            _write_skill(home / ".trae/skills", "just-pulled", "old in cloud, fresh locally", age_days=0)
+            # Ensure identical content so github_synced=True (folder_synced) while local disk mtime is today
+            (home / ".trae/skills/just-pulled/SKILL.md").write_text(
+                (sync_folder / "skills/just-pulled/SKILL.md").read_text(encoding="utf-8"),
+                encoding="utf-8",
+            )
+            cfg = helper.load_config(home)
+            cfg["mode"] = "folder"
+            cfg["sync_folder_dir"] = str(sync_folder)
+            helper.save_config(home, cfg)
+
+            # Add 5 codex sessions so scanned_sessions >= 5
+            cdir = home / ".codex/sessions/2026/12/19"
+            cdir.mkdir(parents=True)
+            for i in range(5):
+                (cdir / f"s{i}.jsonl").write_text('{"type":"event_msg","payload":{"type":"user_message","message":"hi"}}\n', encoding="utf-8")
+
+            snap1 = helper.collect_device_snapshot(home=home)
+            by_name1 = {s["name"]: s for s in snap1["skills"]}
+            # Trae + Trae CN initially conflict and BOTH locations are reported
+            self.assertTrue(by_name1["dual-skill"]["local_conflict"])
+            loc_paths = [l["path"] for l in by_name1["dual-skill"]["locations"]]
+            self.assertTrue(any(".trae/skills/dual-skill" in p for p in loc_paths))
+            self.assertTrue(any(".trae-cn/skills/dual-skill" in p for p in loc_paths))
+            # WorkBuddy same-day trace + usage-log.json deduplicated to 1 hit (not 2)
+            self.assertEqual(by_name1["dual-skill"]["usage"]["hits_30d"], 1)
+            # Stale 2024 activeDays must NOT inflate scanned_sessions (1 today + 1 trace + 5 codex = 7, not 12)
+            self.assertEqual(snap1["meta"]["usage_summary"]["scanned_sessions"], 7)
+            # just-pulled is fresh locally despite 45d sync folder mtime -> tier == "new", NOT recommend_cleanup
+            self.assertEqual(by_name1["just-pulled"]["usage"]["tier"], "new")
+            self.assertFalse(by_name1["just-pulled"]["usage"]["recommend_cleanup"])
+
+            # Aligning dual-skill updates BOTH ~/.trae and ~/.trae-cn and clears local_conflict
+            store_src = home / ".agent-sync/store/skills/dual-skill"
+            _write_skill(home / ".agent-sync/store/skills", "dual-skill", "canonical v2", age_days=0)
+            adapters = helper.get_all_adapters(cfg)
+            helper.align_skill_symlinks_local(home, adapters, store_src, "dual-skill", home / ".agent-sync/backups/test")
+            snap2 = helper.collect_device_snapshot(home=home)
+            by_name2 = {s["name"]: s for s in snap2["skills"]}
+            self.assertFalse(by_name2["dual-skill"]["local_conflict"])
+
+            # uninstall_helper(--purge-config) must clean up usage-cache.json
+            import uninstall_helper
+            cache_file = home / ".agent-sync/usage-cache.json"
+            self.assertTrue(cache_file.is_file())
+            uninstall_helper.uninstall_helper(home=home, purge_config=True, skip_launchctl=True)
+            self.assertFalse(cache_file.exists())
+
 
 if __name__ == "__main__":
     unittest.main()

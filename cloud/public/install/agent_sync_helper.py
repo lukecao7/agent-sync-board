@@ -2,12 +2,15 @@
 """Agent Sync Helper — Standalone local sync engine & localhost web board.
 
 Pure Python 3 standard library (zero external dependencies):
-- Discovers installed AI coding/assistant clients via a declarative adapter registry:
-  Claude Code, Cursor, Codex, Antigravity, WorkBuddy, OpenClaw, Hermes, OpenCode, Windsurf,
-  plus any user-defined `custom_clients` in `~/.agent-sync/config.json`.
+- Discovers installed AI coding/assistant clients via a declarative adapter registry (15 built-in
+  tools): Claude Code, Cursor, Codex, Antigravity, WorkBuddy, OpenClaw, Hermes, OpenCode,
+  Windsurf, Trae, Doubao Work, Qoder, Lingma, Qwen Code, CoPaw, plus any user-defined
+  `custom_clients` in `~/.agent-sync/config.json`.
 - Works in Single-Machine Local Mode out of the box (no Git, no GitHub, no password).
-- Progressively upgrades to Cross-Device GitHub Sync Mode when the user binds their own
-  private GitHub repository, reading peer snapshots from `origin/sync-ledger`.
+- Progressively upgrades to Cross-Device Sync via a local synced folder (iCloud Drive, OneDrive,
+  Nutstore, etc.) or the user's own private GitHub repository (`origin/sync-ledger`).
+- Computes privacy-safe, strictly local Skill usage statistics from local AI session logs to
+  recommend cleanup of long-unused Skills without ever uploading chat text or usage history.
 - Automatically classifies company-internal / sensitive skills using generalized heuristics
   (never hardcoded company names) so internal skills stay local-only by default while still
   allowing safe local alignment across AI clients on the same machine.
@@ -46,7 +49,7 @@ import time
 from typing import Any
 from urllib.parse import parse_qs, urlparse
 
-HELPER_VERSION = "2.8.0"
+HELPER_VERSION = "2.8.1"
 DEFAULT_PORT = 4392
 WATCH_INTERVAL_SECONDS = 300
 SYNC_COOLDOWN_SECONDS = 8.0
@@ -196,8 +199,10 @@ CLIENT_ADAPTERS: list[dict[str, Any]] = [
         "detect_dirs": ["~/.config/opencode", "~/.opencode"],
         "skill_dirs": ["~/.config/opencode/skills", "~/.opencode/skills"],
         "primary_skill_dir": "~/.config/opencode/skills",
+        "multi_variant_skill_dirs": True,
         "rule_targets": [
-            {"path": "~/.config/opencode/AGENTS.md", "format": "markdown_block"},
+            {"path": "~/.config/opencode/AGENTS.md", "format": "markdown_block", "only_if_parent_exists": True},
+            {"path": "~/.opencode/AGENTS.md", "format": "markdown_block", "only_if_parent_exists": True},
         ],
     },
     {
@@ -221,6 +226,7 @@ CLIENT_ADAPTERS: list[dict[str, Any]] = [
         ],
         "skill_dirs": ["~/.trae/skills", "~/.trae-cn/skills"],
         "primary_skill_dir": "~/.trae/skills",
+        "multi_variant_skill_dirs": True,
         "rule_targets": [
             {"path": "~/.trae/user_rules.md", "format": "markdown_block", "only_if_parent_exists": True},
             {"path": "~/.trae-cn/user_rules.md", "format": "markdown_block", "only_if_parent_exists": True},
@@ -246,6 +252,7 @@ CLIENT_ADAPTERS: list[dict[str, Any]] = [
         ],
         "skill_dirs_win": ["%APPDATA%\\DoubaoWork\\skills"],
         "primary_skill_dir": "~/.doubaowork/skills",
+        "multi_variant_skill_dirs": True,
         "rule_targets": [
             {"path": "~/.doubaowork/AGENTS.md", "format": "markdown_block", "only_if_parent_exists": True},
         ],
@@ -262,6 +269,7 @@ CLIENT_ADAPTERS: list[dict[str, Any]] = [
         ],
         "skill_dirs": ["~/.qoder/skills", "~/.qoder-cn/skills", "~/.qoderwork/skills"],
         "primary_skill_dir": "~/.qoder/skills",
+        "multi_variant_skill_dirs": True,
         "rule_targets": [
             {"path": "~/.qoder/AGENTS.md", "format": "markdown_block", "only_if_parent_exists": True},
             {"path": "~/.qoder-cn/AGENTS.md", "format": "markdown_block", "only_if_parent_exists": True},
@@ -294,6 +302,7 @@ CLIENT_ADAPTERS: list[dict[str, Any]] = [
         "detect_dirs": ["~/.copaw", "~/.qwenpaw"],
         "skill_dirs": ["~/.copaw/skills", "~/.qwenpaw/skill_pool", "~/.qwenpaw/skills"],
         "primary_skill_dir": "~/.copaw/skills",
+        "multi_variant_skill_dirs": True,
         "rule_targets": [
             {"path": "~/.copaw/AGENTS.md", "format": "markdown_block", "only_if_parent_exists": True},
             {"path": "~/.qwenpaw/AGENTS.md", "format": "markdown_block", "only_if_parent_exists": True},
@@ -1065,8 +1074,19 @@ def validate_sync_folder_path(home: Path, raw_path: str, cfg: dict[str, Any]) ->
             continue
 
     for adapter in get_all_adapters(cfg):
-        for raw_dir in list(adapter.get("detect_dirs") or []) + list(adapter.get("skill_dirs") or []):
-            ad_dir = expand_path(raw_dir, home).resolve()
+        ad_paths: list[Path] = []
+        for raw_dir in _platform_path_candidates(adapter.get("detect_dirs"), adapter.get("detect_dirs_win")):
+            p = _expand_safe_path(raw_dir, home)
+            if p and p not in ad_paths:
+                ad_paths.append(p)
+        for p in discover_client_skill_dirs(home, adapter):
+            if p not in ad_paths:
+                ad_paths.append(p)
+        for ad_path in ad_paths:
+            try:
+                ad_dir = ad_path.resolve()
+            except OSError:
+                continue
             if resolved == ad_dir or resolved.is_relative_to(ad_dir) or ad_dir.is_relative_to(resolved):
                 raise ValueError(f"同步文件夹不能与 {adapter['name']} 的本地目录重叠，请选择独立的同步子目录。")
 
@@ -3061,6 +3081,41 @@ def resolve_primary_skill_dir(home: Path, adapter: dict[str, Any]) -> Path | Non
     return candidates[0] if candidates else None
 
 
+def resolve_active_skill_dirs(home: Path, adapter: dict[str, Any]) -> list[Path]:
+    """Return all active skill directories for an adapter so multi-variant installs stay aligned."""
+    active: list[Path] = []
+    primary = resolve_primary_skill_dir(home, adapter)
+    if primary:
+        active.append(primary)
+    if adapter.get("multi_variant_skill_dirs"):
+        for raw in _platform_path_candidates(adapter.get("skill_dirs"), adapter.get("skill_dirs_win")):
+            cand = _expand_safe_path(raw, home)
+            if cand and cand.is_dir() and cand not in active:
+                active.append(cand)
+    return active
+
+
+def _is_allowed_client_parent(parent: Path, home: Path) -> bool:
+    """Allow targets under home, plus redirected Windows %APPDATA%/%LOCALAPPDATA% roots."""
+    try:
+        resolved_parent = parent.resolve()
+        if resolved_parent.is_relative_to(home.resolve()):
+            return True
+    except OSError:
+        return False
+    if sys.platform == "win32":
+        for env_key in ("APPDATA", "LOCALAPPDATA"):
+            raw = os.environ.get(env_key)
+            if not raw:
+                continue
+            try:
+                if resolved_parent.is_relative_to(Path(raw).resolve()):
+                    return True
+            except OSError:
+                continue
+    return False
+
+
 def discover_client_rule_paths(home: Path, adapter: dict[str, Any]) -> list[tuple[Path, str]]:
     out: list[tuple[Path, str]] = []
     targets = adapter.get("rule_targets") or []
@@ -3158,70 +3213,237 @@ def resolve_canonical_rules(home: Path, cfg: dict[str, Any], adapters: list[dict
 
 USAGE_WINDOW_DAYS = 30
 USAGE_LOOKBACK_DAYS = 60
-USAGE_MAX_SESSION_FILES = 250
-USAGE_MAX_BYTES_PER_FILE = 2_000_000
+USAGE_MAX_SESSION_FILES = 300
+USAGE_MAX_FILES_PER_CLIENT = 80
+USAGE_MAX_BYTES_PER_FILE = 64 * 1024 * 1024
+USAGE_MAX_JSON_FILE_BYTES = 8 * 1024 * 1024
 USAGE_MIN_SESSIONS_FOR_CLEANUP = 5
 USAGE_NEW_SKILL_GRACE_DAYS = 14
+USAGE_MEM_CACHE_TTL = 10.0
 
-_TOOL_CALL_MARKERS = (
-    '"tool_calls"',
-    '"custom_tool_call"',
-    '"function_call"',
-    '"tool_use"',
-    '"read_file"',
-    '"view_file"',
-    '"exec_command"',
-    '"shell_command"',
-    '"Skill"',
-    '"skill_name"',
-)
+_USAGE_MEM_LOCK = threading.Lock()
+_USAGE_SNAPSHOT_MEM_CACHE: dict[str, tuple[float, dict[str, tuple[str | None, dict[str, Any]]]]] = {}
+
 _PREAMBLE_SKIP_MARKERS = (
     "Available skills:",
     "<skills>",
     "# AGENTS.md",
     "Available slash commands",
+    "<INSTRUCTIONS>",
 )
-_SKILL_PATH_RE = re.compile(r"[\\/]+([A-Za-z0-9][A-Za-z0-9._-]{1,79})[\\/]+SKILL\.md\b", re.I)
-_SKILL_FIELD_RE = re.compile(r'"(?:skill|skill_name)"\s*:\s*"([A-Za-z0-9][A-Za-z0-9._-]{1,79})"', re.I)
-_SLASH_SKILL_RE = re.compile(r"(?:^|[\s\"'`(>])[/\$]([A-Za-z0-9][A-Za-z0-9_-]{2,63})(?=$|[\s\"'`,.;:!?<)\]}])")
+_SKIP_NODE_TYPES = frozenset({
+    "tool_result",
+    "function_call_output",
+    "custom_tool_call_output",
+    "system",
+    "developer",
+    "SYSTEM_MESSAGE",
+    "GENERIC",
+    "session_meta",
+    "world_state",
+    "turn_context",
+})
+_TOOL_NODE_TYPES = frozenset({
+    "tool_use",
+    "tool_call",
+    "tool-invocation",
+    "function_call",
+    "custom_tool_call",
+})
+_FAST_LINE_TRIGGERS = (
+    b"SKILL.md",
+    b"skill.md",
+    b'"skill',
+    b'"Skill',
+    b"/",
+    b"$",
+)
+_SKILL_PATH_RE = re.compile(r"""[\\/]+([^\s"'`<>\\/:|?*]{1,80})[\\/]+SKILL\.md\b""", re.I)
+_SLASH_SKILL_RE = re.compile(
+    r"""(?:^|[\s"'`(>（【，。：:；;\u4e00-\u9fff])[/\$]([^\s"'`,.;:!?<>()\[\]{}\\/$，。！？、）】]{2,64})"""
+)
 
 
-def _extract_session_skill_hits(file_path: Path) -> list[str]:
-    """Read local AI session log lines and extract skill names that were genuinely invoked.
+def _match_known_skill(token: str, known_lower: dict[str, str]) -> str | None:
+    if not token:
+        return None
+    return known_lower.get(token.strip().lower())
 
-    Only inspects tool-call reads of `<skill>/SKILL.md`, structured `skill` tool args,
-    or explicit `/skill` / `$skill` user triggers while skipping system-prompt skill listings.
-    Never retains prompt text or user messages.
+
+def _walk_session_node(
+    node: Any,
+    known_lower: dict[str, str],
+    hits: set[str],
+    *,
+    mode: str = "root",
+    depth: int = 0,
+) -> None:
+    if depth > 12 or node is None:
+        return
+
+    if mode == "tool":
+        if isinstance(node, str):
+            if not node or len(node) > 65536:
+                return
+            if any(skip in node for skip in _PREAMBLE_SKIP_MARKERS):
+                return
+            stripped = node.lstrip()
+            if stripped[:1] in ("{", "[") and depth < 10:
+                try:
+                    parsed = json.loads(stripped)
+                except (ValueError, TypeError):
+                    parsed = None
+                if parsed is not None:
+                    _walk_session_node(parsed, known_lower, hits, mode="tool", depth=depth + 1)
+                    return
+            if "SKILL.md" in node or "skill.md" in node or "skill.MD" in node:
+                for m in _SKILL_PATH_RE.finditer(node):
+                    sname = _match_known_skill(m.group(1), known_lower)
+                    if sname:
+                        hits.add(sname)
+            return
+        if isinstance(node, dict):
+            if str(node.get("type") or "") in _SKIP_NODE_TYPES:
+                return
+            for k, v in node.items():
+                kl = k.lower() if isinstance(k, str) else ""
+                if kl in ("skill", "skill_name", "skillname") and isinstance(v, str):
+                    sname = _match_known_skill(v.lstrip("/$"), known_lower)
+                    if sname:
+                        hits.add(sname)
+                elif kl not in ("output", "result", "tool_result", "stdout", "stderr"):
+                    _walk_session_node(v, known_lower, hits, mode="tool", depth=depth + 1)
+            return
+        if isinstance(node, list):
+            for item in node:
+                _walk_session_node(item, known_lower, hits, mode="tool", depth=depth + 1)
+        return
+
+    if mode == "user":
+        if isinstance(node, str):
+            if not node or len(node) > 65536:
+                return
+            if any(skip in node for skip in _PREAMBLE_SKIP_MARKERS):
+                return
+            if "/" in node or "$" in node:
+                for m in _SLASH_SKILL_RE.finditer(node):
+                    sname = _match_known_skill(m.group(1), known_lower)
+                    if sname:
+                        hits.add(sname)
+            return
+        if isinstance(node, dict):
+            ntype = str(node.get("type") or "")
+            if ntype in _SKIP_NODE_TYPES:
+                return
+            if ntype in ("", "text", "input_text", "user_message", "USER_INPUT", "USER_REQUEST", "message"):
+                for k in ("text", "content", "message", "parts"):
+                    if k in node:
+                        _walk_session_node(node[k], known_lower, hits, mode="user", depth=depth + 1)
+            return
+        if isinstance(node, list):
+            for item in node:
+                _walk_session_node(item, known_lower, hits, mode="user", depth=depth + 1)
+        return
+
+    # Root / envelope traversal
+    if isinstance(node, list):
+        for item in node:
+            _walk_session_node(item, known_lower, hits, mode="root", depth=depth + 1)
+        return
+    if not isinstance(node, dict):
+        return
+
+    ntype = str(node.get("type") or "")
+    role = str(node.get("role") or "")
+    if ntype in _SKIP_NODE_TYPES or role in ("system", "developer", "tool"):
+        return
+    if ntype in _TOOL_NODE_TYPES:
+        _walk_session_node(node, known_lower, hits, mode="tool", depth=depth + 1)
+        return
+    if ntype == "tool" or (isinstance(node.get("tool"), str) and isinstance(node.get("state"), dict)):
+        for k in ("input", "args", "arguments"):
+            if k in node:
+                _walk_session_node(node[k], known_lower, hits, mode="tool", depth=depth + 1)
+        state = node.get("state")
+        if isinstance(state, dict) and "input" in state:
+            _walk_session_node(state["input"], known_lower, hits, mode="tool", depth=depth + 1)
+        return
+    if "tool_calls" in node or "toolCalls" in node:
+        tc = node.get("tool_calls") if "tool_calls" in node else node.get("toolCalls")
+        _walk_session_node(tc, known_lower, hits, mode="tool", depth=depth + 1)
+        return
+    if ntype in ("user_message", "USER_INPUT", "USER_REQUEST") or role == "user":
+        _walk_session_node(node, known_lower, hits, mode="user", depth=depth + 1)
+        return
+    for env_key in (
+        "payload",
+        "message",
+        "messages",
+        "content",
+        "parts",
+        "items",
+        "data",
+        "step",
+        "PLANNER_RESPONSE",
+        "plannerResponse",
+        "userInput",
+        "USER_INPUT",
+    ):
+        if env_key in node:
+            _walk_session_node(node[env_key], known_lower, hits, mode="root", depth=depth + 1)
+
+
+def _extract_session_skill_hits(file_path: Path, known_lower: dict[str, str]) -> list[str]:
+    """Stream local AI session logs and extract installed skill names genuinely invoked.
+
+    Only inspects structured tool-call reads of `<skill>/SKILL.md`, structured `skill` tool args,
+    or explicit `/skill` / `$skill` user triggers while skipping system preambles and tool outputs.
+    Immediately intersects with `known_lower` so unmatched tokens and prompt text are never retained.
     """
+    if not known_lower:
+        return []
     hits: set[str] = set()
     try:
-        with file_path.open("rb") as fp:
-            raw = fp.read(USAGE_MAX_BYTES_PER_FILE)
+        st = file_path.stat()
     except OSError:
         return []
-    text = raw.decode("utf-8", errors="ignore")
-    for line in text.splitlines():
-        if not line:
-            continue
-        is_tool = any(m in line for m in _TOOL_CALL_MARKERS)
-        if not is_tool and any(skip in line for skip in _PREAMBLE_SKIP_MARKERS):
-            continue
-        if is_tool:
-            if "SKILL.md" in line or "skill.md" in line:
-                for m in _SKILL_PATH_RE.finditer(line):
-                    hits.add(m.group(1))
-            if '"skill' in line or '"Skill' in line:
-                for m in _SKILL_FIELD_RE.finditer(line):
-                    hits.add(m.group(1))
-        elif ('"USER_REQUEST"' in line or '"USER_INPUT"' in line or '"role":"user"' in line or '"role": "user"' in line):
-            if "/" in line or "$" in line:
-                for m in _SLASH_SKILL_RE.finditer(line):
-                    hits.add(m.group(1))
-    return sorted(hits)[:64]
+
+    if file_path.suffix.lower() == ".json":
+        if st.st_size > USAGE_MAX_JSON_FILE_BYTES:
+            return []
+        try:
+            doc = json.loads(file_path.read_text(encoding="utf-8", errors="ignore"))
+        except (OSError, ValueError):
+            return []
+        _walk_session_node(doc, known_lower, hits, mode="root", depth=0)
+        return sorted(hits)
+
+    bytes_read = 0
+    try:
+        with file_path.open("rb") as fp:
+            for raw_line in fp:
+                bytes_read += len(raw_line)
+                if bytes_read > USAGE_MAX_BYTES_PER_FILE:
+                    break
+                if not raw_line or not any(tok in raw_line for tok in _FAST_LINE_TRIGGERS):
+                    continue
+                line = raw_line.decode("utf-8", errors="ignore").strip()
+                if not line or line[0] not in ("{", "["):
+                    continue
+                try:
+                    obj = json.loads(line)
+                except ValueError:
+                    continue
+                _walk_session_node(obj, known_lower, hits, mode="root", depth=0)
+                if len(hits) >= len(known_lower):
+                    break
+    except OSError:
+        return []
+    return sorted(hits)
 
 
 def _discover_local_session_files(home: Path, cutoff_ts: float) -> list[tuple[float, str, Path]]:
-    """Collect recent local AI session log files across supported clients."""
+    """Collect recent local AI session log files across supported clients with per-client fairness."""
     sources: list[tuple[str, Path, str]] = [
         ("codex", home / ".codex/sessions", "**/*.jsonl"),
         ("claude_code", home / ".claude/projects", "**/*.jsonl"),
@@ -3239,7 +3461,7 @@ def _discover_local_session_files(home: Path, cutoff_ts: float) -> list[tuple[fl
         ("copaw", home / ".copaw/sessions", "**/*.jsonl"),
         ("openclaw", home / ".openclaw/sessions", "**/*.jsonl"),
     ]
-    collected: list[tuple[float, str, Path]] = []
+    by_client: dict[str, list[tuple[float, str, Path]]] = {}
     seen: set[Path] = set()
     for cid, root, pattern in sources:
         if not root.is_dir():
@@ -3254,11 +3476,24 @@ def _discover_local_session_files(home: Path, cutoff_ts: float) -> list[tuple[fl
                 except OSError:
                     continue
                 if mt >= cutoff_ts:
-                    collected.append((mt, cid, p))
+                    by_client.setdefault(cid, []).append((mt, cid, p))
         except OSError:
             continue
+
+    collected: list[tuple[float, str, Path]] = []
+    for cid, entries in by_client.items():
+        entries.sort(key=lambda item: item[0], reverse=True)
+        collected.extend(entries[:USAGE_MAX_FILES_PER_CLIENT])
     collected.sort(key=lambda item: item[0], reverse=True)
     return collected[:USAGE_MAX_SESSION_FILES]
+
+
+def _local_date_to_ts(dstr: str) -> float | None:
+    try:
+        dt = datetime.strptime(dstr[:10], "%Y-%m-%d")
+        return dt.replace(hour=12, minute=0, second=0).astimezone().timestamp()
+    except (ValueError, OSError):
+        return None
 
 
 def collect_skill_usage_stats(
@@ -3267,6 +3502,7 @@ def collect_skill_usage_stats(
     skill_mtimes: dict[str, str | None],
     *,
     now_ts: float | None = None,
+    write_cache: bool = True,
 ) -> tuple[dict[str, dict[str, Any]], dict[str, Any]]:
     """Compute strictly local per-skill usage stats and cleanup recommendations."""
     now = float(now_ts if now_ts is not None else time.time())
@@ -3280,6 +3516,8 @@ def collect_skill_usage_stats(
         for n in skill_names
     }
     scanned_sessions = 0
+    scanned_clients: set[str] = set()
+    wb_dates_by_skill: dict[str, set[str]] = {}
 
     # 1. Native WorkBuddy usage log (~/.workbuddy/usage-log.json)
     wb_usage = home / ".workbuddy/usage-log.json"
@@ -3290,48 +3528,69 @@ def collect_skill_usage_stats(
             if isinstance(wb_skills, dict):
                 active_days = wb_data.get("activeDays")
                 if isinstance(active_days, list):
-                    scanned_sessions += len(active_days)
+                    valid_active = 0
+                    for dstr in active_days:
+                        if not isinstance(dstr, str):
+                            continue
+                        dts = _local_date_to_ts(dstr)
+                        if dts is not None and dts >= cutoff_60:
+                            valid_active += 1
+                    if valid_active > 0:
+                        scanned_sessions += valid_active
+                        scanned_clients.add("workbuddy")
                 for raw_name, entry in wb_skills.items():
                     if not isinstance(entry, dict):
                         continue
                     sname = raw_name if raw_name in known else known_lower.get(str(raw_name).lower())
                     if not sname:
                         continue
-                    dates = [d for d in (entry.get("recentDates") or []) if isinstance(d, str)]
-                    last_d = entry.get("lastUsedDate")
-                    if isinstance(last_d, str) and last_d not in dates:
-                        dates.append(last_d)
-                    for dstr in dates:
-                        try:
-                            ts = datetime.strptime(dstr[:10], "%Y-%m-%d").replace(tzinfo=timezone.utc).timestamp()
-                        except ValueError:
+                    dates: list[str] = []
+                    seen_d: set[str] = set()
+                    for d in list(entry.get("recentDates") or []) + [entry.get("lastUsedDate")]:
+                        if isinstance(d, str) and len(d) >= 10:
+                            d10 = d[:10]
+                            if d10 not in seen_d:
+                                seen_d.add(d10)
+                                dates.append(d10)
+                    for d10 in dates:
+                        ts = _local_date_to_ts(d10)
+                        if ts is None:
                             continue
                         if ts >= cutoff_60:
                             per_skill[sname]["hits_60d"] += 1
                             if ts >= cutoff_30:
                                 per_skill[sname]["hits_30d"] += 1
                             per_skill[sname]["clients"].add("workbuddy")
+                            scanned_clients.add("workbuddy")
+                            wb_dates_by_skill.setdefault(sname, set()).add(d10)
                         if ts > per_skill[sname]["last_used_ts"]:
                             per_skill[sname]["last_used_ts"] = ts
         except (OSError, json.JSONDecodeError):
             pass
 
-    # 2. Local session logs with incremental mtime+size cache (no chat text stored)
+    # 2. Local session logs with incremental mtime+size cache (0o600, canonical known names only)
     cache_path = agent_sync_dir(home) / "usage-cache.json"
     cache: dict[str, Any] = {}
+    cached_known: set[str] = set()
     if cache_path.is_file():
         try:
             loaded = json.loads(cache_path.read_text(encoding="utf-8"))
-            if isinstance(loaded, dict) and loaded.get("v") == 1 and isinstance(loaded.get("files"), dict):
-                cache = loaded["files"]
+            if isinstance(loaded, dict) and loaded.get("v") == 2 and isinstance(loaded.get("files"), dict):
+                raw_known = loaded.get("known_skills")
+                if isinstance(raw_known, list):
+                    cached_known = {str(x) for x in raw_known if isinstance(x, str)}
+                if known.issubset(cached_known):
+                    cache = loaded["files"]
         except (OSError, json.JSONDecodeError):
             cache = {}
+            cached_known = set()
 
     session_files = _discover_local_session_files(home, cutoff_60)
     scanned_sessions += len(session_files)
     cache_dirty = False
 
     for mt, cid, fpath in session_files:
+        scanned_clients.add(cid)
         try:
             st = fpath.stat()
             fkey = hashlib.sha256(str(fpath).encode("utf-8", errors="ignore")).hexdigest()[:20]
@@ -3342,16 +3601,22 @@ def collect_skill_usage_stats(
         if isinstance(cached, dict) and cached.get("sig") == sig and isinstance(cached.get("hits"), list):
             extracted = cached["hits"]
         else:
-            extracted = _extract_session_skill_hits(fpath)
-            cache[fkey] = {"sig": sig, "mt": int(mt), "hits": extracted}
-            cache_dirty = True
+            extracted = _extract_session_skill_hits(fpath, known_lower)
+            if write_cache:
+                cache[fkey] = {"sig": sig, "mt": int(mt), "hits": extracted}
+                cache_dirty = True
 
+        file_date = datetime.fromtimestamp(mt).astimezone().strftime("%Y-%m-%d")
         matched_in_file: set[str] = set()
         for tok in extracted:
             sname = tok if tok in known else known_lower.get(str(tok).lower())
             if sname:
                 matched_in_file.add(sname)
         for sname in matched_in_file:
+            if cid == "workbuddy" and file_date in wb_dates_by_skill.get(sname, set()):
+                if mt > per_skill[sname]["last_used_ts"]:
+                    per_skill[sname]["last_used_ts"] = mt
+                continue
             per_skill[sname]["hits_60d"] += 1
             if mt >= cutoff_30:
                 per_skill[sname]["hits_30d"] += 1
@@ -3359,15 +3624,17 @@ def collect_skill_usage_stats(
             if mt > per_skill[sname]["last_used_ts"]:
                 per_skill[sname]["last_used_ts"] = mt
 
-    if cache_dirty:
+    if write_cache and cache_dirty:
         try:
             if len(cache) > 600:
                 top_items = sorted(cache.items(), key=lambda kv: kv[1].get("mt", 0), reverse=True)[:500]
                 cache = dict(top_items)
-            cache_path.parent.mkdir(parents=True, exist_ok=True)
-            tmp_cache = cache_path.with_suffix(".tmp")
-            tmp_cache.write_text(json.dumps({"v": 1, "files": cache}, ensure_ascii=False), encoding="utf-8")
-            os.replace(tmp_cache, cache_path)
+            payload = {
+                "v": 2,
+                "known_skills": sorted(known),
+                "files": cache,
+            }
+            atomic_write(cache_path, json.dumps(payload, ensure_ascii=False), mode=0o600)
         except OSError:
             pass
 
@@ -3421,11 +3688,41 @@ def collect_skill_usage_stats(
 
     summary = {
         "scanned_sessions": scanned_sessions,
+        "scanned_clients": sorted(scanned_clients),
         "window_days": USAGE_WINDOW_DAYS,
         "recommended_cleanup_count": recommended_count,
         "frequent_count": frequent_count,
     }
+    if write_cache and now_ts is None:
+        try:
+            home_key = str(home.resolve())
+            with _USAGE_MEM_LOCK:
+                _USAGE_SNAPSHOT_MEM_CACHE[home_key] = (
+                    time.monotonic(),
+                    {n: (skill_mtimes.get(n), usage_out[n]) for n in skill_names},
+                )
+        except OSError:
+            pass
     return usage_out, summary
+
+
+def _lookup_cached_skill_usage(home: Path, skill_name: str, local_mtime: str | None) -> dict[str, Any] | None:
+    try:
+        home_key = str(home.resolve())
+    except OSError:
+        return None
+    with _USAGE_MEM_LOCK:
+        entry = _USAGE_SNAPSHOT_MEM_CACHE.get(home_key)
+        if not entry:
+            return None
+        ts_mono, data_map = entry
+        if time.monotonic() - ts_mono > USAGE_MEM_CACHE_TTL:
+            _USAGE_SNAPSHOT_MEM_CACHE.pop(home_key, None)
+            return None
+        pair = data_map.get(skill_name)
+        if pair and pair[0] == local_mtime:
+            return copy.deepcopy(pair[1])
+    return None
 
 
 def collect_device_snapshot(
@@ -3514,7 +3811,7 @@ def _collect_device_snapshot_inner(
     # Detect installed clients & scan each client's skills
     installed_adapters: list[dict[str, Any]] = []
     client_skills: dict[str, dict[str, Path]] = {}
-    additional_copies: dict[str, list[Path]] = {}
+    additional_copies: dict[str, list[tuple[dict[str, Any], Path]]] = {}
     for adapter in adapters:
         cid = adapter["id"]
         inst = is_adapter_installed(home_path, adapter)
@@ -3524,7 +3821,7 @@ def _collect_device_snapshot_inner(
             for sdir in discover_client_skill_dirs(home_path, adapter):
                 for sname, spath in scan_skills_in_dir(sdir, nested=bool(adapter.get("nested_skills"))).items():
                     if sname in found:
-                        additional_copies.setdefault(sname, []).append(spath)
+                        additional_copies.setdefault(sname, []).append((adapter, spath))
                     else:
                         found[sname] = spath
             client_skills[cid] = found
@@ -3540,6 +3837,7 @@ def _collect_device_snapshot_inner(
     all_skill_names = sorted(set(store_skills.keys()) | {n for cmap in client_skills.values() for n in cmap.keys()})
 
     skills_out: list[dict[str, Any]] = []
+    local_skill_mtimes: dict[str, str | None] = {}
     for name in all_skill_names:
         # Determine per-client hashes & mtimes so we know the freshest version on this machine!
         per_client_info: dict[str, dict[str, Any]] = {}
@@ -3568,7 +3866,7 @@ def _collect_device_snapshot_inner(
                 best_mtime = c_mtime or ""
                 best_sha = c_sha
 
-        for extra in additional_copies.get(name, []):
+        for _, extra in additional_copies.get(name, []):
             real_path = extra.resolve()
             if real_path not in hashes:
                 hashes[real_path] = skill_hash_and_mtime(real_path)
@@ -3581,6 +3879,7 @@ def _collect_device_snapshot_inner(
 
         if best_path is None:
             continue
+        local_skill_mtimes[name] = best_mtime or None
 
         desc = extract_skill_description(best_path)
         sens = classify_skill_sensitivity(
@@ -3640,16 +3939,22 @@ def _collect_device_snapshot_inner(
                 mounts[cid] = "outdated"
                 mount_versions[cid] = {"sha": cinfo["sha"], "mtime": cinfo["mtime"]}
 
-        # Build sanitized on-disk location list so board & cleanup modal show where every skill lives
+        # Build sanitized on-disk location list matching collect_skill_locations()
         adapter_name_map = {a["id"]: a["name"] for a in installed_adapters}
         skill_locs: list[dict[str, Any]] = []
+        seen_locs: set[str] = set()
         for cid, cinfo in per_client_info.items():
             p = cinfo["path"]
+            disp = scrub_home_path(str(p), home_path)
+            if disp in seen_locs:
+                continue
+            seen_locs.add(disp)
             loc_entry: dict[str, Any] = {
                 "client_id": cid,
                 "client_name": adapter_name_map.get(cid, cid),
-                "path": scrub_home_path(str(p), home_path),
+                "path": disp,
                 "is_symlink": bool(cinfo["is_symlink"]),
+                "target": None,
             }
             if cinfo["is_symlink"]:
                 try:
@@ -3657,15 +3962,62 @@ def _collect_device_snapshot_inner(
                 except OSError:
                     pass
             skill_locs.append(loc_entry)
-        if store_path:
+        for extra_adapter, extra_p in additional_copies.get(name, []):
+            disp = scrub_home_path(str(extra_p), home_path)
+            if disp in seen_locs:
+                continue
+            seen_locs.add(disp)
+            is_link = is_dir_link(extra_p)
+            target_p = None
+            if is_link:
+                try:
+                    target_p = scrub_home_path(str(extra_p.resolve()), home_path)
+                except OSError:
+                    pass
             skill_locs.append(
                 {
-                    "client_id": "store",
-                    "client_name": "本机共享目录",
-                    "path": scrub_home_path(str(store_path), home_path),
-                    "is_symlink": False,
+                    "client_id": extra_adapter["id"],
+                    "client_name": extra_adapter["name"],
+                    "path": disp,
+                    "is_symlink": is_link,
+                    "target": target_p,
                 }
             )
+        if store_path:
+            store_disp = scrub_home_path(str(store_path), home_path)
+            if store_disp not in seen_locs:
+                seen_locs.add(store_disp)
+                store_link = is_dir_link(store_path)
+                store_target = None
+                if store_link:
+                    try:
+                        store_target = scrub_home_path(str(store_path.resolve()), home_path)
+                    except OSError:
+                        pass
+                skill_locs.append(
+                    {
+                        "client_id": "github" if repo else "store",
+                        "client_name": "同步仓库目录" if repo else "本机共享目录",
+                        "path": store_disp,
+                        "is_symlink": store_link,
+                        "target": store_target,
+                    }
+                )
+        if sync_folder and valid_skill_name(name):
+            f_skill = sync_folder / "skills" / name
+            if (f_skill / "SKILL.md").is_file():
+                f_disp = scrub_home_path(str(f_skill), home_path)
+                if f_disp not in seen_locs:
+                    seen_locs.add(f_disp)
+                    skill_locs.append(
+                        {
+                            "client_id": "folder",
+                            "client_name": folder_label or get_sync_folder_label(config, sync_folder),
+                            "path": f_disp,
+                            "is_symlink": False,
+                            "target": None,
+                        }
+                    )
 
         skills_out.append(
             {
@@ -3694,8 +4046,7 @@ def _collect_device_snapshot_inner(
             }
         )
 
-    skill_mtimes = {s["name"]: s.get("mtime") for s in skills_out}
-    usage_by_skill, usage_summary = collect_skill_usage_stats(home_path, [s["name"] for s in skills_out], skill_mtimes)
+    usage_by_skill, usage_summary = collect_skill_usage_stats(home_path, [s["name"] for s in skills_out], local_skill_mtimes)
     for s in skills_out:
         s["usage"] = usage_by_skill.get(s["name"])
 
@@ -4371,7 +4722,10 @@ def get_item_detail(kind: str, item_id: str, *, home: Path | None = None, repo_d
                 sync_allowed_overrides=set(cfg.get("sync_allowed_skills") or []),
             )
             locations = collect_skill_locations(home_path, cfg, adapters, repo, item_id, sync_folder=sync_folder)
-            usage_map, _ = collect_skill_usage_stats(home_path, [item_id], {item_id: mtime})
+            usage_entry = _lookup_cached_skill_usage(home_path, item_id, mtime)
+            if usage_entry is None:
+                usage_map, _ = collect_skill_usage_stats(home_path, [item_id], {item_id: mtime}, write_cache=False)
+                usage_entry = usage_map.get(item_id)
             return {
                 "title": item_id,
                 "subtitle": extract_skill_description(sdir),
@@ -4380,7 +4734,7 @@ def get_item_detail(kind: str, item_id: str, *, home: Path | None = None, repo_d
                 "files": files[:40],
                 "file_count": len(files),
                 "locations": locations,
-                "usage": usage_map.get(item_id),
+                "usage": usage_entry,
                 "scope": "local_only" if sens["local_only"] else "shared",
                 "sensitivity": sens,
             }
@@ -4694,22 +5048,45 @@ def align_skill_symlinks_local(
             continue
         if not is_adapter_installed(home, adapter):
             continue
-        skills_root = resolve_primary_skill_dir(home, adapter)
-        if not skills_root:
-            continue
-        skills_root.mkdir(parents=True, exist_ok=True)
-        target = skills_root / skill_name
-        try:
-            if is_dir_link(target) and target.resolve() == source_resolved:
-                linked.append(adapter["name"])
+        targets: list[Path] = []
+        seen_targets: set[Path] = set()
+        nested = bool(adapter.get("nested_skills"))
+        for skills_root in resolve_active_skill_dirs(home, adapter):
+            skills_root.mkdir(parents=True, exist_ok=True)
+            found = scan_skills_in_dir(skills_root, nested=nested).get(skill_name) if nested else None
+            cand = found or (skills_root / skill_name)
+            if cand not in seen_targets:
+                seen_targets.add(cand)
+                targets.append(cand)
+        for extra_root in discover_client_skill_dirs(home, adapter):
+            if not extra_root.is_dir():
                 continue
-        except OSError:
-            pass
-        if os.path.lexists(target):
-            backup_item(target, backup_root, f"clients/{cid}/{skill_name}")
-            remove_dir_or_link(target)
-        link_or_copy_skill_dir(source_resolved, target)
-        linked.append(adapter["name"])
+            found = scan_skills_in_dir(extra_root, nested=nested).get(skill_name)
+            cand = found or (extra_root / skill_name)
+            if os.path.lexists(cand) and cand not in seen_targets:
+                seen_targets.add(cand)
+                targets.append(cand)
+        if not targets:
+            continue
+        aligned_any = False
+        for idx, target in enumerate(targets):
+            try:
+                if target.exists() and target.resolve() == source_resolved:
+                    aligned_any = True
+                    continue
+                if is_dir_link(target) and target.resolve() == source_resolved:
+                    aligned_any = True
+                    continue
+            except OSError:
+                pass
+            if os.path.lexists(target):
+                rel_backup = f"clients/{cid}/{skill_name}" if idx == 0 else f"clients/{cid}/variant-{idx}/{skill_name}"
+                backup_item(target, backup_root, rel_backup)
+                remove_dir_or_link(target)
+            link_or_copy_skill_dir(source_resolved, target)
+            aligned_any = True
+        if aligned_any:
+            linked.append(adapter["name"])
     return linked
 
 
@@ -4863,7 +5240,7 @@ def removal_targets(home: Path, repo: Path, cfg: dict, name: str) -> list[Path]:
             path = candidate.parent.resolve() / name
             if path == root.resolve() / name:
                 continue
-            if not path.parent.is_relative_to(home.resolve()) or path.parent.is_relative_to(repo.resolve()):
+            if not _is_allowed_client_parent(path.parent, home) or path.parent.is_relative_to(repo.resolve()):
                 raise RuntimeError("工具目录位于本机用户目录以外或与仓库重叠，请先检查。")
             if path not in paths:
                 paths.append(path)
@@ -5084,7 +5461,7 @@ def folder_removal_targets(home: Path, folder: Path, cfg: dict[str, Any], name: 
             path = candidate.parent.resolve() / name
             if path == store_root.resolve() / name:
                 continue
-            if not path.parent.is_relative_to(home.resolve()) or path.parent.is_relative_to(folder_resolved):
+            if not _is_allowed_client_parent(path.parent, home) or path.parent.is_relative_to(folder_resolved):
                 raise RuntimeError("工具目录位于本机用户目录以外或与同步文件夹重叠，请先检查。")
             if path not in paths:
                 paths.append(path)
@@ -6742,11 +7119,16 @@ def _materialize_repo_skill_symlinks(
         return restored_links
     seen_paths: set[Path] = set()
     for adapter in get_all_adapters(cfg):
-        for raw_dir in adapter.get("skill_dirs") or []:
-            skills_root = expand_path(raw_dir, home)
+        nested = bool(adapter.get("nested_skills"))
+        for skills_root in discover_client_skill_dirs(home, adapter):
             if not skills_root.is_dir():
                 continue
-            for entry in sorted(skills_root.iterdir()):
+            entries: list[Path] = list(sorted(skills_root.iterdir()))
+            if nested:
+                for spath in scan_skills_in_dir(skills_root, nested=True).values():
+                    if spath not in entries:
+                        entries.append(spath)
+            for entry in entries:
                 if entry in seen_paths or not is_dir_link(entry):
                     continue
                 seen_paths.add(entry)
@@ -6762,7 +7144,7 @@ def _materialize_repo_skill_symlinks(
                     continue
                 orig_link = read_dir_link_target(entry)
                 backup_item(entry, backup_root, f"switch-links/{adapter['id']}/{entry.name}")
-                stage_dir = Path(tempfile.mkdtemp(prefix=f".materialize-{entry.name}-", dir=str(skills_root)))
+                stage_dir = Path(tempfile.mkdtemp(prefix=f".materialize-{entry.name}-", dir=str(entry.parent)))
                 try:
                     shutil.copytree(resolved, stage_dir, dirs_exist_ok=True, symlinks=True)
                     remove_dir_or_link(entry)

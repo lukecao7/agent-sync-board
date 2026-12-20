@@ -1,6 +1,6 @@
 (() => {
-  const APP_VERSION = "2.8.0";
-  const HELPER_RELEASE = "2.8.0";
+  const APP_VERSION = "2.8.1";
+  const HELPER_RELEASE = "2.8.1";
   const REPO_URL = "https://github.com/lukecao7/agent-sync-board";
   const AGENT_EXAMPLES = "WorkBuddy、Antigravity、Codex 或 Claude Code";
   const params = new URLSearchParams(window.location.search);
@@ -1261,7 +1261,7 @@
     return true;
   }
 
-  const sorts = { category: "按类型", usage: "按使用率", latest: "按最新", name: "按名称", diff: "待同步优先" };
+  const sorts = { category: "按类型", usage: "闲置优先", latest: "按最新", name: "按名称", diff: "待同步优先" };
   function getSkillUsage(u) {
     return u?.usage || u?.local?.usage || null;
   }
@@ -1388,7 +1388,7 @@
     openModal(
       "兼容的 AI 工具",
       `
-      <p class="compat-intro">以下 ${apps.length} 款工具都支持同步 Skills 和全局规则。</p>
+      <p class="compat-intro">以下 ${apps.length} 款工具都支持同步 Skills；除豆包工作（规则文件可选）外，均支持同步全局规则。</p>
       <ul class="compat">${apps.map(([id, name]) => `<li class="cluster">${logo(id)}<span>${esc(name)}</span></li>`).join("")}</ul>
       <div class="compat-extra">
         <h3>${svg("Clock3", 16)}定时任务</h3>
@@ -1482,7 +1482,7 @@
         ? "正在检查同步文件夹更新…"
         : "正在检查 GitHub 更新…"
       : "刷新看板";
-    return `<div class="alt-summary"><h1>${esc(title)}</h1><div class="meta"><span class="lights ${attention ? "attention" : ""}">${svg(attention ? "CircleAlert" : "CircleCheck", 16)}${esc(status)}</span><span>·</span>${count}<span>·</span><span title="${esc(time)}">${esc(label)}</span>${command("refresh", svg("RefreshCw", 14), refreshCls, refreshLabel)}</div></div>${upgradeNotice()}`;
+    return `<div class="alt-summary"><h1>${esc(title)}</h1><div class="meta"><span class="lights ${attention ? "attention" : ""}">${svg(attention ? "CircleAlert" : "CircleCheck", 16)}${esc(status)}</span><span>·</span>${esc(count)}<span>·</span><span title="${esc(time)}">${esc(label)}</span>${command("refresh", svg("RefreshCw", 14), refreshCls, refreshLabel)}</div></div>${upgradeNotice()}`;
   }
   function targets(list) {
     return list
@@ -2204,7 +2204,7 @@
       <p class="guide-note">${note}</p>
       <div role="status" class="plan-msg" hidden></div>
       <div class="plan-actions">${isLocal ? '<button class="link" id="default-name" type="button">恢复电脑名</button>' : ""}
-      <button class="primary" type="submit">${submitLabel}</button></div></form>`,
+      <button class="primary" type="submit">${esc(submitLabel)}</button></div></form>`,
     );
     const form = document.getElementById("device-name-form"),
       field = form.querySelector("input");
@@ -2560,6 +2560,14 @@
     const origin = getPublicBoardOrigin();
     const hasCross = isCrossDeviceBackend();
     const hLabel = hubLabel();
+    const storePathNote = isGitHubSync()
+      ? ui.state?.repo?.name
+        ? `同步仓库（${ui.state.repo.name}）的 \`skills/\` 目录`
+        : "同步仓库 `skills/` 目录"
+      : isFolderSync() && ui.state?.sync_folder?.path
+        ? `\`~/.agent-sync/store/skills/\` 与同步文件夹（\`${ui.state.sync_folder.path}/skills/\`）`
+        : "`~/.agent-sync/store/skills/`";
+    const anyCrossSynced = hasCross && selectedItems.some((it) => it.u.github_synced);
     const listLines = selectedItems.map((it) => {
       const name = it.u.name;
       const desc = it.u.description ? `（${it.u.description}）` : "";
@@ -2575,8 +2583,8 @@
       ...listLines,
       ``,
       `操作要求：`,
-      `1. 先只读检查这些技能在各 AI 工具隐藏目录与 \`~/.agent-sync/store/skills/\` 中的实际路径（实体目录或软链），不要执行技能内的任何脚本。`,
-      `2. 列出完整待移除路径向我做最后确认${hasCross ? `；如果其中包含已同步到 ${hLabel} 的技能，请先问我是仅从本机移除还是同步删除远端记录` : ""}。`,
+      `1. 先只读检查这些技能在各 AI 工具隐藏目录与 ${storePathNote} 中的实际路径（实体目录或软链），不要执行技能内的任何脚本。`,
+      `2. 列出完整待移除路径向我做最后确认${anyCrossSynced ? `；对于已同步到 ${hLabel} 的技能，优先提醒我可在看板技能详情页使用内置「删除」同步移除远端记录，或先确认是仅从本机移除还是连同远端一并清理` : ""}。`,
       `3. 确认后，先将每个待移除技能的实体文件完整备份到 \`~/.agent-sync/backups/manual-cleanup-\` 时间戳目录下，再彻底删除各工具隐藏目录中的副本与软链，避免残留触发。`,
       `4. 完成后告诉我备份目录位置，并提醒我刷新看板（${origin}/board 或 ${DEFAULT_HELPER_BASE}）确认已清理干净。`,
     ].join("\n");
@@ -2585,7 +2593,12 @@
   function openSkillCleanupModal() {
     if ((!ui.helperConnected && !isDemo()) || !board?.items?.length) return;
     const demoMode = isDemo();
-    const items = [...board.items].sort((a, b) => {
+    const candidateItems = demoMode ? board.items : board.items.filter((it) => Boolean(it.u.local));
+    if (!candidateItems.length) {
+      showToast("当前电脑上还没有可整理的本地 Skills");
+      return;
+    }
+    const items = [...candidateItems].sort((a, b) => {
       const rDiff = usageCleanupRank(getSkillUsage(a.u)) - usageCleanupRank(getSkillUsage(b.u));
       if (rDiff !== 0) return rDiff;
       const hDiff = Number(getSkillUsage(a.u)?.hits_30d || 0) - Number(getSkillUsage(b.u)?.hits_30d || 0);
@@ -2598,8 +2611,10 @@
     const hShort = hubShortLabel();
     const usageSum = ui.state?.local_device?.meta?.usage_summary;
     const scanned = Number(usageSum?.scanned_sessions || 0);
+    const scannedClients = (usageSum?.scanned_clients || []).map((c) => APP_DISPLAY[c] || c);
+    const clientCoverage = scannedClients.length ? `（已覆盖 ${scannedClients.join("、")} 日志）` : "";
     const summaryNote = scanned
-      ? `已在本机只读扫描 ${scanned} 次历史会话${recommendedIdxs.length ? `，发现 ${recommendedIdxs.length} 项近 30 天未使用的 Skills 建议优先清理` : "，暂未发现长期闲置的 Skills"}（仅统计调用频次，绝不上传聊天内容）。`
+      ? `已在本机只读扫描 ${scanned} 次历史会话${clientCoverage}${recommendedIdxs.length ? `，发现 ${recommendedIdxs.length} 项近 30 天未使用的 Skills 建议优先清理` : "，暂未发现长期闲置的 Skills"}（仅统计调用频次，绝不上传聊天内容）。`
       : "仅在本机只读盘点全部隐藏目录与调用频次，确认后先备份再清理。";
 
     const listHtml = items
@@ -2627,6 +2642,14 @@
       })
       .join("");
 
+    const demoCtaLabel = "复制安装指令词，扫描你电脑的真实使用率";
+    const initialBtnDisabled = !demoMode && !selected.size;
+    const initialBtnLabel = demoMode
+      ? demoCtaLabel
+      : selected.size
+        ? `复制清理指令词（${selected.size} 项）发给 Agent`
+        : "请先勾选要清理的 Skills";
+
     openModal(
       demoMode ? "按使用率整理与清理 Skills（示例预览）" : "按使用率整理与清理 Skills",
       `<div class="cleanup-box">
@@ -2650,7 +2673,7 @@
         <p class="guide-note is-tight">${demoMode ? "这是示例看板预览。安装本机助手后，会自动扫描你电脑上 15 款 AI 工具的隐藏目录与真实使用频次，并生成先备份再移除的安全指令词。" : "生成的指令词会带上每项技能的真实目录路径与使用率，要求 Agent 先确认、完整备份到 ~/.agent-sync/backups/ 后再彻底移除残留副本。"}</p>
         <div class="plan-actions">
           <button id="btn-clean-cancel" class="btn-outline" type="button">关闭</button>
-          <button id="btn-copy-clean-selected" class="btn-navy" type="button"${selected.size ? "" : " disabled"}>${svg("Copy", 15)}<span>${selected.size ? (demoMode ? `安装后清理你电脑的 Skills（示例 ${selected.size} 项）` : `复制清理指令词（${selected.size} 项）发给 Agent`) : "请先勾选要清理的 Skills"}</span></button>
+          <button id="btn-copy-clean-selected" class="btn-navy" type="button"${initialBtnDisabled ? " disabled" : ""}>${svg("Copy", 15)}<span>${initialBtnLabel}</span></button>
         </div>
       </div>`,
       true,
@@ -2666,13 +2689,13 @@
       const n = selected.size;
       if (countEl) countEl.textContent = `已选 ${n} 项`;
       if (clearBtn) clearBtn.hidden = n === 0;
-      if (copyBtn) copyBtn.disabled = n === 0;
+      if (copyBtn) copyBtn.disabled = !demoMode && n === 0;
       if (copyLabel) {
-        copyLabel.textContent = n
-          ? demoMode
-            ? `复制安装指令词，扫描你电脑的真实使用率`
-            : `复制清理指令词（${n} 项）发给 Agent`
-          : "请先勾选要清理的 Skills";
+        copyLabel.textContent = demoMode
+          ? demoCtaLabel
+          : n
+            ? `复制清理指令词（${n} 项）发给 Agent`
+            : "请先勾选要清理的 Skills";
       }
     }
 

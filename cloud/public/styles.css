@@ -494,6 +494,7 @@ tr + tr td.first:before {
 }
 .labels strong {
   display: flex;
+  flex-wrap: wrap;
   gap: 6px;
   align-items: center;
   color: var(--ink);
@@ -3359,6 +3360,9 @@ a.link {
   flex-wrap: wrap;
   justify-content: flex-end;
 }
+.labels strong .usage-pill {
+  margin-left: 0;
+}
 .usage-detail .usage-pill {
   margin-left: 0;
 }
@@ -3379,7 +3383,8 @@ a.link {
   margin-top: 3px;
   font-size: 11.5px;
   color: var(--sub);
-  word-break: break-all;
+  overflow-wrap: anywhere;
+  word-break: normal;
 }
 .detail-locations {
   border-top: 1px solid var(--edge);
@@ -3498,7 +3503,10 @@ a.link {
 .cleanup-meta {
   font-size: 12px;
   color: var(--muted);
-  white-space: nowrap;
+  white-space: normal;
+  max-width: 210px;
+  text-align: right;
+  line-height: 1.4;
 }
 .folder-candidates {
   display: flex;
@@ -3650,5 +3658,7 @@ dialog > .sync-progress {
   }
   .cleanup-meta {
     grid-column: 2;
+    max-width: none;
+    text-align: left;
   }
 }
