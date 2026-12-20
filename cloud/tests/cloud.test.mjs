@@ -331,7 +331,7 @@ test("both entry routes serve the app and upgrade prompts target the published h
   assert.equal(demo.match(/export const HELPER_RELEASE = "([^"]+)"/)?.[1], version);
   const html = fs.readFileSync("public/index.html", "utf8");
   assert.match(html, /\/styles\.css\?v=23/);
-  assert.match(html, /\/app\.js\?v=26/);
+  assert.match(html, /\/app\.js\?v=27/);
 });
 
 test("installation, connecting and joining use separate prompts and the board route", () => {
