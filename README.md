@@ -2,9 +2,9 @@
 
 免费开源（MIT）的本地 AI 客户端 Skills、全局协作规则与定时任务同步看板。无需克隆仓库，直接打开 [agentsync.vip](https://agentsync.vip/) 即可使用，本机安装脚本透明可读。
 
-- **单机免登录开箱即用**：无需注册账号、无需密码、无需 GitHub，纯本地运行（`http://127.0.0.1:4392`），离线秒开。
-- **主流 AI 工具原生适配**：自动识别本机已安装的 Antigravity、Codex、WorkBuddy、Claude Code、Cursor、OpenClaw、Hermes、OpenCode、Windsurf（Orca 自动复用 Claude Code / Codex / OpenCode 目录；其他工具支持在 `~/.agent-sync/config.json` 自定义扩展）。
-- **隐藏目录一览与 Agent 协助梳理**：把散落在各工具隐藏目录里的 Skills 汇入一张看板，详情可查看脱敏后的实际目录位置与软链状态；支持在看板中一键生成「盘点建议」或「勾选清理」指令词，交给你的 Agent 备份后安全移除。
+- **免装客户端 · 原生全中文 · 跨平台通用**：无需下载未签名客户端（避免 Mac「应用已损坏」提示），原生全中文界面，支持 macOS 与 Windows（免管理员权限），纯本地运行（`http://127.0.0.1:4392`），离线秒开。
+- **15 款主流 AI 工具原生适配**：自动识别本机已安装的 Antigravity、Codex、WorkBuddy、Claude Code、Cursor、Trae（国际版/国内版）、豆包工作、OpenCode、Qoder（含 QoderWork）、通义灵码、Qwen Code、CoPaw、OpenClaw、Hermes、Windsurf（Orca 自动复用 Claude Code / Codex / OpenCode 目录；其他工具支持在 `~/.agent-sync/config.json` 自定义扩展）。
+- **隐藏目录一览 + 按本机使用率推荐清理**：把散落在各工具隐藏目录里的 Skills 汇入一张看板，自动在本地统计各工具近 30 天真实调用频次（仅计次数，绝不上传聊天内容），一眼标出长期闲置的 Skills；支持一键勾选建议清理项并生成指令词，交给你的 Agent 先备份再彻底移除残留副本。
 - **公司敏感技能自动保护**：基于内网域名、私有 IP、凭据特征与内部声明等通用规则，自动将内部技能设为「仅本机保留」——支持在本机不同 AI 工具间安全对齐，默认彻底禁止写入云盘同步目录或上传至 GitHub。
 - **渐进式跨电脑同步（双通道任选）**：
   - **iCloud 云盘 / 同步文件夹模式（免翻墙）**：直接复用 Mac 自带 iCloud 云盘，或坚果云、OneDrive 等本地双向同步文件夹，无需注册 GitHub、零第三方服务器。
