@@ -36,14 +36,12 @@
 
   const isLocalHostOrigin =
     window.location.protocol === "http:" && ["127.0.0.1", "localhost"].includes(window.location.hostname);
-  // First-time visitors on `/` see the landing page immediately without triggering a local-network prompt.
-  // Returning users (who previously connected this browser) still auto-connect on `/`.
-  const hasKnownConnection = Boolean(readStorage(LS_DEVICE_KEY) || readStorage(LS_BYO_KEY));
+  // Public `/` always renders the landing page without auto-redirecting or triggering a local-network prompt;
+  // returning users reach their live board via `/board` or the top-bar "我的看板" button.
   const publicRoot = !isLocalHostOrigin && location.pathname === "/";
-  let guide =
+  const guide =
     params.get("demo") === "1" ||
-    (publicRoot && params.get("guide") === "install") ||
-    (publicRoot && params.get("remote") !== "1" && !hasKnownConnection) ||
+    (publicRoot && params.get("remote") !== "1") ||
     (!isLocalHostOrigin && !publicRoot && !/^\/board\/?$/.test(location.pathname));
   const remoteOnly = !guide && params.get("remote") === "1";
   const DEFAULT_HELPER_BASE = `http://127.0.0.1:${HELPER_PORT}`;
@@ -840,9 +838,9 @@
     }
     if (!info) {
       HELPER_BASE = DEFAULT_HELPER_BASE;
-      // On `/board` the browser may wait for local-network permission; returning `/` uses a shorter probe.
+      // On `/board` the browser may wait for local-network permission before responding.
       const firstVisit = !ui.lastLoadedAt && !isLocalHostOrigin;
-      const probeTimeout = firstVisit ? (publicRoot ? 2500 : 10000) : 1500;
+      const probeTimeout = firstVisit ? 10000 : 1500;
       const hint = firstVisit ? setTimeout(() => {
         elApp.innerHTML = `<div class="wrap loading" role="status">正在连接本机助手…<br>已安装的用户请允许浏览器访问本地网络。<br><a class="link" href="/start">首次使用？查看新手指南</a></div>`;
       }, 600) : undefined;
@@ -1008,16 +1006,6 @@
     const seq = ++ui.boardSeq;
     try {
       const helperInfo = await probeLocalHelper();
-      if (publicRoot && !ui.lastLoadedAt && location.pathname === "/") {
-        if (!guide) {
-          guide = !helperInfo && !remoteOnly;
-          // Keep `/` clean on landing and on return visits; jump connected returning users straight to `/board`.
-          const returningHome = !location.search && !location.hash && document.referrer.startsWith(location.origin + "/");
-          if (!guide && !returningHome) {
-            history.replaceState(history.state, "", "/board" + location.search + location.hash);
-          }
-        }
-      }
 
       // 1. Local Helper connected -> local-first instant render, remote fetch in background!
       if (helperInfo) {
