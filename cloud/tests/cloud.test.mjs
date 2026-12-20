@@ -331,7 +331,7 @@ test("both entry routes serve the app and upgrade prompts target the published h
   assert.equal(demo.match(/export const HELPER_RELEASE = "([^"]+)"/)?.[1], version);
   const html = fs.readFileSync("public/index.html", "utf8");
   assert.match(html, /\/styles\.css\?v=23/);
-  assert.match(html, /\/app\.js\?v=25/);
+  assert.match(html, /\/app\.js\?v=26/);
 });
 
 test("installation, connecting and joining use separate prompts and the board route", () => {
@@ -513,8 +513,9 @@ test("public launch readiness: open-source metadata, zero-prompt landing on /, W
   assert.match(html, /id="btn-github"[^>]*github\.com\/lukecao7\/agent-sync-board/);
 
   const app = fs.readFileSync("public/app.js", "utf8");
-  assert.match(app, /const hasKnownConnection = Boolean\(readStorage\(LS_DEVICE_KEY\) \|\| readStorage\(LS_BYO_KEY\)\)/);
-  assert.match(app, /\(publicRoot && params\.get\("remote"\) !== "1" && !hasKnownConnection\)/);
+  assert.match(app, /\(publicRoot && params\.get\("remote"\) !== "1"\)/);
+  assert.doesNotMatch(app, /hasKnownConnection/);
+  assert.doesNotMatch(app, /history\.replaceState\(history\.state, "", "\/board"/);
   assert.match(app, /class="trust-strip"/);
   assert.match(app, /class="os-notice"/);
   assert.match(app, /function mountOverlay\(el\)/);
