@@ -1,6 +1,6 @@
 export const DEFAULT_BOARD_ORIGIN = "https://agentsync.vip";
-export const APP_VERSION = "2.8.0";
-export const HELPER_RELEASE = "2.8.0";
+export const APP_VERSION = "2.8.1";
+export const HELPER_RELEASE = "2.8.1";
 
 export function resolveRequestOrigin(req) {
   const host = String(req?.headers?.["x-forwarded-host"] || req?.headers?.host || "").trim();
@@ -352,6 +352,7 @@ export function buildDemoBoard(boardOrigin = DEFAULT_BOARD_ORIGIN) {
     meta: {
       usage_summary: {
         scanned_sessions: 128,
+        scanned_clients: ["antigravity", "codex", "workbuddy", "claude_code"],
         window_days: 30,
         recommended_cleanup_count: 1,
         frequent_count: 4,

@@ -330,8 +330,8 @@ test("both entry routes serve the app and upgrade prompts target the published h
   const demo = fs.readFileSync("api/_lib/demo-data.mjs", "utf8");
   assert.equal(demo.match(/export const HELPER_RELEASE = "([^"]+)"/)?.[1], version);
   const html = fs.readFileSync("public/index.html", "utf8");
-  assert.match(html, /\/styles\.css\?v=24/);
-  assert.match(html, /\/app\.js\?v=28/);
+  assert.match(html, /\/styles\.css\?v=25/);
+  assert.match(html, /\/app\.js\?v=29/);
 });
 
 test("installation, connecting and joining use separate prompts and the board route", () => {
@@ -602,33 +602,43 @@ test("Windows Preview support exposes NTFS Junction fallback, Startup installer,
   assert.equal(winPrompts.uninstall_command, "python ~/.agent-sync/bin/uninstall_helper.py");
 });
 
-test("v2.8.0 exposes 15 AI tool adapters and local skill usage-based cleanup recommendations", async () => {
+test("v2.8.1 exposes 15 AI tool adapters, hardened usage cleanup, and XSS-safe rendering", async () => {
   const helper = fs.readFileSync("public/install/agent_sync_helper.py", "utf8");
   for (const id of ["trae", "doubao_work", "opencode", "qoder", "lingma", "qwen_code", "copaw"]) {
     assert.ok(helper.includes(`"id": "${id}"`), `helper must include adapter ${id}`);
   }
   assert.match(helper, /def collect_skill_usage_stats\(/);
   assert.match(helper, /def resolve_primary_skill_dir\(/);
+  assert.match(helper, /def resolve_active_skill_dirs\(/);
+  assert.match(helper, /atomic_write\(cache_path,.*mode=0o600\)/);
   assert.match(helper, /s\.pop\("usage", None\)/);
+
+  const uninstall = fs.readFileSync("public/install/uninstall.py", "utf8");
+  assert.ok(uninstall.includes('"usage-cache.json"'), "uninstall.py must purge usage-cache.json on --purge-config");
 
   const app = fs.readFileSync("public/app.js", "utf8");
   for (const label of ["Trae", "豆包工作", "OpenCode", "Qoder", "通义灵码", "Qwen Code", "CoPaw"]) {
     assert.ok(app.includes(label), `app.js APP_DISPLAY must include ${label}`);
   }
-  assert.match(app, /usage: "按使用率"/);
+  assert.match(app, /usage: "闲置优先"/);
   assert.match(app, /function usageBadgeHtml\(/);
   assert.match(app, /btn-clean-pick-rec/);
   assert.match(app, /本机使用率/);
+  assert.match(app, /\$\{esc\(count\)\}/);
+  assert.match(app, /\$\{esc\(submitLabel\)\}/);
+  assert.match(app, /board\.items\.filter\(\(it\) => Boolean\(it\.u\.local\)\)/);
 
   const html = fs.readFileSync("public/index.html", "utf8");
   for (const sym of ["brand-trae", "brand-doubao_work", "brand-qoder", "brand-lingma", "brand-qwen_code", "brand-copaw"]) {
     assert.ok(html.includes(`id="${sym}"`), `index.html must include SVG symbol ${sym}`);
   }
+  assert.match(html, /og:description" content="[^"]*15 款 AI 工具/);
 
   const rState = mockRes();
   await stateHandler({ method: "GET", url: "/api/state?demo=1", headers: { host: "agentsync.vip" } }, rState);
   const demo = rState.json();
   assert.ok(demo.local_device.meta?.usage_summary?.recommended_cleanup_count >= 1, "demo must showcase recommended cleanup count");
+  assert.ok(Array.isArray(demo.local_device.meta?.usage_summary?.scanned_clients), "demo usage_summary must list scanned_clients");
   const idleDemo = demo.cross_device_diff.unified_skills.find((s) => s.usage?.recommend_cleanup);
   assert.ok(idleDemo, "demo must include an idle skill marked recommend_cleanup");
   assert.ok(Array.isArray(idleDemo.locations) && idleDemo.locations.length >= 2, "demo idle skill must expose sanitized hidden folder paths");

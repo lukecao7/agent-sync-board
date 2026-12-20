@@ -128,7 +128,7 @@ def uninstall_helper(
                     time.sleep(0.25)
 
     if purge_config:
-        for fname in ("config.json", "ledger_state.json"):
+        for fname in ("config.json", "ledger_state.json", "usage-cache.json"):
             f = sync_root / fname
             if f.exists():
                 f.unlink()
