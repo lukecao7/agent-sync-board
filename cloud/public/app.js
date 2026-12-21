@@ -303,11 +303,24 @@
     return `${m[2]}-${m[3]} ${m[4]}:${m[5]}`;
   }
 
-  function fmtDateHtml(iso) {
+  function isOlderThanMonths(iso, months = 3, now = new Date()) {
+    const ms = isoMs(iso);
+    if (!ms) return false;
+    const cutoff = new Date(now.getTime());
+    const targetDay = cutoff.getDate();
+    cutoff.setDate(1);
+    cutoff.setMonth(cutoff.getMonth() - months);
+    const lastDay = new Date(cutoff.getFullYear(), cutoff.getMonth() + 1, 0).getDate();
+    cutoff.setDate(Math.min(targetDay, lastDay));
+    return ms < cutoff.getTime();
+  }
+
+  function fmtDateHtml(iso, { dimAfterMonths = 0 } = {}) {
     const day = fmtDate(iso);
     if (!iso) return dashMark("暂无时间记录");
     if (!/^\d{2}-\d{2} \d{2}:\d{2}$/.test(day)) return esc(day);
-    return `<time datetime="${esc(iso)}">${day.slice(0, 5)} <span>${day.slice(6)}</span></time>`;
+    const cls = dimAfterMonths > 0 && isOlderThanMonths(iso, dimAfterMonths) ? ' class="is-stale"' : "";
+    return `<time${cls} datetime="${esc(iso)}">${day.slice(0, 5)} <span>${day.slice(6)}</span></time>`;
   }
 
   function isoMs(iso) {
@@ -1764,7 +1777,7 @@
           : "";
         const usageTag = usageBadgeHtml(getSkillUsage(u), { compact: true });
         const desc = u.description || catLabel;
-        const ver = fmtDateHtml(latestAt);
+        const ver = fmtDateHtml(latestAt, { dimAfterMonths: 3 });
         const detailAttr = `data-detail-kind="skill" data-detail-id="${esc(u.name)}"`;
         const rowBusy = hasActiveSyncForItem("skill", u.name);
         return `<tr${rowBusy ? ' class="is-row-syncing"' : ""}>

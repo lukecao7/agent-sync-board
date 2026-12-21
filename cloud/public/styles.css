@@ -7,6 +7,7 @@
   --text: #353638;
   --sub: #67696e;
   --muted: #86898e;
+  --time-stale: #9498a0;
   --edge: #ebebec;
   --line: rgba(26, 28, 32, 0.105);
   --line-strong: #c0c3ca;
@@ -44,6 +45,7 @@
   --text: #e4e4e7;
   --sub: #abacb1;
   --muted: #999ba0;
+  --time-stale: #6d7077;
   --edge: #303032;
   --line: #ffffff1b;
   --line-strong: #55565a;
@@ -519,6 +521,12 @@ time {
 time span {
   color: var(--sub);
   padding-left: 2px;
+}
+time.is-stale,
+time.is-stale span,
+.mmeta time.is-stale,
+.mmeta time.is-stale span {
+  color: var(--time-stale);
 }
 td.status {
   cursor: default;

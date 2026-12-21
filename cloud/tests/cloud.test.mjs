@@ -330,8 +330,8 @@ test("both entry routes serve the app and upgrade prompts target the published h
   const demo = fs.readFileSync("api/_lib/demo-data.mjs", "utf8");
   assert.equal(demo.match(/export const HELPER_RELEASE = "([^"]+)"/)?.[1], version);
   const html = fs.readFileSync("public/index.html", "utf8");
-  assert.match(html, /\/styles\.css\?v=25/);
-  assert.match(html, /\/app\.js\?v=30/);
+  assert.match(html, /\/styles\.css\?v=26/);
+  assert.match(html, /\/app\.js\?v=31/);
 });
 
 test("installation, connecting and joining use separate prompts and the board route", () => {
@@ -646,4 +646,30 @@ test("v2.8.1 exposes 15 AI tool adapters, hardened usage cleanup, and XSS-safe r
   const idleDemo = demo.cross_device_diff.unified_skills.find((s) => s.usage?.recommend_cleanup);
   assert.ok(idleDemo, "demo must include an idle skill marked recommend_cleanup");
   assert.ok(Array.isArray(idleDemo.locations) && idleDemo.locations.length >= 2, "demo idle skill must expose sanitized hidden folder paths");
+});
+
+test("latest version timestamps older than 3 calendar months are dimmed", () => {
+  const app = fs.readFileSync("public/app.js", "utf8");
+  const css = fs.readFileSync("public/styles.css", "utf8");
+  assert.match(app, /fmtDateHtml\(latestAt,\s*\{\s*dimAfterMonths:\s*3\s*\}\)/);
+  assert.match(css, /--time-stale:/);
+  assert.match(css, /time\.is-stale,\s*time\.is-stale span/);
+
+  const isoMsMatch = app.match(/function isoMs\(iso\)\s*\{[\s\S]*?\n  \}/);
+  const olderMatch = app.match(/function isOlderThanMonths\(iso, months = 3, now = new Date\(\)\)\s*\{[\s\S]*?\n  \}/);
+  assert.ok(isoMsMatch && olderMatch, "date staleness helpers must exist in app.js");
+  const isOlderThanMonths = new Function(
+    "iso",
+    "months",
+    "now",
+    `${isoMsMatch[0]}\n${olderMatch[0]}\nreturn isOlderThanMonths(iso, months, now);`,
+  );
+  const ref = new Date("2026-12-21T12:00:00+08:00");
+  assert.equal(isOlderThanMonths("2026-12-21T11:55:00+08:00", 3, ref), false);
+  assert.equal(isOlderThanMonths("2026-09-21T12:00:00+08:00", 3, ref), false);
+  assert.equal(isOlderThanMonths("2026-09-21T11:59:59+08:00", 3, ref), true);
+  assert.equal(isOlderThanMonths("2026-09-02T17:58:14+08:00", 3, ref), true);
+  assert.equal(isOlderThanMonths("2026-02-28T12:00:00+08:00", 3, new Date("2026-05-31T12:00:00+08:00")), false);
+  assert.equal(isOlderThanMonths("2026-02-27T23:59:59+08:00", 3, new Date("2026-05-31T12:00:00+08:00")), true);
+  assert.equal(isOlderThanMonths(null, 3, ref), false);
 });
