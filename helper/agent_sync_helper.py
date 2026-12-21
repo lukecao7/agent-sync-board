@@ -49,7 +49,7 @@ import time
 from typing import Any
 from urllib.parse import parse_qs, urlparse
 
-HELPER_VERSION = "2.8.1"
+HELPER_VERSION = "2.8.2"
 DEFAULT_PORT = 4392
 WATCH_INTERVAL_SECONDS = 300
 SYNC_COOLDOWN_SECONDS = 8.0
@@ -3212,7 +3212,8 @@ def resolve_canonical_rules(home: Path, cfg: dict[str, Any], adapters: list[dict
 
 
 USAGE_WINDOW_DAYS = 30
-USAGE_LOOKBACK_DAYS = 60
+USAGE_LOOKBACK_DAYS = 90
+USAGE_KEEP_HITS_90D = 5
 USAGE_MAX_SESSION_FILES = 300
 USAGE_MAX_FILES_PER_CLIENT = 80
 USAGE_MAX_BYTES_PER_FILE = 64 * 1024 * 1024
@@ -3507,12 +3508,12 @@ def collect_skill_usage_stats(
     """Compute strictly local per-skill usage stats and cleanup recommendations."""
     now = float(now_ts if now_ts is not None else time.time())
     cutoff_30 = now - USAGE_WINDOW_DAYS * 86400
-    cutoff_60 = now - USAGE_LOOKBACK_DAYS * 86400
+    cutoff_90 = now - USAGE_LOOKBACK_DAYS * 86400
     known = set(skill_names)
     known_lower = {n.lower(): n for n in skill_names}
 
     per_skill: dict[str, dict[str, Any]] = {
-        n: {"hits_30d": 0, "hits_60d": 0, "last_used_ts": 0.0, "clients": set()}
+        n: {"hits_30d": 0, "hits_90d": 0, "last_used_ts": 0.0, "clients": set()}
         for n in skill_names
     }
     scanned_sessions = 0
@@ -3533,7 +3534,7 @@ def collect_skill_usage_stats(
                         if not isinstance(dstr, str):
                             continue
                         dts = _local_date_to_ts(dstr)
-                        if dts is not None and dts >= cutoff_60:
+                        if dts is not None and dts >= cutoff_90:
                             valid_active += 1
                     if valid_active > 0:
                         scanned_sessions += valid_active
@@ -3556,8 +3557,8 @@ def collect_skill_usage_stats(
                         ts = _local_date_to_ts(d10)
                         if ts is None:
                             continue
-                        if ts >= cutoff_60:
-                            per_skill[sname]["hits_60d"] += 1
+                        if ts >= cutoff_90:
+                            per_skill[sname]["hits_90d"] += 1
                             if ts >= cutoff_30:
                                 per_skill[sname]["hits_30d"] += 1
                             per_skill[sname]["clients"].add("workbuddy")
@@ -3585,7 +3586,7 @@ def collect_skill_usage_stats(
             cache = {}
             cached_known = set()
 
-    session_files = _discover_local_session_files(home, cutoff_60)
+    session_files = _discover_local_session_files(home, cutoff_90)
     scanned_sessions += len(session_files)
     cache_dirty = False
 
@@ -3617,7 +3618,7 @@ def collect_skill_usage_stats(
                 if mt > per_skill[sname]["last_used_ts"]:
                     per_skill[sname]["last_used_ts"] = mt
                 continue
-            per_skill[sname]["hits_60d"] += 1
+            per_skill[sname]["hits_90d"] += 1
             if mt >= cutoff_30:
                 per_skill[sname]["hits_30d"] += 1
             per_skill[sname]["clients"].add(cid)
@@ -3640,42 +3641,41 @@ def collect_skill_usage_stats(
 
     usage_out: dict[str, dict[str, Any]] = {}
     recommended_count = 0
-    frequent_count = 0
+    keep_count = 0
     for sname in skill_names:
         rec = per_skill[sname]
         hits_30 = int(rec["hits_30d"])
-        hits_60 = int(rec["hits_60d"])
+        hits_90 = int(rec["hits_90d"])
         last_ts = float(rec["last_used_ts"])
         last_iso = ts_to_iso(last_ts) if last_ts > 0 else None
         days_since = max(0, int((now - last_ts) // 86400)) if last_ts > 0 else None
         mtime_ts = _iso_key(skill_mtimes.get(sname))
         age_days = max(0, int((now - mtime_ts) // 86400)) if mtime_ts > 0 else None
 
-        if hits_30 >= 3:
-            tier, rec_clean = "frequent", False
-            reason = f"近 {USAGE_WINDOW_DAYS} 天使用 {hits_30} 次"
-            frequent_count += 1
-        elif hits_30 >= 1:
-            tier, rec_clean = "occasional", False
-            reason = f"近 {USAGE_WINDOW_DAYS} 天使用 {hits_30} 次"
-        elif hits_60 >= 1:
-            tier, rec_clean = "low", False
-            reason = f"超过 {USAGE_WINDOW_DAYS} 天未用（近 {USAGE_LOOKBACK_DAYS} 天 {hits_60} 次）"
-        elif scanned_sessions < USAGE_MIN_SESSIONS_FOR_CLEANUP:
-            tier, rec_clean = "unknown", False
-            reason = "本机对话记录较少，暂不自动判闲置"
+        if hits_30 >= 1 or hits_90 >= USAGE_KEEP_HITS_90D:
+            tier, rec_clean = "keep", False
+            keep_count += 1
+            if hits_30 >= 1 and hits_90 >= USAGE_KEEP_HITS_90D:
+                reason = f"近 {USAGE_WINDOW_DAYS} 天用 {hits_30} 次（近 {USAGE_LOOKBACK_DAYS} 天 {hits_90} 次）"
+            elif hits_30 >= 1:
+                reason = f"近 {USAGE_WINDOW_DAYS} 天用 {hits_30} 次"
+            else:
+                reason = f"近 {USAGE_LOOKBACK_DAYS} 天用 {hits_90} 次"
         elif age_days is not None and age_days < USAGE_NEW_SKILL_GRACE_DAYS:
             tier, rec_clean = "new", False
-            reason = f"近 {USAGE_NEW_SKILL_GRACE_DAYS} 天新装或更新，暂不建议清理"
+            reason = f"近 {USAGE_NEW_SKILL_GRACE_DAYS} 天新装或更新，暂不清理"
+        elif scanned_sessions < USAGE_MIN_SESSIONS_FOR_CLEANUP:
+            tier, rec_clean = "unknown", False
+            reason = "本机对话记录较少，暂不判闲置"
         else:
             tier, rec_clean = "unused", True
             idle_part = f" · 已闲置 {age_days} 天" if age_days is not None else ""
-            reason = f"近 {USAGE_WINDOW_DAYS} 天未使用{idle_part} · 建议清理"
+            reason = f"近 {USAGE_WINDOW_DAYS} 天未用且近 {USAGE_LOOKBACK_DAYS} 天 {hits_90} 次{idle_part} · 建议清理"
             recommended_count += 1
 
         usage_out[sname] = {
             "hits_30d": hits_30,
-            "hits_60d": hits_60,
+            "hits_90d": hits_90,
             "last_used_at": last_iso,
             "days_since_used": days_since,
             "clients_used": sorted(rec["clients"]),
@@ -3684,14 +3684,16 @@ def collect_skill_usage_stats(
             "reason": reason,
             "scanned_sessions": scanned_sessions,
             "window_days": USAGE_WINDOW_DAYS,
+            "lookback_days": USAGE_LOOKBACK_DAYS,
         }
 
     summary = {
         "scanned_sessions": scanned_sessions,
         "scanned_clients": sorted(scanned_clients),
         "window_days": USAGE_WINDOW_DAYS,
+        "lookback_days": USAGE_LOOKBACK_DAYS,
         "recommended_cleanup_count": recommended_count,
-        "frequent_count": frequent_count,
+        "keep_count": keep_count,
     }
     if write_cache and now_ts is None:
         try:

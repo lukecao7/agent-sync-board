@@ -1,6 +1,6 @@
 export const DEFAULT_BOARD_ORIGIN = "https://agentsync.vip";
-export const APP_VERSION = "2.8.1";
-export const HELPER_RELEASE = "2.8.1";
+export const APP_VERSION = "2.8.2";
+export const HELPER_RELEASE = "2.8.2";
 
 export function resolveRequestOrigin(req) {
   const host = String(req?.headers?.["x-forwarded-host"] || req?.headers?.host || "").trim();
@@ -189,15 +189,16 @@ export function buildDemoBoard(boardOrigin = DEFAULT_BOARD_ORIGIN) {
         ],
         usage: {
           hits_30d: 18,
-          hits_60d: 29,
+          hits_90d: 41,
           last_used_at: "2026-12-10T09:20:00+08:00",
           days_since_used: 0,
           clients_used: ["antigravity", "codex", "workbuddy"],
-          tier: "frequent",
+          tier: "keep",
           recommend_cleanup: false,
-          reason: "近 30 天使用 18 次",
+          reason: "近 30 天用 18 次（近 90 天 41 次）",
           scanned_sessions: 128,
           window_days: 30,
+          lookback_days: 90,
         },
       },
       {
@@ -219,15 +220,16 @@ export function buildDemoBoard(boardOrigin = DEFAULT_BOARD_ORIGIN) {
         ],
         usage: {
           hits_30d: 34,
-          hits_60d: 58,
+          hits_90d: 82,
           last_used_at: "2026-12-10T10:15:00+08:00",
           days_since_used: 0,
           clients_used: ["antigravity", "codex", "workbuddy", "claude_code"],
-          tier: "frequent",
+          tier: "keep",
           recommend_cleanup: false,
-          reason: "近 30 天使用 34 次",
+          reason: "近 30 天用 34 次（近 90 天 82 次）",
           scanned_sessions: 128,
           window_days: 30,
+          lookback_days: 90,
         },
       },
       {
@@ -247,15 +249,16 @@ export function buildDemoBoard(boardOrigin = DEFAULT_BOARD_ORIGIN) {
         ],
         usage: {
           hits_30d: 6,
-          hits_60d: 11,
+          hits_90d: 17,
           last_used_at: "2026-12-08T19:00:00+08:00",
           days_since_used: 2,
           clients_used: ["codex", "claude_code"],
-          tier: "frequent",
+          tier: "keep",
           recommend_cleanup: false,
-          reason: "近 30 天使用 6 次",
+          reason: "近 30 天用 6 次（近 90 天 17 次）",
           scanned_sessions: 128,
           window_days: 30,
+          lookback_days: 90,
         },
       },
       {
@@ -276,15 +279,16 @@ export function buildDemoBoard(boardOrigin = DEFAULT_BOARD_ORIGIN) {
         ],
         usage: {
           hits_30d: 2,
-          hits_60d: 4,
+          hits_90d: 4,
           last_used_at: "2026-12-05T14:20:00+08:00",
           days_since_used: 5,
           clients_used: ["codex"],
-          tier: "occasional",
+          tier: "keep",
           recommend_cleanup: false,
-          reason: "近 30 天使用 2 次",
+          reason: "近 30 天用 2 次",
           scanned_sessions: 128,
           window_days: 30,
+          lookback_days: 90,
         },
       },
       {
@@ -310,15 +314,16 @@ export function buildDemoBoard(boardOrigin = DEFAULT_BOARD_ORIGIN) {
         ],
         usage: {
           hits_30d: 9,
-          hits_60d: 14,
+          hits_90d: 19,
           last_used_at: "2026-12-09T16:30:00+08:00",
           days_since_used: 1,
           clients_used: ["antigravity", "claude_code"],
-          tier: "frequent",
+          tier: "keep",
           recommend_cleanup: false,
-          reason: "近 30 天使用 9 次",
+          reason: "近 30 天用 9 次（近 90 天 19 次）",
           scanned_sessions: 128,
           window_days: 30,
+          lookback_days: 90,
         },
       },
       {
@@ -337,15 +342,16 @@ export function buildDemoBoard(boardOrigin = DEFAULT_BOARD_ORIGIN) {
         ],
         usage: {
           hits_30d: 0,
-          hits_60d: 0,
+          hits_90d: 0,
           last_used_at: null,
           days_since_used: null,
           clients_used: [],
           tier: "unused",
           recommend_cleanup: true,
-          reason: "近 30 天未使用 · 已闲置 53 天 · 建议清理",
+          reason: "近 30 天未用且近 90 天 0 次 · 已闲置 53 天 · 建议清理",
           scanned_sessions: 128,
           window_days: 30,
+          lookback_days: 90,
         },
       },
     ],
@@ -354,8 +360,9 @@ export function buildDemoBoard(boardOrigin = DEFAULT_BOARD_ORIGIN) {
         scanned_sessions: 128,
         scanned_clients: ["antigravity", "codex", "workbuddy", "claude_code"],
         window_days: 30,
+        lookback_days: 90,
         recommended_cleanup_count: 1,
-        frequent_count: 4,
+        keep_count: 5,
       },
     },
     automations: [
