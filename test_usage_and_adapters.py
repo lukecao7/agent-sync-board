@@ -123,9 +123,10 @@ class LocalSkillUsageTests(unittest.TestCase):
             snap = helper.collect_device_snapshot(home=home)
             by_name = {s["name"]: s for s in snap["skills"]}
 
-            # daily-helper: 4 codex sessions + 1 workbuddy day = 5 hits -> frequent, not recommended for cleanup
-            self.assertEqual(by_name["daily-helper"]["usage"]["tier"], "frequent")
+            # daily-helper: 4 codex sessions + 1 workbuddy day = 5 hits -> keep, not recommended for cleanup
+            self.assertEqual(by_name["daily-helper"]["usage"]["tier"], "keep")
             self.assertGreaterEqual(by_name["daily-helper"]["usage"]["hits_30d"], 5)
+            self.assertGreaterEqual(by_name["daily-helper"]["usage"]["hits_90d"], 5)
             self.assertFalse(by_name["daily-helper"]["usage"]["recommend_cleanup"])
             self.assertIn("codex", by_name["daily-helper"]["usage"]["clients_used"])
             self.assertIn("workbuddy", by_name["daily-helper"]["usage"]["clients_used"])
@@ -341,6 +342,71 @@ class LocalSkillUsageTests(unittest.TestCase):
             self.assertTrue(cache_file.is_file())
             uninstall_helper.uninstall_helper(home=home, purge_config=True, skip_launchctl=True)
             self.assertFalse(cache_file.exists())
+
+    def test_simplified_30d_1_or_90d_5_keep_rule_and_new_grace(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp)
+            _write_skill(home / ".codex/skills", "quarterly-keep", "used 5 times in 31-90d", age_days=100)
+            _write_skill(home / ".codex/skills", "quarterly-miss", "used 4 times in 31-90d", age_days=100)
+            _write_skill(home / ".codex/skills", "recent-once", "used once in 30d", age_days=100)
+            _write_skill(home / ".codex/skills", "brand-new", "0 hits, installed 5d ago", age_days=5)
+
+            sess_dir = home / ".codex/sessions/2026/10/20"
+            sess_dir.mkdir(parents=True)
+            now = time.time()
+            ts_50d = now - 50 * 86400
+            ts_10d = now - 10 * 86400
+
+            for i in range(5):
+                skills_hit = ["quarterly-keep"] + (["quarterly-miss"] if i < 4 else [])
+                lines = [
+                    json.dumps({
+                        "type": "response_item",
+                        "payload": {
+                            "type": "function_call",
+                            "name": "exec_command",
+                            "arguments": {"cmd": " ".join(f"cat ~/.codex/skills/{n}/SKILL.md" for n in skills_hit)},
+                        },
+                    })
+                ]
+                fp = sess_dir / f"old-{i}.jsonl"
+                fp.write_text("\n".join(lines) + "\n", encoding="utf-8")
+                os.utime(fp, (ts_50d, ts_50d))
+
+            recent_fp = sess_dir / "recent-0.jsonl"
+            recent_fp.write_text(
+                json.dumps({
+                    "type": "response_item",
+                    "payload": {
+                        "type": "function_call",
+                        "name": "exec_command",
+                        "arguments": {"cmd": "cat ~/.codex/skills/recent-once/SKILL.md"},
+                    },
+                }) + "\n",
+                encoding="utf-8",
+            )
+            os.utime(recent_fp, (ts_10d, ts_10d))
+
+            snap = helper.collect_device_snapshot(home=home)
+            by_name = {s["name"]: s for s in snap["skills"]}
+
+            self.assertEqual(by_name["quarterly-keep"]["usage"]["hits_30d"], 0)
+            self.assertEqual(by_name["quarterly-keep"]["usage"]["hits_90d"], 5)
+            self.assertEqual(by_name["quarterly-keep"]["usage"]["tier"], "keep")
+            self.assertFalse(by_name["quarterly-keep"]["usage"]["recommend_cleanup"])
+
+            self.assertEqual(by_name["quarterly-miss"]["usage"]["hits_30d"], 0)
+            self.assertEqual(by_name["quarterly-miss"]["usage"]["hits_90d"], 4)
+            self.assertEqual(by_name["quarterly-miss"]["usage"]["tier"], "unused")
+            self.assertTrue(by_name["quarterly-miss"]["usage"]["recommend_cleanup"])
+
+            self.assertEqual(by_name["recent-once"]["usage"]["hits_30d"], 1)
+            self.assertEqual(by_name["recent-once"]["usage"]["tier"], "keep")
+            self.assertFalse(by_name["recent-once"]["usage"]["recommend_cleanup"])
+
+            self.assertEqual(by_name["brand-new"]["usage"]["hits_90d"], 0)
+            self.assertEqual(by_name["brand-new"]["usage"]["tier"], "new")
+            self.assertFalse(by_name["brand-new"]["usage"]["recommend_cleanup"])
 
 
 if __name__ == "__main__":

@@ -331,7 +331,7 @@ test("both entry routes serve the app and upgrade prompts target the published h
   assert.equal(demo.match(/export const HELPER_RELEASE = "([^"]+)"/)?.[1], version);
   const html = fs.readFileSync("public/index.html", "utf8");
   assert.match(html, /\/styles\.css\?v=25/);
-  assert.match(html, /\/app\.js\?v=29/);
+  assert.match(html, /\/app\.js\?v=30/);
 });
 
 test("installation, connecting and joining use separate prompts and the board route", () => {
@@ -626,6 +626,10 @@ test("v2.8.1 exposes 15 AI tool adapters, hardened usage cleanup, and XSS-safe r
   assert.match(app, /本机使用率/);
   assert.match(app, /\$\{esc\(count\)\}/);
   assert.match(app, /\$\{esc\(submitLabel\)\}/);
+  assert.match(app, /近 90 天/);
+  assert.match(app, /关键词补搜/);
+  assert.match(app, /custom_clients/);
+  assert.match(app, /SKILL\.md/);
   assert.match(app, /board\.items\.filter\(\(it\) => Boolean\(it\.u\.local\)\)/);
 
   const html = fs.readFileSync("public/index.html", "utf8");
