@@ -408,6 +408,41 @@ class LocalSkillUsageTests(unittest.TestCase):
             self.assertEqual(by_name["brand-new"]["usage"]["tier"], "new")
             self.assertFalse(by_name["brand-new"]["usage"]["recommend_cleanup"])
 
+    def test_scans_all_recent_sessions_without_per_client_file_cap(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp)
+            _write_skill(home / ".codex/skills", "deep-history-skill", "used only in oldest recent session", age_days=40)
+            sess_dir = home / ".codex/sessions/2026/12/01"
+            sess_dir.mkdir(parents=True)
+            now = time.time()
+            # Create 100 newer filler sessions (> old 80/client cap) plus 1 oldest session calling the skill
+            for i in range(100):
+                fp = sess_dir / f"filler-{i:03d}.jsonl"
+                fp.write_text('{"type":"event_msg","payload":{"type":"user_message","message":"hi"}}\n', encoding="utf-8")
+                ts = now - (i + 1) * 3600
+                os.utime(fp, (ts, ts))
+            oldest = sess_dir / "oldest-hit.jsonl"
+            oldest.write_text(
+                json.dumps({
+                    "type": "response_item",
+                    "payload": {
+                        "type": "function_call",
+                        "name": "exec_command",
+                        "arguments": {"cmd": "cat ~/.codex/skills/deep-history-skill/SKILL.md"},
+                    },
+                }) + "\n",
+                encoding="utf-8",
+            )
+            ts_old = now - 20 * 86400
+            os.utime(oldest, (ts_old, ts_old))
+
+            snap = helper.collect_device_snapshot(home=home)
+            u = snap["skills"][0]["usage"]
+            self.assertEqual(snap["meta"]["usage_summary"]["scanned_sessions"], 101)
+            self.assertEqual(u["hits_30d"], 1)
+            self.assertEqual(u["tier"], "keep")
+            self.assertFalse(u["recommend_cleanup"])
+
 
 if __name__ == "__main__":
     unittest.main()

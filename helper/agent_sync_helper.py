@@ -49,7 +49,7 @@ import time
 from typing import Any
 from urllib.parse import parse_qs, urlparse
 
-HELPER_VERSION = "2.8.2"
+HELPER_VERSION = "2.8.3"
 DEFAULT_PORT = 4392
 WATCH_INTERVAL_SECONDS = 300
 SYNC_COOLDOWN_SECONDS = 8.0
@@ -3214,8 +3214,6 @@ def resolve_canonical_rules(home: Path, cfg: dict[str, Any], adapters: list[dict
 USAGE_WINDOW_DAYS = 30
 USAGE_LOOKBACK_DAYS = 90
 USAGE_KEEP_HITS_90D = 5
-USAGE_MAX_SESSION_FILES = 300
-USAGE_MAX_FILES_PER_CLIENT = 80
 USAGE_MAX_BYTES_PER_FILE = 64 * 1024 * 1024
 USAGE_MAX_JSON_FILE_BYTES = 8 * 1024 * 1024
 USAGE_MIN_SESSIONS_FOR_CLEANUP = 5
@@ -3444,7 +3442,7 @@ def _extract_session_skill_hits(file_path: Path, known_lower: dict[str, str]) ->
 
 
 def _discover_local_session_files(home: Path, cutoff_ts: float) -> list[tuple[float, str, Path]]:
-    """Collect recent local AI session log files across supported clients with per-client fairness."""
+    """Collect all local AI session log files within the lookback window across supported clients."""
     sources: list[tuple[str, Path, str]] = [
         ("codex", home / ".codex/sessions", "**/*.jsonl"),
         ("claude_code", home / ".claude/projects", "**/*.jsonl"),
@@ -3462,7 +3460,7 @@ def _discover_local_session_files(home: Path, cutoff_ts: float) -> list[tuple[fl
         ("copaw", home / ".copaw/sessions", "**/*.jsonl"),
         ("openclaw", home / ".openclaw/sessions", "**/*.jsonl"),
     ]
-    by_client: dict[str, list[tuple[float, str, Path]]] = {}
+    collected: list[tuple[float, str, Path]] = []
     seen: set[Path] = set()
     for cid, root, pattern in sources:
         if not root.is_dir():
@@ -3477,16 +3475,12 @@ def _discover_local_session_files(home: Path, cutoff_ts: float) -> list[tuple[fl
                 except OSError:
                     continue
                 if mt >= cutoff_ts:
-                    by_client.setdefault(cid, []).append((mt, cid, p))
+                    collected.append((mt, cid, p))
         except OSError:
             continue
 
-    collected: list[tuple[float, str, Path]] = []
-    for cid, entries in by_client.items():
-        entries.sort(key=lambda item: item[0], reverse=True)
-        collected.extend(entries[:USAGE_MAX_FILES_PER_CLIENT])
     collected.sort(key=lambda item: item[0], reverse=True)
-    return collected[:USAGE_MAX_SESSION_FILES]
+    return collected
 
 
 def _local_date_to_ts(dstr: str) -> float | None:
@@ -3625,11 +3619,13 @@ def collect_skill_usage_stats(
             if mt > per_skill[sname]["last_used_ts"]:
                 per_skill[sname]["last_used_ts"] = mt
 
-    if write_cache and cache_dirty:
+    stale_cache_keys = [
+        k for k, v in cache.items() if not isinstance(v, dict) or int(v.get("mt", 0)) < cutoff_90
+    ]
+    if write_cache and (cache_dirty or stale_cache_keys):
         try:
-            if len(cache) > 600:
-                top_items = sorted(cache.items(), key=lambda kv: kv[1].get("mt", 0), reverse=True)[:500]
-                cache = dict(top_items)
+            for k in stale_cache_keys:
+                cache.pop(k, None)
             payload = {
                 "v": 2,
                 "known_skills": sorted(known),
