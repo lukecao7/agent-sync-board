@@ -138,7 +138,7 @@ button {
     transform 0.16s;
   font-weight: 500;
 }
-button:not(.lead):active {
+button:not(.lead):not(.lead-name):not(.pill-action):active {
   transform: scale(0.97);
 }
 .brand:focus-visible,
@@ -466,6 +466,8 @@ tr + tr td.first:before {
   background: var(--edge);
 }
 .lead {
+  display: flex;
+  align-items: center;
   gap: 14px;
   text-align: left;
   justify-content: flex-start;
@@ -474,6 +476,24 @@ tr + tr td.first:before {
   white-space: normal;
   font-weight: 400;
   border-radius: 10px;
+  cursor: pointer;
+}
+.lead-name {
+  background: none;
+  border: 0;
+  padding: 0;
+  margin: 0;
+  font: inherit;
+  color: inherit;
+  letter-spacing: inherit;
+  line-height: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+.lead-name:focus-visible {
+  outline: 2px solid #1687fc88;
+  outline-offset: 2px;
+  border-radius: 4px;
 }
 .lead:focus-visible {
   outline-offset: -3px;
@@ -3367,6 +3387,72 @@ a.link {
   gap: 8px;
   flex-wrap: wrap;
   justify-content: flex-end;
+}
+.usage-pill.is-dismissible {
+  gap: 2px;
+  padding-right: 3px;
+}
+.private.is-dismissible {
+  gap: 2px;
+  padding: 1px 3px 1px 5px;
+  border-radius: 999px;
+  background: var(--tint);
+}
+.private .pill-label {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+}
+.pill-action {
+  background: none;
+  border: 0;
+  padding: 0;
+  margin: 0;
+  font: inherit;
+  color: inherit;
+  line-height: inherit;
+  cursor: pointer;
+  white-space: nowrap;
+}
+.pill-action:hover {
+  text-decoration: underline;
+  text-underline-offset: 2px;
+}
+.pill-close {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 14px;
+  height: 14px;
+  padding: 0;
+  margin: 0;
+  border: 0;
+  border-radius: 999px;
+  background: none;
+  color: inherit;
+  font-size: 12px;
+  font-weight: 500;
+  line-height: 1;
+  opacity: 0.58;
+  cursor: pointer;
+  flex-shrink: 0;
+}
+.pill-close:hover {
+  opacity: 1;
+  background: rgba(15, 23, 42, 0.1);
+}
+:root[data-theme="dark"] .pill-close:hover {
+  background: rgba(255, 255, 255, 0.16);
+}
+.single-cleanup-actions {
+  justify-content: space-between;
+  align-items: center;
+  flex-wrap: wrap;
+}
+.single-cleanup-btns {
+  display: inline-flex;
+  align-items: center;
+  gap: 10px;
 }
 .labels strong .usage-pill {
   margin-left: 0;
