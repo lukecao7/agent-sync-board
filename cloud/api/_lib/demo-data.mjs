@@ -1,6 +1,6 @@
 export const DEFAULT_BOARD_ORIGIN = "https://agentsync.vip";
-export const APP_VERSION = "2.8.3";
-export const HELPER_RELEASE = "2.8.3";
+export const APP_VERSION = "2.8.4";
+export const HELPER_RELEASE = "2.8.4";
 
 export function resolveRequestOrigin(req) {
   const host = String(req?.headers?.["x-forwarded-host"] || req?.headers?.host || "").trim();

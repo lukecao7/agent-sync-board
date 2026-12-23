@@ -1,6 +1,6 @@
 (() => {
-  const APP_VERSION = "2.8.3";
-  const HELPER_RELEASE = "2.8.3";
+  const APP_VERSION = "2.8.4";
+  const HELPER_RELEASE = "2.8.4";
   const REPO_URL = "https://github.com/lukecao7/agent-sync-board";
   const AGENT_EXAMPLES = "WorkBuddy、Antigravity、Codex 或 Claude Code";
   const params = new URLSearchParams(window.location.search);
