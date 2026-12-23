@@ -330,8 +330,26 @@ test("both entry routes serve the app and upgrade prompts target the published h
   const demo = fs.readFileSync("api/_lib/demo-data.mjs", "utf8");
   assert.equal(demo.match(/export const HELPER_RELEASE = "([^"]+)"/)?.[1], version);
   const html = fs.readFileSync("public/index.html", "utf8");
-  assert.match(html, /\/styles\.css\?v=26/);
-  assert.match(html, /\/app\.js\?v=33/);
+  assert.match(html, /\/styles\.css\?v=27/);
+  assert.match(html, /\/app\.js\?v=34/);
+});
+
+test("skill tags are dismissible until tag type changes and cleanup tag opens agent prompt", () => {
+  const app = fs.readFileSync("public/app.js", "utf8");
+  const css = fs.readFileSync("public/styles.css", "utf8");
+  assert.match(app, /LS_DISMISSED_TAGS_KEY = "agent_sync_dismissed_tags_v1"/);
+  assert.match(app, /function getSkillUsageTagKey\(/);
+  assert.match(app, /function reconcileDismissedTags\(/);
+  assert.match(app, /function dismissSkillTag\(/);
+  assert.match(app, /function openSingleSkillCleanupPromptModal\(/);
+  assert.match(app, /data-cleanup-prompt-skill=/);
+  assert.match(app, /data-tag-dismiss-skill=/);
+  assert.match(app, /<div class="lead">/);
+  assert.match(app, /<button type="button" class="lead-name">/);
+  assert.doesNotMatch(app, /<button type="button" class="lead">/);
+  assert.match(css, /\.pill-close/);
+  assert.match(css, /\.pill-action/);
+  assert.match(css, /\.lead-name/);
 });
 
 test("installation, connecting and joining use separate prompts and the board route", () => {

@@ -12,6 +12,7 @@
   // Old quick toggles saved an indefinite override. Only pin an explicit choice in Appearance.
   const LS_THEME_KEY = "agent_sync_theme_mode";
   const LS_RULES_ALERT_ACK = "agent_sync_rules_alert_ack_v1";
+  const LS_DISMISSED_TAGS_KEY = "agent_sync_dismissed_tags_v1";
   const AUTO_REFRESH_DEBOUNCE_MS = 5000;
   const BOARD_FRESH_MS = 60_000;
   const HELPER_COOLDOWN_MS = 12000;
@@ -1281,21 +1282,130 @@
   function getSkillLocations(u) {
     return u?.locations || u?.local?.locations || [];
   }
-  function usageBadgeHtml(usage, { compact = false } = {}) {
-    if (!usage || !usage.tier || usage.tier === "unknown") return "";
+  function getSkillUsageTagKey(usage) {
+    if (!usage || !usage.tier || usage.tier === "unknown") return null;
+    if (usage.recommend_cleanup || usage.tier === "unused") return "cleanup";
+    if (usage.tier === "keep" || usage.tier === "frequent" || usage.tier === "occasional") {
+      return Number(usage.hits_30d || 0) > 0 ? "recent_30d" : "recent_90d";
+    }
+    if (usage.tier === "new") return "new";
+    return null;
+  }
+  function getSkillScopeTagKey(u, localOnly) {
+    return localOnly && u?.sensitivity?.auto_detected ? "auto_protected" : null;
+  }
+  function tagDismissBucketName() {
+    return isDemo() ? "demo" : "live";
+  }
+  function readDismissedTagsAll() {
+    const raw = readStorage(LS_DISMISSED_TAGS_KEY);
+    if (!raw) return { live: {}, demo: {} };
+    try {
+      const parsed = JSON.parse(raw);
+      return {
+        live: parsed && typeof parsed.live === "object" && !Array.isArray(parsed.live) ? parsed.live : {},
+        demo: parsed && typeof parsed.demo === "object" && !Array.isArray(parsed.demo) ? parsed.demo : {},
+      };
+    } catch {
+      return { live: {}, demo: {} };
+    }
+  }
+  function writeDismissedTagsAll(all) {
+    const hasEntries = Object.keys(all.live || {}).length > 0 || Object.keys(all.demo || {}).length > 0;
+    writeStorage(LS_DISMISSED_TAGS_KEY, hasEntries ? JSON.stringify(all) : null);
+  }
+  function isSkillTagDismissed(skillName, group, key) {
+    if (!skillName || !group || !key) return false;
+    const all = readDismissedTagsAll();
+    const bucket = all[tagDismissBucketName()] || {};
+    return bucket[skillName]?.[group] === key;
+  }
+  function isCleanupActive(u) {
+    const usage = getSkillUsage(u);
+    if (!usage?.recommend_cleanup) return false;
+    return !isSkillTagDismissed(u.name, "usage", getSkillUsageTagKey(usage));
+  }
+  function reconcileDismissedTags(items) {
+    const all = readDismissedTagsAll();
+    const bucketName = tagDismissBucketName();
+    const bucket = all[bucketName] || {};
+    let changed = false;
+    for (const item of items) {
+      const name = item.u?.name;
+      const entry = name ? bucket[name] : null;
+      if (!entry || typeof entry !== "object") continue;
+      const usageKey = getSkillUsageTagKey(getSkillUsage(item.u));
+      if (entry.usage && usageKey && usageKey !== entry.usage) {
+        delete entry.usage;
+        changed = true;
+      }
+      const scopeKey = getSkillScopeTagKey(item.u, item.localOnly);
+      if (entry.scope && scopeKey !== entry.scope) {
+        delete entry.scope;
+        changed = true;
+      }
+      if (!entry.usage && !entry.scope) {
+        delete bucket[name];
+        changed = true;
+      }
+    }
+    if (changed) {
+      all[bucketName] = bucket;
+      writeDismissedTagsAll(all);
+    }
+  }
+  function dismissSkillTag(skillName, group, key) {
+    if (!skillName || !group || !key) return;
+    const all = readDismissedTagsAll();
+    const bucketName = tagDismissBucketName();
+    const bucket = all[bucketName] || {};
+    const entry = bucket[skillName] && typeof bucket[skillName] === "object" ? { ...bucket[skillName] } : {};
+    entry[group] = key;
+    bucket[skillName] = entry;
+    all[bucketName] = bucket;
+    writeDismissedTagsAll(all);
+    if (group === "usage" && key === "cleanup" && ui.category === "建议清理") {
+      const remaining = (board?.items || []).some((i) => i.u.name !== skillName && isCleanupActive(i.u));
+      if (!remaining) ui.category = "";
+    }
+    showToast(key === "cleanup" ? "已关闭建议清理，状态变化后再提醒" : "已关闭标签，出现新标签后再提醒", "ok");
+    render();
+  }
+  function usageBadgeHtml(usage, { compact = false, skillName = "", dismissible = false, respectDismissed = false } = {}) {
+    const tagKey = getSkillUsageTagKey(usage);
+    if (!tagKey) return "";
+    if ((dismissible || respectDismissed) && skillName && isSkillTagDismissed(skillName, "usage", tagKey)) return "";
     const reason = esc(usage.reason || "");
-    if (usage.recommend_cleanup || usage.tier === "unused") {
+    const closeBtn =
+      dismissible && skillName
+        ? `<button type="button" class="pill-close" data-tag-dismiss-skill="${esc(skillName)}" data-tag-dismiss-group="usage" data-tag-dismiss-key="${tagKey}" aria-label="关闭 ${esc(skillName)} 的标签" title="关闭标签（状态变化后重新提醒）">×</button>`
+        : "";
+    if (tagKey === "cleanup") {
+      if (dismissible && skillName) {
+        return `<span class="usage-pill is-cleanup is-dismissible"><button type="button" class="pill-action" data-cleanup-prompt-skill="${esc(skillName)}" title="${esc((usage.reason ? usage.reason + " · " : "") + "点击生成清理指令词，粘贴给 Agent 执行")}">建议清理</button>${closeBtn}</span>`;
+      }
       return `<span class="usage-pill is-cleanup" title="${reason}">${compact ? "建议清理" : "建议清理 · 近 30 天未用且近 90 天 < 5 次"}</span>`;
     }
-    if (usage.tier === "keep" || usage.tier === "frequent" || usage.tier === "occasional") {
+    if (tagKey === "recent_30d" || tagKey === "recent_90d") {
       const n30 = Number(usage.hits_30d || 0);
       const n90 = Number(usage.hits_90d ?? usage.hits_60d ?? 0);
-      if (n30 > 0) {
-        return `<span class="usage-pill is-freq" title="${reason}">${compact ? `近 30 天 ${n30}次` : `保留 · 近 30 天 ${n30} 次`}</span>`;
+      const text =
+        tagKey === "recent_30d"
+          ? compact
+            ? `近 30 天 ${n30}次`
+            : `保留 · 近 30 天 ${n30} 次`
+          : compact
+            ? `近 90 天 ${n90}次`
+            : `保留 · 近 90 天 ${n90} 次`;
+      if (dismissible && skillName) {
+        return `<span class="usage-pill is-freq is-dismissible" title="${reason}"><span class="pill-label">${text}</span>${closeBtn}</span>`;
       }
-      return `<span class="usage-pill is-freq" title="${reason}">${compact ? `近 90 天 ${n90}次` : `保留 · 近 90 天 ${n90} 次`}</span>`;
+      return `<span class="usage-pill is-freq" title="${reason}">${text}</span>`;
     }
-    if (usage.tier === "new") {
+    if (tagKey === "new") {
+      if (dismissible && skillName) {
+        return `<span class="usage-pill is-dismissible" title="${reason}"><span class="pill-label">新装</span>${closeBtn}</span>`;
+      }
       return `<span class="usage-pill" title="${reason}">新装</span>`;
     }
     return "";
@@ -1639,7 +1749,8 @@
         catLabel: localOnly ? "仅本机保留" : u.category_label || "工作流与效率",
       });
     }
-    const cleanupCount = items.filter((i) => getSkillUsage(i.u)?.recommend_cleanup).length;
+    reconcileDismissedTags(items);
+    const cleanupCount = items.filter((i) => isCleanupActive(i.u)).length;
     return {
       groups,
       single,
@@ -1719,7 +1830,7 @@
       ui.category === "待同步"
         ? Boolean(i.issue)
         : ui.category === "建议清理"
-          ? Boolean(getSkillUsage(i.u)?.recommend_cleanup)
+          ? isCleanupActive(i.u)
           : !ui.category || i.catLabel === ui.category,
     );
     if (!items.length) {
@@ -1772,20 +1883,24 @@
     const rows = items
       .map(({ u, latestAt, catLabel, localOnly, cells, issue }) => {
         const reason = u.sensitivity?.reason_summary || `仅本机保留，不写入 ${hubShortLabel()}`;
+        const scopeKey = getSkillScopeTagKey(u, localOnly);
+        const scopeDismissed = scopeKey ? isSkillTagDismissed(u.name, "scope", scopeKey) : false;
         const tag = localOnly
-          ? `<span class="private" title="${esc(reason)}">${svg("LockKeyhole", 13)}${u.sensitivity?.auto_detected ? "自动保护" : ""}</span>`
+          ? scopeKey && !scopeDismissed
+            ? `<span class="private is-dismissible" title="${esc(reason)}"><span class="pill-label">${svg("LockKeyhole", 13)}自动保护</span><button type="button" class="pill-close" data-tag-dismiss-skill="${esc(u.name)}" data-tag-dismiss-group="scope" data-tag-dismiss-key="${scopeKey}" aria-label="关闭 ${esc(u.name)} 的自动保护标签" title="关闭标签（状态变化后重新显示）">×</button></span>`
+            : `<span class="private is-icon-only" title="${esc(reason)}">${svg("LockKeyhole", 13)}</span>`
           : "";
-        const usageTag = usageBadgeHtml(getSkillUsage(u), { compact: true });
+        const usageTag = usageBadgeHtml(getSkillUsage(u), { compact: true, skillName: u.name, dismissible: true });
         const desc = u.description || catLabel;
         const ver = fmtDateHtml(latestAt, { dimAfterMonths: 3 });
         const detailAttr = `data-detail-kind="skill" data-detail-id="${esc(u.name)}"`;
         const rowBusy = hasActiveSyncForItem("skill", u.name);
         return `<tr${rowBusy ? ' class="is-row-syncing"' : ""}>
-        <td class="first" ${detailAttr}><button type="button" class="lead">${tile(skillIcon(u))}
-          <span class="labels"><strong>${esc(u.name)}${tag}${usageTag}</strong>
+        <td class="first" ${detailAttr}><div class="lead">${tile(skillIcon(u))}
+          <span class="labels"><strong><button type="button" class="lead-name">${esc(u.name)}</button>${tag}${usageTag}</strong>
             <span class="desc" title="${esc(desc)}">${esc(desc)}</span>
             <span class="mmeta">${ver}${issue ? '<span class="mwarn">' + esc(issue) + "</span>" : ""}</span>
-          </span><span class="mstate">${issue ? "" : checkMark()}${svg("ChevronRight", 17)}</span></button></td>
+          </span><span class="mstate">${issue ? "" : checkMark()}${svg("ChevronRight", 17)}</span></div></td>
         ${cat ? `<td class="cat" ${detailAttr}>${esc(catLabel)}</td>` : ""}<td class="ver" ${detailAttr}>${ver}</td>
         ${cells.map((c) => `<td class="status ${cellClasses(c)}">${c.cell}</td>`).join("")}
         <td class="end" ${detailAttr}>${svg("ChevronRight", 16)}</td></tr>`;
@@ -2600,6 +2715,46 @@
     ].join("\n");
   }
 
+  function openSingleSkillCleanupPromptModal(skillName) {
+    const item = board?.items?.find((i) => i.u.name === skillName);
+    if (!item) return;
+    const usage = getSkillUsage(item.u);
+    const prompt = buildSkillCleanupPrompt([item]);
+    const usageKey = getSkillUsageTagKey(usage);
+    const canDismiss = usageKey === "cleanup" && !isSkillTagDismissed(skillName, "usage", "cleanup");
+    const subNote = usage?.reason
+      ? `${usage.reason}。把下面指令词粘贴给能执行终端命令的 Agent，它会先核查全部路径、确认并备份后再删除。`
+      : "把下面指令词粘贴给能执行终端命令的 Agent，它会先核查全部路径、确认并备份后再删除。";
+    openModal(
+      `清理 ${skillName}`,
+      `<div class="cleanup-box">
+        <p class="auth-sub">${esc(subNote)}</p>
+        <pre class="prompt-pre">${esc(prompt)}</pre>
+        <div class="plan-actions single-cleanup-actions">
+          ${canDismiss ? `<button id="btn-single-cleanup-dismiss" class="link" type="button">关闭「建议清理」标签</button>` : "<span></span>"}
+          <div class="single-cleanup-btns">
+            <button id="btn-single-cleanup-close" class="btn-outline" type="button">关闭</button>
+            <button id="btn-single-cleanup-copy" class="btn-navy" type="button">${svg("Copy", 15)}复制清理指令词</button>
+          </div>
+        </div>
+      </div>`,
+      true,
+    );
+    document.getElementById("btn-single-cleanup-close")?.addEventListener("click", closeModal);
+    document.getElementById("btn-single-cleanup-dismiss")?.addEventListener("click", () => {
+      closeModal();
+      dismissSkillTag(skillName, "usage", "cleanup");
+    });
+    document.getElementById("btn-single-cleanup-copy")?.addEventListener("click", () => {
+      copyTextWithFeedback(
+        prompt,
+        `已复制 ${skillName} 的清理指令词，粘贴给你的 Agent 执行`,
+        "复制清理指令词",
+      );
+      trackEvent("copy_skill_cleanup_prompt", { count: 1 });
+    });
+  }
+
   function openSkillCleanupModal() {
     if ((!ui.helperConnected && !isDemo()) || !board?.items?.length) return;
     const demoMode = isDemo();
@@ -2615,7 +2770,7 @@
       return hDiff || a.u.name.localeCompare(b.u.name);
     });
     const recommendedIdxs = items
-      .map((it, idx) => (getSkillUsage(it.u)?.recommend_cleanup ? idx : -1))
+      .map((it, idx) => (isCleanupActive(it.u) ? idx : -1))
       .filter((idx) => idx >= 0);
     const selected = new Set(recommendedIdxs);
     const hShort = hubShortLabel();
@@ -2640,10 +2795,11 @@
           appCount ? `装在 ${appCount} 款工具` : locs.length ? `${locs.length} 处目录` : "仅在共享目录",
         ].join(" · ");
         const checked = selected.has(idx) ? " checked" : "";
-        return `<label class="cleanup-item${usage?.recommend_cleanup ? " is-recommended" : ""}">
+        const isRec = isCleanupActive(it.u);
+        return `<label class="cleanup-item${isRec ? " is-recommended" : ""}">
           <input type="checkbox" data-clean-idx="${idx}"${checked}>
           <span class="cleanup-info">
-            <span class="cleanup-title"><strong>${esc(name)}</strong>${usageBadgeHtml(usage, { compact: true })}</span>
+            <span class="cleanup-title"><strong>${esc(name)}</strong>${usageBadgeHtml(usage, { compact: true, skillName: name, respectDismissed: true })}</span>
             <span class="sub">${esc(it.u.description || it.catLabel)}</span>
             ${locPaths ? `<code class="cleanup-locs">${esc(locPaths + extraLoc)}</code>` : ""}
           </span>
@@ -4016,6 +4172,14 @@
         window.scrollTo(0, 0);
         scheduleAutoRefresh();
       }
+      return;
+    }
+    if (data.tagDismissSkill) {
+      dismissSkillTag(data.tagDismissSkill, data.tagDismissGroup, data.tagDismissKey);
+      return;
+    }
+    if (data.cleanupPromptSkill) {
+      openSingleSkillCleanupPromptModal(data.cleanupPromptSkill);
       return;
     }
     const detail = e.target.closest("[data-detail-kind]")?.dataset;
