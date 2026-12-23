@@ -2074,10 +2074,12 @@ def _git_ref_snapshot(repo: Path | None):
             refs_map[(repo_key, "origin/sync-ledger")] = ledger_sha
             refs_map[(repo_key, "refs/remotes/origin/sync-ledger")] = ledger_sha
     _git_scan_tls.refs = refs_map
+    _git_scan_tls.skill_hashes_memo = {}
     try:
         yield
     finally:
         _git_scan_tls.refs = None
+        _git_scan_tls.skill_hashes_memo = None
 
 
 def _lru_get(cache: OrderedDict, key: Any) -> tuple[bool, Any]:
@@ -2127,12 +2129,22 @@ def _git_cat_blobs(repo: Path, blob_shas: list[str]) -> dict[str, bytes]:
             input=("\n".join(unique_shas) + "\n").encode("ascii"),
             cwd=str(repo),
             capture_output=True,
-            timeout=20.0,
+            timeout=30.0,
             env=_build_cmd_env(cmd),
         )
-    except Exception:
+    except subprocess.TimeoutExpired as exc:
+        err = exc.stderr.decode("utf-8", "replace") if isinstance(exc.stderr, bytes) else (exc.stderr or "")
+        _log_cmd_failure(
+            cmd,
+            subprocess.CompletedProcess(args=cmd, returncode=124, stdout="", stderr=err or "Command timed out after 30s: git cat-file --batch"),
+        )
+        return {}
+    except Exception as exc:
+        _log_cmd_failure(cmd, subprocess.CompletedProcess(args=cmd, returncode=127, stdout="", stderr=str(exc)))
         return {}
     if proc.returncode != 0:
+        err = proc.stderr.decode("utf-8", "replace") if isinstance(proc.stderr, bytes) else str(proc.stderr or "")
+        _log_cmd_failure(cmd, subprocess.CompletedProcess(args=cmd, returncode=proc.returncode, stdout="", stderr=err))
         return {}
     out: dict[str, bytes] = {}
     data = proc.stdout
@@ -2170,6 +2182,9 @@ def git_last_commit_iso(repo: Path, relpath: str, ref: str = "origin/main") -> s
     if hit:
         return cached
     proc = run_cmd(["git", "log", "-1", "--format=%cI", commit_sha, "--", relpath], cwd=repo, timeout=8.0)
+    primary_rc = proc.returncode
+    if primary_rc != 0:
+        _log_cmd_failure(["git", "log", "-1", commit_sha, relpath], proc)
     if (proc.returncode != 0 or not proc.stdout.strip()) and used_ref != "HEAD":
         head_sha = _git_rev_parse(repo, "HEAD")
         if head_sha and head_sha != commit_sha:
@@ -2180,7 +2195,8 @@ def git_last_commit_iso(repo: Path, relpath: str, ref: str = "origin/main") -> s
             result = datetime.fromisoformat(proc.stdout.strip().replace("Z", "+00:00")).astimezone().isoformat(timespec="seconds")
         except ValueError:
             result = None
-    _lru_set(_git_commit_iso_cache, cache_key, result, max_size=512)
+    if primary_rc == 0:
+        _lru_set(_git_commit_iso_cache, cache_key, result, max_size=512)
     return result
 
 
@@ -2322,9 +2338,20 @@ def _origin_skill_hashes_for_ref(repo: Path, ref: str = "origin/main") -> dict[s
     hit, cached = _lru_get(_git_skill_hashes_cache, cache_key)
     if hit:
         return cached
+    scan_memo = getattr(_git_scan_tls, "skill_hashes_memo", None)
+    if scan_memo is not None and cache_key in scan_memo:
+        return scan_memo[cache_key]
 
-    proc = run_cmd(["git", "-c", "core.quotePath=false", "ls-tree", "-r", "-z", commit_sha, "--", "skills"], cwd=repo, timeout=8.0)
-    if proc.returncode != 0 or not proc.stdout:
+    ls_args = ["git", "-c", "core.quotePath=false", "ls-tree", "-r", "-z", commit_sha, "--", "skills"]
+    proc = run_cmd(ls_args, cwd=repo, timeout=8.0)
+    if proc.returncode != 0:
+        # Never poison the immutable commit cache on transient git failures
+        # (e.g. partial-clone timeouts); memoize only for the active scan.
+        _log_cmd_failure(ls_args, proc)
+        if scan_memo is not None:
+            scan_memo[cache_key] = {}
+        return {}
+    if not proc.stdout:
         _lru_set(_git_skill_hashes_cache, cache_key, {}, max_size=64)
         return {}
 
@@ -2351,6 +2378,7 @@ def _origin_skill_hashes_for_ref(repo: Path, ref: str = "origin/main") -> dict[s
 
     blobs = _git_cat_blobs(repo, all_shas)
     result: dict[str, str] = {}
+    all_complete = True
     for sname, entries in by_skill.items():
         entries.sort(key=lambda x: Path(x[0]).parts)
         h = hashlib.sha256()
@@ -2359,6 +2387,7 @@ def _origin_skill_hashes_for_ref(repo: Path, ref: str = "origin/main") -> dict[s
             data = blobs.get(blob_sha)
             if data is None:
                 complete = False
+                all_complete = False
                 break
             h.update(rel.encode("utf-8"))
             h.update(b"\0")
@@ -2367,7 +2396,10 @@ def _origin_skill_hashes_for_ref(repo: Path, ref: str = "origin/main") -> dict[s
         if complete:
             result[sname] = h.hexdigest()[:10]
 
-    _lru_set(_git_skill_hashes_cache, cache_key, result, max_size=64)
+    if all_complete:
+        _lru_set(_git_skill_hashes_cache, cache_key, result, max_size=64)
+    elif scan_memo is not None:
+        scan_memo[cache_key] = result
     return result
 
 
@@ -2507,12 +2539,17 @@ def read_remote_ledger_devices(repo: Path, local_device_id: str, *, fetch: bool 
     cache_key = (_git_repo_key(repo), ledger_sha)
     hit, cached = _lru_get(_git_remote_ledger_cache, cache_key)
     if not hit:
-        ls = run_cmd(["git", "-c", "core.quotePath=false", "ls-tree", "-z", ledger_sha, "--", "devices/"], cwd=repo, timeout=6.0)
+        ls_args = ["git", "-c", "core.quotePath=false", "ls-tree", "-z", ledger_sha, "--", "devices/"]
+        ls = run_cmd(ls_args, cwd=repo, timeout=6.0)
         parsed_devs: list[dict[str, Any]] = []
         overrides = parse_device_names_blob(git_read_ref_blob(repo, ledger_sha, DEVICE_NAMES_FILE))
-        if ls.returncode == 0 and ls.stdout:
+        cacheable = False
+        if ls.returncode != 0:
+            _log_cmd_failure(ls_args, ls)
+        else:
+            cacheable = True
             entries: list[tuple[str, str]] = []
-            for line in ls.stdout.split("\0"):
+            for line in (ls.stdout or "").split("\0"):
                 if "\t" not in line:
                     continue
                 meta, path_str = line.split("\t", 1)
@@ -2522,6 +2559,9 @@ def read_remote_ledger_devices(repo: Path, local_device_id: str, *, fetch: bool 
             blobs = _git_cat_blobs(repo, [sha for _, sha in entries])
             for _, blob_sha in entries:
                 raw = blobs.get(blob_sha)
+                if raw is None:
+                    cacheable = False
+                    continue
                 if not raw:
                     continue
                 try:
@@ -2532,7 +2572,8 @@ def read_remote_ledger_devices(repo: Path, local_device_id: str, *, fetch: bool 
                     apply_device_name_override(obj, overrides)
                     parsed_devs.append(obj)
         cached = tuple(parsed_devs)
-        _lru_set(_git_remote_ledger_cache, cache_key, cached, max_size=32)
+        if cacheable:
+            _lru_set(_git_remote_ledger_cache, cache_key, cached, max_size=32)
 
     remotes: list[dict[str, Any]] = []
     for obj in cached:

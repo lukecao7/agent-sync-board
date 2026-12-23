@@ -717,6 +717,83 @@ class TestAgentSyncV1(unittest.TestCase):
             self.assertEqual(h2, local_h2)
             self.assertNotEqual(h1, h2)
 
+    def test_transient_git_failures_do_not_poison_immutable_caches(self) -> None:
+        """Transient ls-tree / cat-file / log failures must not poison SHA caches across scans."""
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp) / "repo"
+            repo.mkdir()
+            for args in (
+                ["git", "init", "-b", "main"],
+                ["git", "config", "user.name", "Test"],
+                ["git", "config", "user.email", "test@example.com"],
+            ):
+                self.assertEqual(helper.run_cmd(args, cwd=repo).returncode, 0)
+            self._write(repo / "skills/alpha/SKILL.md", "---\nname: alpha\ndescription: v1\n---\n")
+            self._write(repo / "skills/beta/SKILL.md", "---\nname: beta\ndescription: v1\n---\n")
+            self.assertEqual(helper.run_cmd(["git", "add", "."], cwd=repo).returncode, 0)
+            self.assertEqual(helper.run_cmd(["git", "commit", "-m", "v1"], cwd=repo).returncode, 0)
+
+            # Prepare a sync-ledger ref with one peer device snapshot
+            self.assertEqual(helper.run_cmd(["git", "checkout", "--orphan", "sync-ledger"], cwd=repo).returncode, 0)
+            self.assertEqual(helper.run_cmd(["git", "rm", "-rf", "."], cwd=repo).returncode, 0)
+            self._write(
+                repo / "devices/peer-mac.json",
+                json.dumps({"device": {"id": "peer-mac", "display_name": "Peer Mac"}, "skills": []}),
+            )
+            self.assertEqual(helper.run_cmd(["git", "add", "."], cwd=repo).returncode, 0)
+            self.assertEqual(helper.run_cmd(["git", "commit", "-m", "ledger"], cwd=repo).returncode, 0)
+            ledger_sha = helper.run_cmd(["git", "rev-parse", "HEAD"], cwd=repo).stdout.strip()
+            self.assertEqual(helper.run_cmd(["git", "update-ref", "refs/remotes/origin/sync-ledger", ledger_sha], cwd=repo).returncode, 0)
+            self.assertEqual(helper.run_cmd(["git", "checkout", "main"], cwd=repo).returncode, 0)
+
+            expected_alpha, _ = helper.skill_hash_and_mtime(repo / "skills/alpha")
+            expected_beta, _ = helper.skill_hash_and_mtime(repo / "skills/beta")
+
+            # 1) _origin_skill_hashes_for_ref: transient empty _git_cat_blobs memoizes only within one scan
+            with mock.patch.object(helper, "_git_cat_blobs", return_value={}) as cat_mock:
+                with helper._git_ref_snapshot(repo):
+                    self.assertEqual(helper._origin_skill_hashes_for_ref(repo, "HEAD"), {})
+                    self.assertEqual(helper._origin_skill_hashes_for_ref(repo, "HEAD"), {})
+                    self.assertEqual(cat_mock.call_count, 1)
+            # Next scan retries and heals permanently
+            healed = helper._origin_skill_hashes_for_ref(repo, "HEAD")
+            self.assertEqual(healed, {"alpha": expected_alpha, "beta": expected_beta})
+
+            # 2) read_remote_ledger_devices: transient missing blob does not poison cache
+            with mock.patch.object(helper, "_git_cat_blobs", return_value={}):
+                self.assertEqual(helper.read_remote_ledger_devices(repo, "local-mac"), [])
+            peers = helper.read_remote_ledger_devices(repo, "local-mac")
+            self.assertEqual([p["device"]["id"] for p in peers], ["peer-mac"])
+
+            # 3) _origin_skill_hashes_for_ref: transient ls-tree failure does not poison cache
+            real_run_cmd = helper.run_cmd
+            commit_sha = helper.run_cmd(["git", "rev-parse", "HEAD"], cwd=repo).stdout.strip()
+            helper._git_skill_hashes_cache.pop((helper._git_repo_key(repo), commit_sha), None)
+
+            def fail_ls_tree(args, *a, **kw):
+                if "ls-tree" in args:
+                    return subprocess.CompletedProcess(args=args, returncode=128, stdout="", stderr="transient error")
+                return real_run_cmd(args, *a, **kw)
+
+            with mock.patch.object(helper, "run_cmd", side_effect=fail_ls_tree):
+                self.assertEqual(helper._origin_skill_hashes_for_ref(repo, "HEAD"), {})
+            self.assertEqual(
+                helper._origin_skill_hashes_for_ref(repo, "HEAD"),
+                {"alpha": expected_alpha, "beta": expected_beta},
+            )
+
+            # 4) git_last_commit_iso: transient git log failure does not poison cache
+            helper._git_commit_iso_cache.pop((helper._git_repo_key(repo), commit_sha, "skills/alpha"), None)
+
+            def fail_git_log(args, *a, **kw):
+                if "log" in args:
+                    return subprocess.CompletedProcess(args=args, returncode=128, stdout="", stderr="transient error")
+                return real_run_cmd(args, *a, **kw)
+
+            with mock.patch.object(helper, "run_cmd", side_effect=fail_git_log):
+                self.assertIsNone(helper.git_last_commit_iso(repo, "skills/alpha", ref="HEAD"))
+            self.assertIsNotNone(helper.git_last_commit_iso(repo, "skills/alpha", ref="HEAD"))
+
 
 if __name__ == "__main__":
     unittest.main()
